@@ -153,6 +153,20 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/Create_DesktopSh
 
 移动仓库后请重新运行此命令。
 
+## macOS 双击启动（基础 Web 环境）
+
+双击仓库根目录的 `Start_TubeAiFolw_Mac.command`。需要 Python 3.12+ 和 Node.js / npm；启动器会查找 Homebrew 路径，创建独立的 `backend/.venv-mac`，只安装 `requirements-core.txt`，并使用 `npm ci` 安装前端依赖。首次启动需要联网，后续按依赖指纹跳过安装。
+
+前后端就绪后自动打开 <http://127.0.0.1:5173>。保持终端窗口打开，按 `Control+C` 停止本次启动的服务。重复双击会打开浏览器，不重复启动。日志位于 `runtime/mac/backend.log` 和 `runtime/mac/frontend.log`。5173 或 18080 被其他服务占用时会提示退出，不终止其他进程。
+
+只检查环境：
+
+```bash
+./Start_TubeAiFolw_Mac.command --check
+```
+
+如果文件失去执行权限，执行 `chmod +x Start_TubeAiFolw_Mac.command`。FFmpeg / ffprobe 需自行安装（例如 `brew install ffmpeg`）。这只是基础 Web 启动入口，并不代表完整 macOS 生产支持：API 密钥保存仍依赖 Windows DPAPI，本地 TTS 默认使用 Windows / CUDA 环境，Premiere PRPROJ 自动转换尚需 macOS 适配。
+
 ## 手动开发启动
 
 ### Backend

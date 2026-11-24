@@ -137,7 +137,7 @@ onBeforeUnmount(() => { window.removeEventListener('keydown', handleKeydown); do
             <label><span>默认音色 <b>*</b></span><div class="field-with-icon"><Mic2 :size="16" /><select v-model="voiceProfileId" required><option disabled value="">请选择音色</option><option v-for="voice in voices" :key="voice.id" :value="voice.id">{{ voice.name }} · {{ voice.tts_engine }}</option></select></div><small v-if="selectedVoice">将使用 {{ selectedVoice.tts_engine }} 生成旁白，可在项目内更换。</small></label>
             <label><span>视频生产模式 <b>*</b></span><div class="field-with-icon"><Film :size="16" /><select v-model="videoMode"><option value="ai_generated_images">AI 分镜图片</option><option value="ai_landscape_mix">AI 图片 + 本地横屏素材</option><option value="landscape">仅本地横屏素材</option><option value="none">仅生成配音与字幕</option></select></div><small>AI 模式会继续执行分镜、视觉生成，并导出带素材链接的 PRPROJ 剪辑工程。</small></label>
             <label v-if="needsMediaDirectory"><span>横屏素材目录 <b>*</b></span><div class="field-with-icon"><Folder :size="16" /><input v-model="mediaVideoDir" required /><button type="button" @click="chooseMediaDirectory">浏览</button></div><small>系统会从该目录选择适合时长的本地视频素材。</small></label>
-            <p v-if="!voices.length" class="dialog-warning">请先在“音色中心”创建一个可用音色。</p>
+            <p v-if="!voices.length" class="dialog-warning">请先<RouterLink to="/voices">前往音色中心创建音色</RouterLink>。</p>
             <div class="local-note"><ShieldCheck :size="17" /><span><strong>本地优先</strong> 项目内容默认只保存在本机，不会自动上传完整脚本。</span></div>
           </div>
           <footer><button class="cancel" type="button" :disabled="creating" @click="closeCreate">取消</button><button class="create" type="submit" :disabled="!canCreate">{{ creating ? '创建中…' : '创建并进入工作区' }}</button></footer>

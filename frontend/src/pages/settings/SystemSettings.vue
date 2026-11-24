@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { onBeforeRouteLeave, onBeforeRouteUpdate, useRoute } from 'vue-router'
 import { AlertTriangle, CheckCircle2, ChevronDown, Download, RefreshCw, Save } from 'lucide-vue-next'
 
@@ -81,23 +81,28 @@ const validationErrors = computed(() => {
 async function load() {
   loading.value = true
   try {
-    [settings.value, ffmpegStatus.value, premiereStatus.value] = await Promise.all([
-      getSystemSettings(),
-      getFfmpegStatus(),
-      getPremiereStatus(),
-    ])
-    if (section.value === 'diagnostics') hardwareStatus.value = await getHardwareStatus()
+    settings.value = await getSystemSettings()
     savedSnapshot.value = JSON.stringify(settings.value)
-    await refreshCleanupStatus()
+    void refreshEnvironment()
+    void refreshCleanupStatus()
   } catch (err) { error.value = err instanceof Error ? err.message : '系统设置加载失败' }
   finally { loading.value = false }
 }
 
-watch(section, async value => {
-  if (value !== 'diagnostics' || hardwareStatus.value) return
-  try { hardwareStatus.value = await getHardwareStatus() }
-  catch (err) { error.value = err instanceof Error ? err.message : '本地环境检测失败' }
-})
+const detecting = ref(false)
+const detectionError = ref('')
+async function refreshEnvironment() {
+  if (detecting.value) return
+  detecting.value = true
+  detectionError.value = ''
+  const results = await Promise.allSettled([getFfmpegStatus(), getPremiereStatus(), getHardwareStatus()])
+  if (results[0].status === 'fulfilled') ffmpegStatus.value = results[0].value
+  if (results[1].status === 'fulfilled') premiereStatus.value = results[1].value
+  if (results[2].status === 'fulfilled') hardwareStatus.value = results[2].value
+  if (results.some(result => result.status === 'rejected')) detectionError.value = '部分环境检测失败，可重试；配置仍可编辑。'
+  detecting.value = false
+}
+
 
 async function save() {
   if (!settings.value) return
@@ -233,13 +238,16 @@ onBeforeUnmount(() => { if (cleanupTimer) clearInterval(cleanupTimer) })
   <section class="settings-page settings-design-page">
     <div v-if="loading" class="settings-loading"><RefreshCw class="spin" :size="22" /> 正在加载系统设置...</div>
     <template v-else-if="settings">
+      <p v-if="detecting" role="status">正在检测本地环境，配置可继续编辑…</p>
+      <p v-if="detectionError" role="alert">{{ detectionError }} <button @click="refreshEnvironment">重试检测</button></p>
       <div class="settings-page-head"><div><h2>{{ title }}</h2><p>{{ subtitle }}</p></div><span v-if="dirty" class="settings-dirty-badge">有未保存修改</span></div>
       <div v-if="validationErrors.length" class="settings-validation" role="alert"><AlertTriangle :size="17" /><div><strong>请先修正以下配置</strong><span v-for="item in validationErrors" :key="item">{{ item }}</span></div></div>
 
-      <div v-if="section === 'general'" class="setting-grid two">
+      <div v-if="section === 'general'" class="setting-grid two general-settings">
+        <article class="setting-card"><h3>路径</h3><div class="form-list"><label><span>工作目录</span><div class="input-action"><input v-model="settings.workspace_dir" /><button @click="chooseWorkspace">浏览</button></div></label><label><span>FFmpeg</span><input v-model="settings.ffmpeg_path" /></label><label><span>ffprobe</span><input v-model="settings.ffprobe_path" /></label><label><span>Adobe Premiere Pro</span><div class="input-action"><input v-model="settings.premiere_pro_path" placeholder="Adobe Premiere Pro.exe 的完整路径" /><button v-if="premiereStatus?.path" type="button" @click="useDetectedPremiere">使用检测结果</button></div><small :class="premiereStatus?.installed ? 'status-ok' : 'status-warning'">{{ premiereStatus?.installed ? `已检测：${premiereStatus.path}` : detecting ? '正在检测 Premiere Pro…' : '未检测到 Premiere Pro' }}</small></label></div></article>
         <article class="setting-card"><h3>自动清理</h3><div class="form-list">
           <label><span>启用每日自动清理</span><input v-model="settings.cleanup_enabled" type="checkbox" /></label>
-          <div aria-live="polite">
+          <details class="setting-help"><summary>清理运行状态 <ChevronDown /></summary><div aria-live="polite">
             <p v-if="cleanupStatusError" role="alert">{{ cleanupStatusError }}</p>
             <template v-if="cleanupStatus">
               <p><strong>已保存配置：{{ cleanupStatus.enabled ? '已启用' : '已关闭' }}</strong> · 保留 {{ cleanupStatus.retention_days }} 天 · 每天 {{ cleanupStatus.daily_time }} · {{ cleanupStatus.completed_voice_tasks ? '包含已完成配音音频' : '仅历史日志' }}</p>
@@ -251,12 +259,13 @@ onBeforeUnmount(() => { if (cleanupTimer) clearInterval(cleanupTimer) })
             </template>
             <button type="button" @click="refreshCleanupStatus">刷新清理状态</button>
           </div>
+          </details>
           <label><span>保留天数</span><input v-model.number="settings.cleanup_retention_days" type="number" min="1" max="3650" /></label>
           <label><span>每天执行时间（本机时间）</span><input v-model="settings.cleanup_daily_time" type="time" /></label>
           <label><span>同时删除过期的已完成配音任务和音频</span><input v-model="settings.cleanup_completed_voice_tasks" type="checkbox" /></label>
         </div><details class="setting-help"><summary>查看清理范围与保留规则 <ChevronDown /></summary><div><p>永久删除超过保留天数的引擎轮转日志、已完成配音任务的日志；勾选音频清理后，也会删除对应任务记录与生成文件，不进入回收站。任务按完成时间、日志按最后修改时间计算。</p><p>保留运行中、排队、暂停、失败任务，以及视频项目、音色、模型和当前运行日志。应用运行时每天执行，错过时间会在下次启动后补执行。</p></div></details></article>
         <article class="setting-card"><h3>本地服务</h3><div class="form-list"><label><span>监听地址</span><select v-model="settings.app_host"><option value="127.0.0.1">127.0.0.1（仅本机）</option><option value="localhost">localhost（仅本机）</option></select></label><label><span>端口</span><input v-model.number="settings.app_port" type="number" /></label></div><small>Engine 固定为仅本机访问，避免项目文件和 BYOK 操作暴露到局域网。</small></article>
-        <article class="setting-card"><h3>路径</h3><div class="form-list"><label><span>工作目录</span><div class="input-action"><input v-model="settings.workspace_dir" /><button @click="chooseWorkspace">浏览</button></div></label><label><span>FFmpeg</span><input v-model="settings.ffmpeg_path" /></label><label><span>ffprobe</span><input v-model="settings.ffprobe_path" /></label><label><span>Adobe Premiere Pro</span><div class="input-action"><input v-model="settings.premiere_pro_path" placeholder="Adobe Premiere Pro.exe 的完整路径" /><button v-if="premiereStatus?.path" type="button" @click="useDetectedPremiere">使用检测结果</button></div><small :class="premiereStatus?.installed ? 'status-ok' : 'status-warning'">{{ premiereStatus?.installed ? `已检测：${premiereStatus.path}` : '未检测到 Premiere Pro' }}</small></label></div></article>
+
       </div>
 
       <div v-else-if="section === 'ai-services'" class="ai-settings-accordion">
@@ -271,10 +280,10 @@ onBeforeUnmount(() => { if (cleanupTimer) clearInterval(cleanupTimer) })
       </div>
 
       <div v-else-if="section === 'tts'" class="setting-grid two">
-        <article class="setting-card"><h3>中文 <small>IndexTTS</small></h3><div class="form-list"><label><span>根目录</span><input v-model="settings.index_tts_root" /></label><label><span>Python</span><input v-model="settings.index_tts_python" /></label><label><span>模型目录</span><input v-model="settings.index_tts_model_dir" /></label><label><span>设备</span><input v-model="settings.index_tts_device" /></label></div></article>
-        <article class="setting-card"><h3>English <small>MOSS-TTS</small></h3><div class="form-list"><label><span>根目录</span><input v-model="settings.moss_tts_root" /></label><label><span>Python</span><input v-model="settings.moss_tts_python" /></label><label><span>模型目录</span><input v-model="settings.moss_tts_model_dir" /></label><label><span>音频 Tokenizer</span><input v-model="settings.moss_tts_codec_dir" /></label><label><span>设备</span><input v-model="settings.moss_tts_device" /></label></div></article>
-        <article class="setting-card"><h3>粤语 <small>CosyVoice</small></h3><div class="form-list"><label><span>根目录</span><input v-model="settings.cosyvoice_root" /></label><label><span>Python</span><input v-model="settings.cosyvoice_python" /></label><label><span>模型目录</span><input v-model="settings.cosyvoice_model_dir" /></label></div></article>
-        <article class="setting-card"><h3>兼容引擎 <small>Qwen3-TTS</small></h3><div class="form-list"><label><span>根目录</span><input v-model="settings.qwen_tts_root" /></label><label><span>Python</span><input v-model="settings.qwen_tts_python" /></label><label><span>模型目录</span><input v-model="settings.qwen_tts_model_dir" /></label><label><span>设备</span><input v-model="settings.qwen_tts_device" /></label></div></article>
+        <details class="setting-card engine-settings" open><summary>中文 <small>IndexTTS</small></summary><div class="form-list"><label><span>根目录</span><input v-model="settings.index_tts_root" /></label><label><span>Python</span><input v-model="settings.index_tts_python" /></label><label><span>模型目录</span><input v-model="settings.index_tts_model_dir" /></label><label><span>设备</span><input v-model="settings.index_tts_device" /></label></div></details>
+        <details class="setting-card engine-settings"><summary>English <small>MOSS-TTS</small></summary><div class="form-list"><label><span>根目录</span><input v-model="settings.moss_tts_root" /></label><label><span>Python</span><input v-model="settings.moss_tts_python" /></label><label><span>模型目录</span><input v-model="settings.moss_tts_model_dir" /></label><label><span>音频 Tokenizer</span><input v-model="settings.moss_tts_codec_dir" /></label><label><span>设备</span><input v-model="settings.moss_tts_device" /></label></div></details>
+        <details class="setting-card engine-settings"><summary>粤语 <small>CosyVoice</small></summary><div class="form-list"><label><span>根目录</span><input v-model="settings.cosyvoice_root" /></label><label><span>Python</span><input v-model="settings.cosyvoice_python" /></label><label><span>模型目录</span><input v-model="settings.cosyvoice_model_dir" /></label></div></details>
+        <details class="setting-card engine-settings"><summary>兼容引擎 <small>Qwen3-TTS</small></summary><div class="form-list"><label><span>根目录</span><input v-model="settings.qwen_tts_root" /></label><label><span>Python</span><input v-model="settings.qwen_tts_python" /></label><label><span>模型目录</span><input v-model="settings.qwen_tts_model_dir" /></label><label><span>设备</span><input v-model="settings.qwen_tts_device" /></label></div></details>
       </div>
 
       <article v-else-if="section === 'subtitles'" class="setting-card"><h3>基础字幕</h3><p>按 TTS 段落实际音频时长分配字幕时间，文字取自原稿；请在剪辑软件中人工复核边界。</p><div class="form-list"><label><span>单条显示长度上限</span><input v-model.number="settings.subtitle_max_display_units" type="number" min="8" max="80" /></label><label><span>最短时长（ms）</span><input v-model.number="settings.subtitle_min_cue_duration_ms" type="number" /></label><label><span>最长时长（ms）</span><input v-model.number="settings.subtitle_max_cue_duration_ms" type="number" /></label></div></article>
@@ -285,7 +294,7 @@ onBeforeUnmount(() => { if (cleanupTimer) clearInterval(cleanupTimer) })
 
       <article v-else-if="section === 'transitions'" class="setting-card"><h3>转场比例（{{ transitionTotal }}%）</h3><div class="transition-table"><label v-for="item in settings.storyboard_transition_effects" :key="item.name"><strong>{{ item.name }}</strong><input v-model.number="item.percentage" type="number" :aria-label="`${item.name} 转场比例`" :disabled="!item.enabled" /><input v-model="item.enabled" type="checkbox" :aria-label="`启用 ${item.name} 转场`" @change="normalizeTransitions" /></label></div><label class="field"><span>转场时长</span><input v-model.number="settings.storyboard_transition_duration_seconds" type="number" min="0.05" max="10" step="0.05" aria-label="转场时长（秒）" /></label></article>
 
-      <article v-else-if="section === 'render'" class="setting-card"><h3>FFmpeg 状态</h3><p>{{ ffmpegStatus?.installed ? ffmpegStatus.version : '未检测到 FFmpeg' }}</p><p>{{ ffmpegStatus?.ffmpeg_path || settings.ffmpeg_path }}</p><button v-if="!ffmpegStatus?.installed" @click="downloadFfmpeg">自动安装 FFmpeg</button></article>
+      <article v-else-if="section === 'render'" class="setting-card"><h3>FFmpeg 状态</h3><p>{{ detecting ? '正在检测 FFmpeg…' : ffmpegStatus?.installed ? ffmpegStatus.version : '未检测到 FFmpeg' }}</p><p>{{ ffmpegStatus?.ffmpeg_path || settings.ffmpeg_path }}</p><button v-if="ffmpegStatus && !ffmpegStatus.installed" :disabled="saving || detecting" @click="downloadFfmpeg">自动安装 FFmpeg</button></article>
 
       <div v-else class="setting-stack diagnostics-stack">
         <div v-if="hardwareStatus" class="setting-metrics four">
@@ -312,5 +321,6 @@ onBeforeUnmount(() => { if (cleanupTimer) clearInterval(cleanupTimer) })
         <button class="primary-button" type="button" :disabled="saving || !dirty || validationErrors.length > 0" @click="save"><Save />{{ saving ? '保存中...' : dirty ? '保存设置' : '已保存' }}</button>
       </footer>
     </template>
+    <div v-else role="alert">设置加载失败。<button @click="load">重新加载</button></div>
   </section>
 </template>

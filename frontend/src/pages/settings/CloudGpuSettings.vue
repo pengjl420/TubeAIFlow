@@ -26,7 +26,7 @@ async function save() {
     form.private_key = ''
     form.name = ''
     connections.value.push(row)
-    message.value = '平台连接已保存，可前往调试页面查询实例。'
+    message.value = '平台连接已保存，可前往云 GPU 平台查询实例。'
   } catch (err) { error.value = err instanceof ApiError ? `${err.message}（${err.code || '请求失败'}）` : '保存连接失败' }
   finally { busy.value = false }
 }
@@ -44,9 +44,9 @@ onMounted(refresh)
           <label>连接名称<input v-model="form.name" required maxlength="100" placeholder="例如：我的出图实例" /></label>
           <label>AccessKey ID（公钥）<input v-model="form.public_key" type="password" required autocomplete="off" spellcheck="false" /></label>
           <label>AccessKey Secret（私钥）<input v-model="form.private_key" type="password" required autocomplete="new-password" spellcheck="false" /></label>
-          <div class="fields"><label>地域（可选）<input v-model="form.region" maxlength="100" placeholder="填写平台 API 标识" /></label><label>可用区（可选）<input v-model="form.zone" maxlength="100" placeholder="填写平台 API 标识" /></label></div>
+          <details class="query-options"><summary>查询范围（可选，默认全部实例）</summary><div class="fields"><label>地域（可选）<input v-model="form.region" maxlength="100" placeholder="填写平台 API 标识" /></label><label>可用区（可选）<input v-model="form.zone" maxlength="100" placeholder="填写平台 API 标识" /></label></div>
           <label>项目 ID（可选）<input v-model="form.project_id" maxlength="100" /></label>
-          <p class="muted">地域和项目可留空以查询全部实例。此处使用 GPU 管理公私钥，与模型 API Key 不同。</p>
+          </details><p class="muted">地域和项目可留空以查询全部实例。此处使用 GPU 管理公私钥，与模型 API Key 不同。</p>
           <button class="primary" type="submit">保存平台连接</button>
         </fieldset></form>
       </section>
@@ -55,10 +55,10 @@ onMounted(refresh)
 <p class="muted">凭证由本地引擎加密保存，保存后不回显。已有连接可直接继续使用；新凭证请另存为新连接。</p>
 <p v-if="!connections.length" class="empty">尚未配置平台连接。</p>
 <dl v-for="item in connections" :key="item.id"><dt>连接名称</dt><dd>{{ item.name }}</dd><dt>凭证</dt><dd>已配置 · 加密保存</dd><dt>查询范围</dt><dd>{{ item.region || '全部地域' }} / {{ item.zone || '全部可用区' }}</dd></dl>
-<RouterLink class="primary settings-link" to="/cloud-gpu">前往接口调试 →</RouterLink>
+<RouterLink class="primary settings-link" to="/cloud-gpu">前往云 GPU 平台 →</RouterLink>
 <p class="muted">保存仅写入本地配置，不验证平台认证。</p>
 <a href="https://www.compshare.cn/docs/gpus/operationexample" target="_blank" rel="noopener noreferrer">官方接口与密钥说明 ↗</a>
 </section></div></div>
 </template>
 <style scoped src="../../cloud-gpu.css"></style>
-<style scoped>.settings-link{display:inline-block;padding:12px;border-radius:8px;margin:12px 0}</style>
+<style scoped>.gpu-page{padding:16px 24px;gap:12px}.gpu-page>header h2{font-size:18px;margin:0 0 4px}.gpu-grid{gap:12px;align-items:start}.gpu-card{padding:16px}.query-options summary{cursor:pointer;font-size:13px;color:var(--ink-soft)}.query-options[open]{display:grid;gap:12px}.query-options .fields{margin:12px 0}.settings-link{display:inline-block;padding:12px;border-radius:8px;margin:12px 0}</style>

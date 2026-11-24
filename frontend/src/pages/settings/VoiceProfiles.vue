@@ -337,7 +337,7 @@ onBeforeUnmount(() => { if (previewUrl.value.startsWith('blob:')) URL.revokeObje
       </div>
     </header>
 
-    <div class="voice-metrics">
+    <div v-if="voices.length" class="voice-metrics">
       <article class="voice-metric metric-blue"><span><Mic2 /></span><div><small>总音色数</small><strong>{{ voices.length }}</strong><em>来自音色库</em></div><i></i></article>
       <article class="voice-metric metric-green"><span><Check /></span><div><small>可用音色</small><strong>{{ voices.length }}</strong><em>占比 {{ voices.length ? 100 : 0 }}%</em></div><i></i></article>
       <article class="voice-metric metric-orange"><span><AlertTriangle /></span><div><small>待补全参考文本</small><strong>{{ exceptionCount }}</strong><em>{{ exceptionCount ? '建议尽快补全' : '状态正常' }}</em></div><i></i></article>
@@ -345,7 +345,7 @@ onBeforeUnmount(() => { if (previewUrl.value.startsWith('blob:')) URL.revokeObje
       <article class="voice-metric metric-cyan"><span><AudioLines /></span><div><small>近 7 日新增</small><strong>{{ recentCount }}</strong><em>实时统计</em></div><i></i></article>
     </div>
 
-    <div class="voice-toolbar">
+    <div v-if="voices.length" class="voice-toolbar">
       <label class="voice-search"><Search :size="16" /><input v-model="search" type="search" aria-label="搜索音色" placeholder="搜索音色名称、文件或引擎…" @input="page = 1" /></label>
       <select v-model="engineFilter" aria-label="配音引擎筛选" @change="page = 1"><option value="">配音引擎</option><option value="index_tts">IndexTTS</option><option value="moss_tts">MOSS-TTS</option><option value="cosyvoice">CosyVoice</option><option value="qwen3_tts">Qwen3-TTS（兼容）</option></select>
       <select v-model="languageFilter" aria-label="语言筛选" @change="page = 1"><option value="">全部语言</option><option value="zh-CN">中文</option><option value="en-US">英文</option><option value="yue-HK">粤语</option></select>
@@ -356,11 +356,11 @@ onBeforeUnmount(() => { if (previewUrl.value.startsWith('blob:')) URL.revokeObje
     </div>
 
     <div class="voice-table-card">
-      <div class="voice-table-head">
+      <div v-if="voices.length" class="voice-table-head">
         <span>音色名称</span><span>配音引擎</span><span>原始文件</span><span>参考文本状态</span><span>可用性</span><span>使用项目数</span><span>试听</span><span>最近更新</span><span>操作</span>
       </div>
       <div v-if="loading" class="voice-table-empty"><RefreshCw class="spin" :size="22" /> 正在加载音色…</div>
-      <div v-else-if="!pagedVoices.length" class="voice-table-empty"><Mic2 :size="25" /><strong>没有匹配的音色</strong><button type="button" @click="resetFilters">清除筛选</button></div>
+      <div v-else-if="!pagedVoices.length" class="voice-table-empty"><Mic2 :size="25" /><strong>{{ voices.length ? '没有匹配的音色' : '尚未创建音色' }}</strong><button v-if="voices.length" type="button" @click="resetFilters">清除筛选</button><button v-else type="button" @click="openCreate">新建第一个音色</button></div>
       <article v-for="(voice, index) in pagedVoices" v-else :key="voice.id" class="voice-table-row" :class="{ selected: voice.id === selectedVoiceId }">
         <span class="voice-name"><i :class="`avatar-${index % 5}`"><Mic2 :size="15" /></i><strong>{{ voice.name }}</strong></span>
         <span><strong>{{ engineLabel(voice.tts_engine) }}</strong><small class="voice-language">{{ languageLabel(voice.language || 'zh-CN') }}</small></span>
@@ -376,17 +376,11 @@ onBeforeUnmount(() => { if (previewUrl.value.startsWith('blob:')) URL.revokeObje
           <button class="danger" type="button" title="删除音色" aria-label="删除音色" @click="remove(voice)"><Trash2 :size="13" /></button>
         </span>
       </article>
-      <footer class="voice-pagination">
+      <footer v-if="filteredVoices.length" class="voice-pagination">
         <span>共 {{ filteredVoices.length }} 条</span>
         <div><button type="button" :disabled="page <= 1" aria-label="上一页" @click="page--"><ChevronLeft :size="15" /></button><span class="active">{{ page }}</span><span>/ {{ totalPages }}</span><button type="button" :disabled="page >= totalPages" aria-label="下一页" @click="page++"><ChevronRight :size="15" /></button></div>
         <select v-model="pageSize" aria-label="每页音色数" @change="page = 1"><option :value="10">10 条/页</option><option :value="20">20 条/页</option><option :value="50">50 条/页</option></select>
       </footer>
-    </div>
-
-    <div class="voice-bottom-cards">
-      <article><span class="red"><AlertTriangle /></span><div><small>缺少参考文本</small><strong>{{ exceptionCount }}</strong><button type="button" @click="onlyExceptions = true; page = 1">查看详情 <ChevronRight :size="13" /></button></div></article>
-      <article><span class="orange"><FileText /></span><div><small>文本已就绪</small><strong>{{ textReadyCount }}</strong><button type="button" @click="textFilter = 'ready'; page = 1">查看详情 <ChevronRight :size="13" /></button></div></article>
-      <article><span class="blue"><Clock3 /></span><div><small>最近新增</small><strong>{{ recentCount }}</strong><button type="button" @click="showRecent">查看详情 <ChevronRight :size="13" /></button></div></article>
     </div>
 
     <Transition name="drawer">

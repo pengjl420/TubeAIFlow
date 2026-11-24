@@ -347,6 +347,8 @@ backend\.venv\Scripts\python.exe scripts\verify_long_form_delivery.py --qa-repor
 
 ## 0.5 后续 Agent 的读取与更新规则
 
+2026-11-24 启动入口补充：新增 macOS 双击入口 `Start_TubeAiFolw_Mac.command` 与 `scripts/launch_mac.py`，自动创建独立 `.venv-mac`、按指纹安装基础后端和前端依赖、检查固定端口、等待健康检查后打开浏览器，重复启动通过文件锁避免重复进程，Control+C 清理本次进程组，日志位于 `runtime/mac`。已在 macOS 验证依赖安装、后端健康检查、前端启动及浏览器发出的项目/设置等 API 返回 200。仅提供基础 Web 启动，尚未完成 macOS DPAPI 替代、本地 TTS 或 Premiere 转换适配，不表示完整 macOS 生产支持。
+
 2026-11-18 图片模型范围调整：移除 Seedream 5.0 Pro 注册与调用，图片生成仅支持 Seedream 5.0 Flash（`doubao-seedream-5-0-flash-260915`）。旧 Pro 设置和项目配置加载后使用 Flash，保留历史图片与审计记录；未完成的 Pro 风格测试执行时报错，须新建 Flash 测试。验证：相关 Backend `49 passed`；Frontend `7 passed`；`npm run build` 成功。
 
 2026-11-18 范围调整：全面移除本地 LLM、语音识别与精细字幕对齐、Scene 视频预览、独立本地视频拼接。AI 分段与语义分镜仅使用 DeepSeek BYOK；保留按 TTS 段落实际时长生成的基础字幕、SRT、素材审阅、TTS 和 PRPROJ 交付。旧 Scene 预览活动任务在启动恢复时终止，历史文件和数据库记录保留但不执行。此决策优先于下文的历史规划。本次验证：Backend `324 passed`；Frontend `7 passed`；`npm run build` 成功。
@@ -362,6 +364,8 @@ backend\.venv\Scripts\python.exe scripts\verify_long_form_delivery.py --qa-repor
 4. 独立 CLI 中存在、但没有接入 FastAPI 项目 Workflow 的能力，只能标记为“部分实现”。
 5. 新增或完成一个产品模块时，必须同步修改本节对应状态。
 6. 删除、替换或降级既有能力时，也必须同步修改本节，不能让本节继续宣称已经实现。
+
+2026-11-24 页面优化补充：公共主视图样式限定到 `.taf-main`，风格中心改用容器宽度布局并折叠高级规则；音色中心使用紧凑统计和独立空库引导，移除重复统计；配音说明不再占用侧栏，批量生产按创建/监控状态收放表单。项目非 Scene 阶段隐藏 Scene 导航，设置页优先显示路径、折叠清理运行状态与非默认 TTS 配置，并独立执行环境检测。补充风格未保存保护、批次刷新过期提示、Scene 异步响应隔离和卸载后停止轮询；云 GPU 刷新状态等待实例查询结束。当前已在开发环境检查主要空态与响应式布局，真实项目/运行中任务、Windows 缩放与付费 Provider 未做端到端验收。
 
 ## 0.6 已确认的产品范围决策（2026-09-13）
 

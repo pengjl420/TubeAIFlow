@@ -40,8 +40,7 @@ small, .muted { line-height: 1.45; }
 .taf-page-heading p { color: #748096; font-size: 12px; }
 .taf-page-heading > div { min-width: 0; }
 .taf-page-heading > div p { max-width: 720px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.voice-page .page-layout,
-.local-merge-page .local-merge-layout { grid-template-columns: minmax(540px, 1fr) minmax(250px, 310px); }
+.voice-page .page-layout { grid-template-columns: minmax(0, 1fr); }
 .voice-page .flow-info,
 .local-merge-page .queue-summary { align-self: start; overflow: hidden; padding: 0; }
 .voice-page .flow-info > summary,
@@ -143,3 +142,18 @@ small, .muted { line-height: 1.45; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { scroll-behavior: auto !important; transition-duration: .01ms !important; animation-duration: .01ms !important; animation-iteration-count: 1 !important; }
 }
+
+/* Production density: support information never reserves an empty column. */
+.voice-page > .flow-info { margin: 12px 0; box-shadow: none; }
+.voice-page > .flow-info > summary { min-height: 40px; grid-template-columns: minmax(0,1fr) 18px; padding: 8px 12px; }
+.voice-page > .flow-info > summary .panel-icon, .voice-page > .flow-info > summary p { display: none; }
+.voice-page > .flow-info > ol { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 12px; }
+.taf-main .voice-metrics { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
+.taf-main .voice-metric { flex: 1 1 150px; min-height: 64px; padding: 10px 12px; box-shadow: none; }
+.taf-main .voice-metric:nth-child(n) { min-height: 64px; }
+.taf-main .voice-metric > span, .taf-main .voice-metric > i, .taf-main .voice-metric em { display: none; }
+.taf-main .voice-metric > div { display: flex; align-items: center; gap: 10px; width: 100%; }
+.taf-main .voice-metric strong { font-size: 22px; margin-left: auto; }
+.taf-main .voice-table-empty { min-height: 160px; }
+.settings-design-shell .setting-grid { align-items: start; }
+@media(max-width:680px) { .voice-page > .flow-info > ol { grid-template-columns:1fr; } }

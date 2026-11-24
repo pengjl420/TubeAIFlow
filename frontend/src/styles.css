@@ -261,7 +261,7 @@ a:focus-visible {
   gap: 10px;
 }
 
-main {
+.taf-main {
   margin: 0 auto;
   max-width: 1480px;
   padding: 38px 42px 64px;
@@ -2633,7 +2633,7 @@ body {
 .create-menu-popover button:hover { background: #f0f7f6; color: var(--teal); }
 .create-menu-popover button span { display: grid; gap: 2px; }
 .create-menu-popover small { color: var(--muted); font-size: 10px; }
-main { max-width: 1640px; padding: 30px 34px 64px; }
+.taf-main { max-width: 1640px; padding: 30px 34px 64px; }
 
 .page-header { align-items: flex-end; display: flex; gap: 24px; justify-content: space-between; }
 .page-header h1 { margin: 5px 0 8px; }
@@ -3861,7 +3861,7 @@ button.metric-card { border: 1px solid var(--line); }
   .topbar { height: 62px; padding: 0 16px; }
   .topbar-eyebrow { display: block; }
   .topbar-batch-link { display: none; }
-  main { padding: 25px 16px 44px; }
+  .taf-main { padding: 25px 16px 44px; }
   .dashboard-hero, .project-hero, .section-toolbar, .page-title { align-items: flex-start; flex-direction: column; }
   .settings-sticky-header {
     align-items: center;
@@ -4134,7 +4134,7 @@ body::-webkit-scrollbar-track,
   font-size: 14px;
 }
 
-main {
+.taf-main {
   max-width: 1560px;
   padding: 34px 40px 70px;
 }
@@ -4729,7 +4729,7 @@ input[type='range']::-moz-range-thumb {
     padding: 7px 11px;
   }
 
-  main {
+  .taf-main {
     padding: 24px 14px 42px;
   }
 
@@ -4771,7 +4771,7 @@ input[type='range']::-moz-range-thumb {
 
 @media (min-width: 681px) {
   .topbar { gap: 18px; height: 66px; padding: 0 28px; }
-  main { max-width: 1640px; padding: 30px 34px 64px; }
+  .taf-main { max-width: 1640px; padding: 30px 34px 64px; }
 }
 
 @media (max-width: 900px) and (min-width: 681px) {

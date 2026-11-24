@@ -33,7 +33,7 @@ async function refresh() {
     if (disposed) return
     connections.value = rows
     error.value = ''
-    void Promise.allSettled(rows.map(async connection => {
+    await Promise.allSettled(rows.map(async connection => {
       if (querying.has(connection.id)) return
       querying.add(connection.id)
       const generation = generations[connection.id] || 0
@@ -92,14 +92,14 @@ onUnmounted(() => { disposed = true; if (timer) clearInterval(timer) })
     <p v-if="error" class="error-box" role="alert">{{ error }}</p>
     <div class="connection-strip">
       <span class="connection-count">{{ connections.length }} 个连接</span>
-      <p v-if="!connections.length" class="connection-empty">{{ refreshing ? '正在读取平台连接…' : '尚无连接，请前往连接设置配置 AccessKey。' }}</p>
+      <p v-if="!connections.length" class="connection-empty">{{ refreshing ? '正在读取平台连接…' : '尚无连接，请先配置平台连接。' }}</p>
       <details v-for="connection in connections" :key="connection.id" class="connection-detail">
         <summary><span class="connection-dot" :class="{ failed: snapshots[connection.id]?.error, waiting: !snapshots[connection.id]?.updatedAt }"></span>{{ connection.name }}<span v-if="snapshots[connection.id]?.error" class="failure">查询异常</span></summary>
         <div class="connection-info"><strong>{{ connection.provider === 'compute.compshare' ? '优云智算' : connection.provider }}</strong><span>{{ connection.region || '全部地域' }} / {{ connection.zone || '全部可用区' }}</span><span>最近成功刷新：{{ snapshots[connection.id]?.updatedAt || '等待查询' }}</span></div>
       </details>
-    </div>
+    <RouterLink v-if="!connections.length && !refreshing" to="/settings/cloud-gpu">配置平台连接 →</RouterLink></div>
     <p v-for="connection in connections.filter(item => snapshots[item.id]?.error)" :key="connection.id" class="error-box" role="alert">{{ connection.name }}：{{ snapshots[connection.id]?.error }}（保留上次数据）</p>
-    <section class="gpu-card">
+    <section v-if="connections.length" class="gpu-card">
       <div class="section-heading"><h2>GPU 实例</h2><span class="instance-count">{{ resources.length }} 个实例</span></div>
       <div class="table-scroll"><table><thead><tr><th>实例 / 平台连接</th><th>状态</th><th>地域 / 可用区</th><th>GPU</th><th>类型</th><th>操作</th></tr></thead><tbody>
         <tr v-for="item in resources" :key="key(item)"><td><strong>{{ item.name || '未命名实例' }}</strong><small>{{ item.instance_id }}</small><small>{{ item.connection.name }}</small></td><td><span class="status-pill" :class="{ running: item.state === 'Running' }">{{ states[item.state] || item.state }}</span><small v-if="error || snapshots[item.connection.id]?.error">状态待更新</small></td><td>{{ item.region || '—' }}<small>{{ item.zone || '—' }}</small></td><td>{{ item.gpu_type || '未提供型号' }} × {{ item.gpu_count }}</td><td>{{ item.is_spot ? '抢占式' : '非抢占式' }}</td><td><div class="row-actions"><span :title="disabledReason(item, 'start')"><button class="primary" :disabled="!!disabledReason(item, 'start')" @click="power(item, 'start')"><Power :size="14" />开机</button></span><span :title="disabledReason(item, 'stop')"><button :disabled="!!disabledReason(item, 'stop')" @click="power(item, 'stop')"><Square :size="14" />关机</button></span><button @click="logTarget = item"><ScrollText :size="14" />操作日志</button></div></td></tr>

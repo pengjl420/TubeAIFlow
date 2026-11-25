@@ -26,13 +26,13 @@ class _MemoryStatus(ctypes.Structure):
     ]
 
 
-def hardware_status() -> dict:
+def hardware_status(*, probe_video_encoders: bool = True) -> dict:
     settings = get_settings()
     memory = _memory_status()
     disk_path = _existing_parent(settings.workspace_dir)
     disk = shutil.disk_usage(disk_path)
     gpus, cuda_version = _nvidia_status()
-    encoders = _hardware_encoders(settings.ffmpeg_path)
+    encoders = _hardware_encoders(settings.ffmpeg_path) if probe_video_encoders else []
     ffmpeg_available = bool(_resolve_executable(settings.ffmpeg_path))
     total_ram_gb = round(memory["total_bytes"] / 1024**3, 1) if memory else None
     free_disk_gb = round(disk.free / 1024**3, 1)

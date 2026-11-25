@@ -102,7 +102,7 @@ async function approveAsset(assetId: string) {
   try {
     await updateVisualStyleAssetStatus(selected.value.id, assetId, 'approved')
     await loadAssets(selected.value.id)
-    message.value = '风格资产已批准，可参与后续项目的本地匹配'
+    message.value = '风格资产已批准'
   } catch (reason) {
     error.value = reason instanceof Error ? reason.message : '批准风格资产失败'
   }
@@ -191,7 +191,7 @@ async function archiveStyle() {
     await archiveVisualStyle(selected.value.id)
     selectedId.value = ''
     await load()
-    message.value = '风格已归档，已绑定项目仍可继续使用原发布版本'
+    message.value = '风格已归档'
   } catch (reason) { error.value = reason instanceof Error ? reason.message : '归档失败' }
   finally { saving.value = false }
 }
@@ -278,7 +278,7 @@ onBeforeUnmount(() => { stopTestPolling(); window.removeEventListener('beforeunl
       </aside>
       <section v-if="selected" class="style-editor">
         <div class="panel-heading"><div><h2>{{ selected.name }}</h2><small v-if="dirty" role="status">有未保存修改</small></div><div><button @click="duplicate"><Copy :size="15" />复制</button><button v-if="canEdit" :disabled="saving" @click="archiveStyle"><Archive :size="15" />归档</button><button v-if="canEdit" :disabled="saving" @click="saveDraft"><Save :size="15" />{{ dirty ? '保存草稿' : '已保存' }}</button><button v-if="canEdit" class="primary" :disabled="saving" @click="publish"><Check :size="15" />发布版本</button></div></div>
-        <div v-if="selected.builtin_key" class="notice">这是内置兼容风格。复制后即可修改，不会破坏旧项目。</div>
+        <div v-if="selected.builtin_key" class="notice">这是内置风格。复制后可编辑自己的版本。</div>
         <div class="style-form-grid">
           <label><span>风格名称</span><input v-model="draft.name" :disabled="!canEdit" /></label><label><span>标签</span><input v-model="tagsText" :disabled="!canEdit" placeholder="纪录片，写实，电影感" /></label>
           <label class="wide"><span>说明</span><input v-model="draft.description" :disabled="!canEdit" /></label>

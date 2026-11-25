@@ -5,6 +5,7 @@ import binascii
 import json
 import time
 from email.utils import parsedate_to_datetime
+from functools import partial
 from pathlib import Path
 
 import httpx
@@ -13,7 +14,7 @@ from PIL import Image
 from app.config import Settings, get_settings
 from app.infrastructure import process_runner as task_control
 from app.integrations.tts.runner_io import write_json
-from app.providers import ImageBatchRequest
+from app.providers import ImageBatchRequest, ImageProviderRuntime, provider_registry
 
 
 SEEDREAM_BASE_URL = "https://ark.cn-beijing.volces.com/api/v3"
@@ -265,4 +266,14 @@ def generate_batch(
                 "failed": failed,
                 "total": len(request.jobs),
             },
+        )
+
+
+def bind_builtin_provider_runtimes() -> None:
+    if not provider_registry.is_executable("image.seedream_5_flash"):
+        provider_registry.bind_runtime(
+            "image.seedream_5_flash",
+            ImageProviderRuntime(
+                generate_batch=partial(generate_batch, model_id=SEEDREAM_FLASH_MODEL_ID)
+            ),
         )

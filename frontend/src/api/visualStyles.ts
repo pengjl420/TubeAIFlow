@@ -1,5 +1,4 @@
 import { apiClient, unwrap } from './client'
-import type { Project } from '../types/project'
 
 export interface MotionPreset {
   type?: string
@@ -152,11 +151,4 @@ export async function updateVisualStyleAssetStatus(
 
 export async function getVisualStyleTest(runId: string): Promise<StyleTestRun> {
   return unwrap<StyleTestRun>(await apiClient.get(`/visual-styles/tests/${runId}`))
-}
-
-export async function bindProjectVisualStyle(projectId: string, revisionId: string, applyExisting = false): Promise<Project> {
-  return unwrap<Project>(await apiClient.put(`/visual-styles/projects/${projectId}`, {
-    revision_id: revisionId,
-    apply_existing: applyExisting,
-  }))
 }

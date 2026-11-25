@@ -94,12 +94,6 @@ export interface FfmpegInstallResult {
   status: FfmpegStatus
 }
 
-export interface PremiereStatus {
-  installed: boolean
-  path: string | null
-  configured_path: string | null
-}
-
 export interface HardwareStatus {
   rating: 'recommended' | 'compatible' | 'limited'
   os: { name: string; release: string; version: string }
@@ -149,10 +143,6 @@ export async function clearSystemSecret(field: string): Promise<SystemSettings> 
 
 export async function getFfmpegStatus(): Promise<FfmpegStatus> {
   return unwrap<FfmpegStatus>(await apiClient.get('/settings/ffmpeg/status'))
-}
-
-export async function getPremiereStatus(): Promise<PremiereStatus> {
-  return unwrap<PremiereStatus>(await apiClient.get('/settings/premiere/status'))
 }
 
 export async function getHardwareStatus(): Promise<HardwareStatus> {

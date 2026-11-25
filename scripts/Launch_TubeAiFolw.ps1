@@ -48,12 +48,12 @@ try {
     }
     & $python --version
     Assert-Exit 'Python environment'
-    $requirements = @(Get-ChildItem -LiteralPath $backend -Filter 'requirements*.txt' | ForEach-Object FullName)
-    $backendHash = Get-DependencyHash ($requirements + (Join-Path $backend '.venv\pyvenv.cfg'))
-    $backendStamp = Join-Path $backend '.venv\tubeaifolw-dependencies.hash'
+    $requirements = Join-Path $backend 'requirements-core.txt'
+    $backendHash = Get-DependencyHash @($requirements, (Join-Path $backend '.venv\pyvenv.cfg'))
+    $backendStamp = Join-Path $backend '.venv\tubeaifolw-core-dependencies.hash'
     if ($Action -eq 'repair' -or -not (Test-Path -LiteralPath $backendStamp) -or (Get-Content -Raw -LiteralPath $backendStamp).Trim() -ne $backendHash) {
         Push-Location $backend
-        try { & $python -m pip install -r requirements.txt; Assert-Exit 'Backend dependency installation' } finally { Pop-Location }
+        try { & $python -m pip install -r requirements-core.txt; Assert-Exit 'Backend dependency installation' } finally { Pop-Location }
         Set-Content -LiteralPath $backendStamp -Value $backendHash -Encoding ASCII
     }
     $frontendStamp = Join-Path $frontend 'node_modules\.tubeaifolw-dependencies.hash'

@@ -1,5 +1,4 @@
-# Compatibility install used by the Windows launcher.  CI and cloud-provider-only
-# environments can install requirements-core.txt without the multi-gigabyte CUDA stack.
+# Optional full local AI dependency set. Both launchers install requirements-core.txt.
 -r requirements-core.txt
 -r requirements-local-ai-cu128.txt
 -r requirements-tts.txt

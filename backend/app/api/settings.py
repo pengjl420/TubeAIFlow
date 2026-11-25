@@ -75,12 +75,7 @@ def get_ffmpeg_status() -> dict:
 def get_hardware_status() -> dict:
     from app.services.settings import hardware_service
 
-    return {"success": True, "data": hardware_service.hardware_status()}
-
-
-@router.get("/settings/premiere/status")
-def get_premiere_status() -> dict:
-    return {"success": True, "data": system_settings_service.get_premiere_status()}
+    return {"success": True, "data": hardware_service.hardware_status(probe_video_encoders=False)}
 
 
 @router.post("/settings/ffmpeg/install")

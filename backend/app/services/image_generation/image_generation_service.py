@@ -4,7 +4,6 @@ import hashlib
 import json
 import logging
 import random
-from functools import partial
 from pathlib import Path
 
 from PIL import Image
@@ -15,9 +14,8 @@ from app.infrastructure.project_layout import ensure_project_dirs, get_project_w
 from app.infrastructure.serialization import stable_json_hash
 from app.integrations.image_generation.seedream import (
     SEEDREAM_BASE_URL,
-    SEEDREAM_FLASH_MODEL_ID,
     SEEDREAM_SIZE,
-    generate_batch as generate_seedream_batch,
+    bind_builtin_provider_runtimes,
 )
 from app.models.media import (
     LIBRARY_ROLE_PROJECT_GENERATED,
@@ -768,13 +766,3 @@ def _sha256(path: Path) -> str:
         for chunk in iter(lambda: source.read(1024 * 1024), b""):
             digest.update(chunk)
     return digest.hexdigest()
-
-
-def bind_builtin_provider_runtimes() -> None:
-    if not provider_registry.is_executable("image.seedream_5_flash"):
-        provider_registry.bind_runtime(
-            "image.seedream_5_flash",
-            ImageProviderRuntime(
-                generate_batch=partial(generate_seedream_batch, model_id=SEEDREAM_FLASH_MODEL_ID)
-            ),
-        )

@@ -6,7 +6,6 @@ from pydantic import BaseModel, Field
 from sqlmodel import Session
 
 from app.database import get_session
-from app.services.projects import project_service
 from app.services.visual_styles import style_asset_service, style_service, style_test_queue
 
 
@@ -47,11 +46,6 @@ class TestStyleRequest(BaseModel):
     revision_id: str | None = None
     scene_description: str
     candidates: int = Field(default=1, ge=1, le=4)
-
-
-class BindProjectStyleRequest(BaseModel):
-    revision_id: str
-    apply_existing: bool = False
 
 
 class UpdateStyleAssetStatusRequest(BaseModel):
@@ -225,29 +219,6 @@ def get_test_image(run_id: str, index: int, session: Session = Depends(get_sessi
         if not path.is_file():
             fail("测试图片文件不存在", 404)
         return FileResponse(path, media_type="image/png", filename=path.name)
-    except LookupError as exc:
-        fail(str(exc), 404)
-    except ValueError as exc:
-        fail(str(exc))
-
-
-@router.put("/projects/{project_id}")
-def bind_project_style(
-    project_id: str,
-    payload: BindProjectStyleRequest,
-    session: Session = Depends(get_session),
-) -> dict:
-    project = project_service.get_project(session, project_id)
-    if not project:
-        fail("项目不存在", 404)
-    try:
-        revision = style_service.get_revision(session, payload.revision_id)
-        if revision.status != "published":
-            raise ValueError("项目只能绑定已发布的风格版本")
-        updated = project_service.update_project_visual_style(
-            session, project, revision, apply_existing=payload.apply_existing
-        )
-        return ok(project_service.get_project_response(session, updated))
     except LookupError as exc:
         fail(str(exc), 404)
     except ValueError as exc:

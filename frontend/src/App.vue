@@ -1,13 +1,12 @@
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted, ref } from 'vue'
 import { useRoute } from 'vue-router'
-import { AudioLines, Cloud, FolderKanban, Image, Layers3, Mic2, Settings2 } from 'lucide-vue-next'
+import { AudioLines, Cloud, Image, Mic2, Settings2 } from 'lucide-vue-next'
 import AppFeedback from './components/common/AppFeedback.vue'
 import { getEngineHealth } from './api/client'
 
 const route = useRoute()
 const navigation = [
-  { label: '生产工作区', items: [{ to: '/projects', label: '项目', icon: FolderKanban }, { to: '/batches', label: '批量生产', icon: Layers3 }] },
   { label: '独立工具', items: [
     { to: '/voice-generation', label: '配音生成', icon: Mic2 },
   ] },
@@ -42,7 +41,7 @@ onBeforeUnmount(() => {
 <template>
   <div class="app-shell taf-shell">
     <aside class="sidebar taf-sidebar">
-      <RouterLink class="brand taf-brand" to="/projects" aria-label="前往项目">
+      <RouterLink class="brand taf-brand" to="/voice-generation" aria-label="前往配音生成">
         <img class="brand-mark taf-brand-mark" src="/brand/tubeaifolw-logo.png" alt="" width="32" height="32" />
         <strong>TubeAiFolw</strong>
       </RouterLink>
@@ -57,7 +56,7 @@ onBeforeUnmount(() => {
       </nav>
       <div class="sidebar-spacer" />
       <div class="taf-system-state">
-        <div><span>运行模式</span><strong>本地</strong></div>
+        <div><span>控制端</span><strong>本地</strong></div>
         <div :class="{ offline: !engineOnline }"><i /><span>{{ engineOnline ? '本地 Engine 运行中' : '本地 Engine 未连接' }}</span></div>
       </div>
     </aside>

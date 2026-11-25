@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { onBeforeRouteLeave, onBeforeRouteUpdate, useRoute } from 'vue-router'
 import { AlertTriangle, CheckCircle2, ChevronDown, Download, RefreshCw, Save } from 'lucide-vue-next'
 
@@ -10,13 +10,11 @@ import {
   type CleanupStatus,
   getFfmpegStatus,
   getHardwareStatus,
-  getPremiereStatus,
   getSystemSettings,
   installFfmpeg,
   saveSystemSettings,
   type FfmpegStatus,
   type HardwareStatus,
-  type PremiereStatus,
   type SystemSettings,
   selectDirectory,
 } from '../../api/settings'
@@ -26,7 +24,6 @@ const route = useRoute()
 const section = computed(() => String(route.params.section || 'general'))
 const settings = ref<SystemSettings | null>(null)
 const ffmpegStatus = ref<FfmpegStatus | null>(null)
-const premiereStatus = ref<PremiereStatus | null>(null)
 const hardwareStatus = ref<HardwareStatus | null>(null)
 const loading = ref(true)
 const saving = ref(false)
@@ -52,16 +49,11 @@ const copy: Record<string, [string, string]> = {
   general: ['基础与存储', '配置本地服务、工作目录和工具路径'],
   'ai-services': ['AI 服务', '配置文本模型连接参数'],
   tts: ['配音引擎', '中文 IndexTTS、英文 MOSS-TTS、粤语 CosyVoice，保留 Qwen3-TTS'],
-  subtitles: ['基础字幕', '按 TTS 段落时长生成原稿字幕'],
   'image-generation': ['图片生成', '配置 Doubao Seedream 5.0 Flash 云端 API'],
-  render: ['渲染与编码', '检测 FFmpeg 与视频编码环境'],
-  transitions: ['转场策略', '配置场景转场比例与时长'],
   diagnostics: ['系统诊断', '检查本地运行环境'],
 }
 const title = computed(() => copy[section.value]?.[0] || '系统设置')
 const subtitle = computed(() => copy[section.value]?.[1] || '')
-const transitionTotal = computed(() => settings.value?.storyboard_transition_effects
-  .filter(item => item.enabled).reduce((sum, item) => sum + item.percentage, 0) || 0)
 const currentSnapshot = computed(() => settings.value ? JSON.stringify(settings.value) : '')
 const dirty = computed(() => Boolean(settings.value && savedSnapshot.value && currentSnapshot.value !== savedSnapshot.value))
 const validationErrors = computed(() => {
@@ -72,9 +64,6 @@ const validationErrors = computed(() => {
   if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(value.cleanup_daily_time)) issues.push('请选择有效的每日清理时间')
   if (!value.app_host.trim()) issues.push('监听地址不能为空')
   if (!Number.isInteger(value.app_port) || value.app_port < 1 || value.app_port > 65535) issues.push('端口必须为 1–65535 的整数')
-  if (transitionTotal.value !== 100) issues.push(`已启用转场比例合计必须为 100%，当前为 ${transitionTotal.value}%`)
-  if (value.storyboard_transition_duration_seconds <= 0 || value.storyboard_transition_duration_seconds > 10) issues.push('转场时长必须大于 0 且不超过 10 秒')
-  if (value.subtitle_min_cue_duration_ms <= 0 || value.subtitle_max_cue_duration_ms < value.subtitle_min_cue_duration_ms) issues.push('字幕最长时长必须大于或等于最短时长')
   return issues
 })
 
@@ -83,7 +72,7 @@ async function load() {
   try {
     settings.value = await getSystemSettings()
     savedSnapshot.value = JSON.stringify(settings.value)
-    void refreshEnvironment()
+    if (section.value === 'diagnostics') void refreshEnvironment()
     void refreshCleanupStatus()
   } catch (err) { error.value = err instanceof Error ? err.message : '系统设置加载失败' }
   finally { loading.value = false }
@@ -95,10 +84,9 @@ async function refreshEnvironment() {
   if (detecting.value) return
   detecting.value = true
   detectionError.value = ''
-  const results = await Promise.allSettled([getFfmpegStatus(), getPremiereStatus(), getHardwareStatus()])
+  const results = await Promise.allSettled([getFfmpegStatus(), getHardwareStatus()])
   if (results[0].status === 'fulfilled') ffmpegStatus.value = results[0].value
-  if (results[1].status === 'fulfilled') premiereStatus.value = results[1].value
-  if (results[2].status === 'fulfilled') hardwareStatus.value = results[2].value
+  if (results[1].status === 'fulfilled') hardwareStatus.value = results[1].value
   if (results.some(result => result.status === 'rejected')) detectionError.value = '部分环境检测失败，可重试；配置仍可编辑。'
   detecting.value = false
 }
@@ -132,7 +120,7 @@ async function chooseWorkspace() {
 async function clearDeepseekKey() {
   const confirmed = await confirmAction({
     title: '清除 DeepSeek API Key？',
-    description: '清除后，依赖 DeepSeek 的工作流将无法运行，直到重新配置密钥。',
+    description: '清除后，风格优化将无法运行，直到重新配置密钥。',
     confirmText: '清除密钥',
     tone: 'danger',
   })
@@ -159,8 +147,8 @@ async function reloadSettings() {
   if (dirty.value) {
     const confirmed = await confirmAction({
       title: '放弃未保存的修改？',
-      description: '重新检测会重新读取本地配置，当前修改将丢失。',
-      confirmText: '放弃并重新检测',
+      description: '重新加载会读取已保存的本地配置。',
+      confirmText: '放弃并重新加载',
       tone: 'warning',
     })
     if (!confirmed) return
@@ -180,27 +168,11 @@ async function downloadFfmpeg() {
   finally { saving.value = false }
 }
 
-function normalizeTransitions() {
-  if (!settings.value) return
-  const enabled = settings.value.storyboard_transition_effects.filter(item => item.enabled)
-  if (!enabled.length) enabled.push(settings.value.storyboard_transition_effects[0])
-  settings.value.storyboard_transition_effects.forEach(item => { item.percentage = 0 })
-  const base = Math.floor(100 / enabled.length)
-  enabled.forEach((item, index) => { item.enabled = true; item.percentage = base + (index < 100 - base * enabled.length ? 1 : 0) })
-}
-
-function useDetectedPremiere() {
-  if (settings.value && premiereStatus.value?.path) {
-    settings.value.premiere_pro_path = premiereStatus.value.path
-  }
-}
-
 function exportDiagnostics() {
   const report = JSON.stringify({
     generated_at: new Date().toISOString(),
     settings: settings.value,
     ffmpeg: ffmpegStatus.value,
-    premiere: premiereStatus.value,
     hardware: hardwareStatus.value,
   }, null, 2)
   const url = URL.createObjectURL(new Blob([report], { type: 'application/json' }))
@@ -228,6 +200,7 @@ async function canLeaveSettings() {
 
 onBeforeRouteLeave(canLeaveSettings)
 onBeforeRouteUpdate(canLeaveSettings)
+watch(section, (value) => { if (value === 'diagnostics' && settings.value) void refreshEnvironment() })
 onMounted(() => { window.addEventListener('beforeunload', handleBeforeUnload); void load() })
 onBeforeUnmount(() => window.removeEventListener('beforeunload', handleBeforeUnload))
 onMounted(() => { cleanupTimer = setInterval(() => { void refreshCleanupStatus() }, 15000) })
@@ -244,7 +217,7 @@ onBeforeUnmount(() => { if (cleanupTimer) clearInterval(cleanupTimer) })
       <div v-if="validationErrors.length" class="settings-validation" role="alert"><AlertTriangle :size="17" /><div><strong>请先修正以下配置</strong><span v-for="item in validationErrors" :key="item">{{ item }}</span></div></div>
 
       <div v-if="section === 'general'" class="setting-grid two general-settings">
-        <article class="setting-card"><h3>路径</h3><div class="form-list"><label><span>工作目录</span><div class="input-action"><input v-model="settings.workspace_dir" /><button @click="chooseWorkspace">浏览</button></div></label><label><span>FFmpeg</span><input v-model="settings.ffmpeg_path" /></label><label><span>ffprobe</span><input v-model="settings.ffprobe_path" /></label><label><span>Adobe Premiere Pro</span><div class="input-action"><input v-model="settings.premiere_pro_path" placeholder="Adobe Premiere Pro.exe 的完整路径" /><button v-if="premiereStatus?.path" type="button" @click="useDetectedPremiere">使用检测结果</button></div><small :class="premiereStatus?.installed ? 'status-ok' : 'status-warning'">{{ premiereStatus?.installed ? `已检测：${premiereStatus.path}` : detecting ? '正在检测 Premiere Pro…' : '未检测到 Premiere Pro' }}</small></label></div></article>
+        <article class="setting-card"><h3>路径</h3><div class="form-list"><label><span>工作目录</span><div class="input-action"><input v-model="settings.workspace_dir" /><button @click="chooseWorkspace">浏览</button></div></label><label><span>FFmpeg</span><input v-model="settings.ffmpeg_path" /></label><label><span>ffprobe</span><input v-model="settings.ffprobe_path" /></label></div></article>
         <article class="setting-card"><h3>自动清理</h3><div class="form-list">
           <label><span>启用每日自动清理</span><input v-model="settings.cleanup_enabled" type="checkbox" /></label>
           <details class="setting-help"><summary>清理运行状态 <ChevronDown /></summary><div aria-live="polite">
@@ -269,11 +242,11 @@ onBeforeUnmount(() => { if (cleanupTimer) clearInterval(cleanupTimer) })
       </div>
 
       <div v-else-if="section === 'ai-services'" class="ai-settings-accordion">
-        <article class="setting-card"><h3>DeepSeek 云端文本模型</h3><p>AI 分段与语义分镜使用此服务。</p><div class="form-list">
+        <article class="setting-card"><h3>DeepSeek 云端文本模型</h3><p>风格中心使用此服务生成风格优化建议。</p><div class="form-list">
               <label><span>基础 URL</span><input v-model="settings.deepseek_base_url" /></label>
               <label><span>模型</span><select v-model="settings.deepseek_model"><option>deepseek-v4-flash</option><option>deepseek-v4-pro</option></select></label>
               <label><span>API Key</span><input v-model="settings.deepseek_api_key" type="password" :placeholder="settings.deepseek_api_key_configured ? '已安全保存；输入新密钥可替换' : '输入 DeepSeek API Key'" /></label>
-              <label><span>超时（秒）</span><input v-model.number="settings.deepseek_timeout_seconds" type="number" /></label><label><span>复用相同输入结果</span><input v-model="settings.storyboard_llm_cache_enabled" type="checkbox" /></label>
+              <label><span>超时（秒）</span><input v-model.number="settings.deepseek_timeout_seconds" type="number" /></label>
             </div>
             <div v-if="settings.deepseek_api_key_configured" class="ai-danger-row"><span>密钥由系统安全存储，不会写入项目文件。</span><button type="button" @click="clearDeepseekKey">清除密钥</button></div>
         </article>
@@ -286,37 +259,31 @@ onBeforeUnmount(() => { if (cleanupTimer) clearInterval(cleanupTimer) })
         <details class="setting-card engine-settings"><summary>兼容引擎 <small>Qwen3-TTS</small></summary><div class="form-list"><label><span>根目录</span><input v-model="settings.qwen_tts_root" /></label><label><span>Python</span><input v-model="settings.qwen_tts_python" /></label><label><span>模型目录</span><input v-model="settings.qwen_tts_model_dir" /></label><label><span>设备</span><input v-model="settings.qwen_tts_device" /></label></div></details>
       </div>
 
-      <article v-else-if="section === 'subtitles'" class="setting-card"><h3>基础字幕</h3><p>按 TTS 段落实际音频时长分配字幕时间，文字取自原稿；请在剪辑软件中人工复核边界。</p><div class="form-list"><label><span>单条显示长度上限</span><input v-model.number="settings.subtitle_max_display_units" type="number" min="8" max="80" /></label><label><span>最短时长（ms）</span><input v-model.number="settings.subtitle_min_cue_duration_ms" type="number" /></label><label><span>最长时长（ms）</span><input v-model.number="settings.subtitle_max_cue_duration_ms" type="number" /></label></div></article>
 
       <div v-else-if="section === 'image-generation'" class="setting-stack">
-        <article class="setting-card"><h3>Doubao Seedream 5.0 <small>火山方舟 · BYOK</small></h3><div class="form-grid compact-form"><label><span>图片模型</span><select v-model="settings.image_generation_provider_id"><option value="image.seedream_5_flash">Seedream 5.0 Flash</option></select></label><label><span>单场景图片数</span><input v-model.number="settings.image_generation_candidates_per_scene" type="number" min="1" max="4" /></label><label class="wide"><span>API Key</span><input v-model="settings.seedream_api_key" type="password" :placeholder="settings.seedream_api_key_configured ? '已由 Windows DPAPI 安全保存；输入新密钥可替换' : '输入火山方舟 API Key'" /></label><label class="wide"><span>全局排除内容</span><textarea v-model="settings.image_generation_negative_prompt"></textarea></label></div><p>使用火山方舟 API Key。输出固定为 16:9、2848×1600、PNG、无明水印和 Base64 本地持久化；请求串行执行，仅对连接未建立或明确拒绝的限流请求重试，结果不确定时不自动重发。</p><p>TubeAiFolw 已禁用本地图片模型，图片只能通过用户配置的云端 API 生成。</p><div v-if="settings.seedream_api_key_configured" class="ai-danger-row"><span>密钥不会写入项目文件、任务快照或日志。</span><button type="button" @click="clearSeedreamKey">清除密钥</button></div></article>
+        <article class="setting-card"><h3>Doubao Seedream 5.0 <small>火山方舟 · BYOK</small></h3><div class="form-grid compact-form"><label><span>图片模型</span><select v-model="settings.image_generation_provider_id"><option value="image.seedream_5_flash">Seedream 5.0 Flash</option></select></label><label class="wide"><span>API Key</span><input v-model="settings.seedream_api_key" type="password" :placeholder="settings.seedream_api_key_configured ? '已由 Windows DPAPI 安全保存；输入新密钥可替换' : '输入火山方舟 API Key'" /></label><label class="wide"><span>全局排除内容</span><textarea v-model="settings.image_generation_negative_prompt"></textarea></label></div><p>使用火山方舟 API Key。输出固定为 16:9、2848×1600、PNG、无明水印和 Base64 本地持久化；请求串行执行，仅对连接未建立或明确拒绝的限流请求重试，结果不确定时不自动重发。</p><p>TubeAiFolw 已禁用本地图片模型，图片只能通过用户配置的云端 API 生成。</p><div v-if="settings.seedream_api_key_configured" class="ai-danger-row"><span>密钥不会写入项目文件、任务快照或日志。</span><button type="button" @click="clearSeedreamKey">清除密钥</button></div></article>
       </div>
 
-      <article v-else-if="section === 'transitions'" class="setting-card"><h3>转场比例（{{ transitionTotal }}%）</h3><div class="transition-table"><label v-for="item in settings.storyboard_transition_effects" :key="item.name"><strong>{{ item.name }}</strong><input v-model.number="item.percentage" type="number" :aria-label="`${item.name} 转场比例`" :disabled="!item.enabled" /><input v-model="item.enabled" type="checkbox" :aria-label="`启用 ${item.name} 转场`" @change="normalizeTransitions" /></label></div><label class="field"><span>转场时长</span><input v-model.number="settings.storyboard_transition_duration_seconds" type="number" min="0.05" max="10" step="0.05" aria-label="转场时长（秒）" /></label></article>
-
-      <article v-else-if="section === 'render'" class="setting-card"><h3>FFmpeg 状态</h3><p>{{ detecting ? '正在检测 FFmpeg…' : ffmpegStatus?.installed ? ffmpegStatus.version : '未检测到 FFmpeg' }}</p><p>{{ ffmpegStatus?.ffmpeg_path || settings.ffmpeg_path }}</p><button v-if="ffmpegStatus && !ffmpegStatus.installed" :disabled="saving || detecting" @click="downloadFfmpeg">自动安装 FFmpeg</button></article>
-
       <div v-else class="setting-stack diagnostics-stack">
-        <div v-if="hardwareStatus" class="setting-metrics four">
-          <article><div><small>运行能力</small><strong :class="`rating-${hardwareStatus.rating}`">{{ hardwareStatus.rating === 'recommended' ? '推荐配置' : hardwareStatus.rating === 'compatible' ? '兼容配置' : '受限配置' }}</strong><em>{{ hardwareStatus.ffmpeg_available ? 'FFmpeg 可用' : '需要安装 FFmpeg' }}</em></div></article>
+        <article class="setting-card"><h3>音频工具</h3><p>{{ detecting ? '正在检测 FFmpeg…' : ffmpegStatus?.installed ? ffmpegStatus.version : '未检测到 FFmpeg' }}</p><p>{{ ffmpegStatus?.ffmpeg_path || settings.ffmpeg_path }}</p><button v-if="ffmpegStatus && !ffmpegStatus.installed" :disabled="saving || detecting" @click="downloadFfmpeg">自动安装 FFmpeg</button></article>
+        <div v-if="hardwareStatus" class="setting-metrics three">
+          <article><div><small>本地配音环境</small><strong :class="`rating-${hardwareStatus.rating}`">{{ hardwareStatus.rating === 'recommended' ? '推荐配置' : hardwareStatus.rating === 'compatible' ? '兼容配置' : '受限配置' }}</strong><em>{{ hardwareStatus.ffmpeg_available ? 'FFmpeg 可用' : '需要安装 FFmpeg' }}</em></div></article>
           <article><div><small>内存</small><strong>{{ hardwareStatus.memory.total_gb ?? '未知' }} GB</strong><em v-if="hardwareStatus.memory.load_percent !== undefined">当前负载 {{ hardwareStatus.memory.load_percent }}%</em></div></article>
           <article><div><small>工作盘可用空间</small><strong>{{ hardwareStatus.disk.free_gb }} GB</strong><em>{{ hardwareStatus.disk.path }}</em></div></article>
-          <article><div><small>推荐编码器</small><strong>{{ hardwareStatus.recommended_encoder }}</strong><em>{{ hardwareStatus.hardware_encoders.length ? '已检测硬件编码' : '软件编码回退' }}</em></div></article>
         </div>
         <article v-if="hardwareStatus" class="setting-card diagnostic-table">
           <h3>本地运行环境</h3>
           <div class="table-head"><span>组件</span><span>状态</span><span>详情</span></div>
           <p><strong>操作系统</strong><b class="ok">可用</b><em>{{ hardwareStatus.os.name }} {{ hardwareStatus.os.release }} · {{ hardwareStatus.os.version }}</em></p>
           <p><strong>CPU</strong><b class="ok">{{ hardwareStatus.cpu.logical_cores ?? '—' }} 线程</b><em>{{ hardwareStatus.cpu.name }}</em></p>
-          <p><strong>GPU / CUDA</strong><b :class="hardwareStatus.gpus.length ? 'ok' : 'warn'">{{ hardwareStatus.gpus.length ? `${hardwareStatus.gpus.length} 张` : '未检测' }}</b><em>{{ hardwareStatus.gpus.length ? hardwareStatus.gpus.map(gpu => `${gpu.name} · ${gpu.vram_total_mb ?? '未知'} MB`).join('；') : '仍可使用 CPU 与软件编码' }}{{ hardwareStatus.cuda_version ? ` · CUDA ${hardwareStatus.cuda_version}` : '' }}</em></p>
-          <p><strong>硬件编码</strong><b :class="hardwareStatus.hardware_encoders.length ? 'ok' : 'warn'">{{ hardwareStatus.hardware_encoders.length ? '可用' : '回退' }}</b><em>{{ hardwareStatus.hardware_encoders.join('、') || 'libx264' }}</em></p>
+          <p><strong>GPU / CUDA</strong><b :class="hardwareStatus.gpus.length ? 'ok' : 'warn'">{{ hardwareStatus.gpus.length ? `${hardwareStatus.gpus.length} 张` : '未检测' }}</b><em>{{ hardwareStatus.gpus.length ? hardwareStatus.gpus.map(gpu => `${gpu.name} · ${gpu.vram_total_mb ?? '未知'} MB`).join('；') : '本地配音能力取决于所选引擎' }}{{ hardwareStatus.cuda_version ? ` · CUDA ${hardwareStatus.cuda_version}` : '' }}</em></p>
           <p><strong>FFmpeg</strong><b :class="hardwareStatus.ffmpeg_available ? 'ok' : 'bad'">{{ hardwareStatus.ffmpeg_available ? '可用' : '缺失' }}</b><em>{{ ffmpegStatus?.ffmpeg_path || settings.ffmpeg_path }}</em></p>
         </article>
       </div>
 
       <footer class="settings-actions">
         <div class="settings-save-state" :class="{ dirty }"><CheckCircle2 v-if="!dirty" :size="16" /><AlertTriangle v-else :size="16" /><span>{{ dirty ? '修改尚未保存' : lastSavedAt ? `${lastSavedAt.toLocaleTimeString()} 已保存` : '当前设置已同步' }}</span></div>
-        <button class="secondary-button" type="button" @click="reloadSettings"><RefreshCw />重新检测</button>
+        <button class="secondary-button" type="button" @click="reloadSettings"><RefreshCw />{{ section === 'diagnostics' ? '重新检测' : '重新加载' }}</button>
         <button v-if="section === 'diagnostics'" class="secondary-button" type="button" @click="exportDiagnostics"><Download />导出报告</button>
         <button class="primary-button" type="button" :disabled="saving || !dirty || validationErrors.length > 0" @click="save"><Save />{{ saving ? '保存中...' : dirty ? '保存设置' : '已保存' }}</button>
       </footer>

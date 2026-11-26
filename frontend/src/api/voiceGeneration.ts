@@ -4,6 +4,8 @@ export type VoiceGenerationStatus = 'queued' | 'running' | 'paused' | 'completed
 
 export interface VoiceGenerationTask {
   id: string
+  plan_id?: string | null
+  video_title?: string | null
   voice_profile_id: string
   voice_profile_name: string
   tts_engine: import('./voices').VoiceTtsEngine

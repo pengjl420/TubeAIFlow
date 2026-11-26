@@ -13,6 +13,8 @@ from app.config import get_settings
 from app.infrastructure import process_runner as task_control
 from app.infrastructure.logging_config import task_log_context
 from app.infrastructure.recycle_bin import move_existing_to_recycle_bin
+from app.models.narration import VoiceProfile
+from app.models.video_plan import VideoPlan, VideoTranscriptSegment
 from app.models.voice_generation import VoiceGenerationTask
 from app.services.narration import tts_service, voice_profile_service
 from app.shared.time import elapsed_seconds, utc_now_iso
@@ -47,33 +49,71 @@ def normalize_output_filename(value: str) -> str:
 
 
 def enqueue(
-    session: Session, *, voice_profile_id: str, text: str, output_filename: str
+    session: Session, *, voice_profile_id: str, text: str, output_filename: str,
+    plan: VideoPlan | None = None,
 ) -> VoiceGenerationTask:
-    profile = voice_profile_service.get_profile(session, voice_profile_id.strip())
-    if not profile:
-        raise ValueError("请选择有效的参考音色")
-    if not Path(profile.reference_audio_path).is_file():
-        raise ValueError("所选参考音色的音频文件不存在")
     content = text.strip()
     if not content:
         raise ValueError("请输入需要生成配音的文本")
     if len(content) > 50000:
         raise ValueError("单次配音文本不能超过 50000 个字符")
-    last_sequence = session.exec(select(func.max(VoiceGenerationTask.queue_sequence))).one()
-    task = VoiceGenerationTask(
-        id=uuid.uuid4().hex,
-        voice_profile_id=profile.id,
-        voice_profile_name=profile.name,
-        text=content,
-        output_filename=normalize_output_filename(output_filename),
-        queue_sequence=int(last_sequence or 0) + 1,
-    )
-    session.add(task)
-    session.commit()
-    session.refresh(task)
+    with _queue_state_lock:
+        if plan:
+            existing = session.exec(select(VoiceGenerationTask).where(VoiceGenerationTask.plan_id == plan.id)).first()
+            if existing:
+                return existing
+        profile = voice_profile_service.get_profile(session, voice_profile_id.strip())
+        if not profile:
+            raise ValueError("参考音色不存在，请选择有效音色")
+        if plan:
+            profile = _plan_voice(plan)
+        if not Path(profile.reference_audio_path).is_file():
+            raise ValueError("所选参考音色的音频文件不存在")
+        last_sequence = session.exec(select(func.max(VoiceGenerationTask.queue_sequence))).one()
+        task = VoiceGenerationTask(
+            id=uuid.uuid4().hex,
+            plan_id=plan.id if plan else None,
+            voice_profile_id=profile.id,
+            voice_profile_name=profile.name,
+            text=content,
+            output_filename=normalize_output_filename(output_filename),
+            queue_sequence=int(last_sequence or 0) + 1,
+        )
+        session.add(task)
+        session.commit()
+        session.refresh(task)
     with task_log_context(task.id):
         logger.info("Voice generation queued: segments=%s", len(split_transcript_lines(content)))
     return task
+
+
+def _plan_voice(plan: VideoPlan) -> VoiceProfile:
+    return VoiceProfile(
+        id=plan.voice_profile_id,
+        name=plan.voice_profile_name,
+        reference_audio_path=plan.reference_audio_path,
+        config_json=json.dumps({
+            "tts_engine": plan.tts_engine,
+            "language": plan.language,
+            "reference_audio_text": plan.reference_audio_text,
+            "cosyvoice_speed": plan.cosyvoice_speed,
+        }, ensure_ascii=False),
+    )
+
+
+def plan_segments(session: Session, plan_id: str) -> list[VideoTranscriptSegment]:
+    return list(session.exec(
+        select(VideoTranscriptSegment)
+        .where(VideoTranscriptSegment.plan_id == plan_id)
+        .order_by(VideoTranscriptSegment.position)
+    ).all())
+
+
+def clear_segment_outputs(session: Session, task: VoiceGenerationTask) -> None:
+    if task.plan_id:
+        for segment in plan_segments(session, task.plan_id):
+            segment.audio_path = None
+            segment.audio_duration = None
 
 
 def serialize_task(session: Session, task: VoiceGenerationTask) -> dict:
@@ -93,7 +133,9 @@ def serialize_task(session: Session, task: VoiceGenerationTask) -> dict:
             ).one()
             queue_position = int(ahead or 0) + int(running or 0) + 1
         data = task.model_dump()
-        profile = voice_profile_service.get_profile(session, task.voice_profile_id)
+        plan = session.get(VideoPlan, task.plan_id) if task.plan_id else None
+        data["video_title"] = plan.title if plan else None
+        profile = _plan_voice(plan) if plan else voice_profile_service.get_profile(session, task.voice_profile_id)
         profile_config = voice_profile_service.load_profile_config(profile) if profile else {}
         data["tts_engine"] = str(profile_config.get("tts_engine") or "qwen3_tts")
         data["language"] = voice_profile_service.profile_language(profile_config)
@@ -106,7 +148,7 @@ def serialize_task(session: Session, task: VoiceGenerationTask) -> dict:
         output_dir = get_settings().workspace_dir / "voice_generations" / task.id
         manifest_path = output_dir / "segments.json"
         segment_results = []
-        if manifest_path.is_file():
+        if not plan and manifest_path.is_file():
             try:
                 loaded = json.loads(manifest_path.read_text(encoding="utf-8"))
                 if isinstance(loaded, list):
@@ -116,6 +158,12 @@ def serialize_task(session: Session, task: VoiceGenerationTask) -> dict:
         result_by_index = {
             int(item.get("index", 0)): item for item in segment_results if isinstance(item, dict)
         }
+        if plan:
+            result_by_index = {
+                segment.position: {"duration": segment.audio_duration}
+                for segment in plan_segments(session, plan.id)
+                if segment.audio_path
+            }
         stem = Path(task.output_filename).stem
         data["segments"] = [
             {
@@ -188,6 +236,7 @@ def delete_task(session: Session, task: VoiceGenerationTask) -> list[str]:
                 raise ValueError("任务进程尚未停止，请先暂停并等待片刻后再删除")
             output_dir = (get_settings().workspace_dir / "voice_generations" / task.id).resolve()
             recycled = move_existing_to_recycle_bin([output_dir])
+            clear_segment_outputs(session, task)
             session.delete(task)
             session.commit()
         logger.info("Voice generation deleted")
@@ -239,41 +288,50 @@ def process_next_task() -> bool:
                 return True
             logger.info("Voice generation started: attempt=%s", task.attempt_count)
             try:
-                profile = voice_profile_service.get_profile(session, task.voice_profile_id)
+                plan = session.get(VideoPlan, task.plan_id) if task.plan_id else None
+                profile = _plan_voice(plan) if plan else voice_profile_service.get_profile(session, task.voice_profile_id)
                 if not profile:
                     raise ValueError("参考音色已被删除")
+                segments = plan_segments(session, plan.id) if plan else []
+                texts = [segment.text for segment in segments] if plan else split_transcript_lines(task.text)
                 with task_control.controlled(_runtime_id(task.id), "tts"):
                     result = tts_service.generate_segmented_audio(
-                        task.id, profile, split_transcript_lines(task.text), task.output_filename
+                        task.id, profile, texts, task.output_filename
                     )
+                if plan:
+                    outputs = {item["index"]: item for item in result["segments"]}
+                    if outputs.keys() != {segment.position for segment in segments}:
+                        raise RuntimeError("配音输出与逐字稿分段不一致")
             except Exception as exc:
                 if not isinstance(exc, task_control.TaskCancelledError):
                     logger.exception("Voice generation failed: attempt=%s", task.attempt_count)
                 else:
                     logger.info("Voice generation stopped")
                 session.rollback()
-                current = session.get(VoiceGenerationTask, task_id)
-                if current:
-                    finished = utc_now_iso()
-                    if current.status != "paused":
+                with _queue_state_lock:
+                    current = session.get(VoiceGenerationTask, task_id, populate_existing=True)
+                    if current and current.status == "running":
+                        finished = utc_now_iso()
                         current.status = "failed"
                         current.error_message = str(exc)[-4000:]
                         current.finished_at = finished
-                    current.updated_at = finished
-                    session.add(current)
-                    session.commit()
+                        current.updated_at = finished
+                        session.commit()
             else:
-                current = session.get(VoiceGenerationTask, task_id)
-                if current:
-                    finished = utc_now_iso()
-                    if current.status != "paused":
+                with _queue_state_lock:
+                    current = session.get(VoiceGenerationTask, task_id, populate_existing=True)
+                    if current and current.status == "running":
+                        finished = utc_now_iso()
+                        for segment in segments:
+                            output = outputs[segment.position]
+                            segment.audio_path = output["output_path"]
+                            segment.audio_duration = output["duration"]
                         current.status = "completed"
                         current.output_path = result["output_path"]
                         current.duration = result["duration"]
                         current.finished_at = finished
-                    current.updated_at = finished
-                    session.add(current)
-                    session.commit()
+                        current.updated_at = finished
+                        session.commit()
             logger.info(
                 "Voice generation attempt finished: status=%s",
                 current.status if current else "deleted",

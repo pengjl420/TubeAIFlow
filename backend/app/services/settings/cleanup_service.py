@@ -147,6 +147,7 @@ def run_cleanup(session: Session, settings, now: datetime) -> dict:
                 checked_path(directory, root / "voice_generations")
                 if settings.cleanup_completed_voice_tasks and expired(task.finished_at, cutoff):
                     remove_tree(directory, root / "voice_generations")
+                    voice_generation_queue.clear_segment_outputs(session, task)
                     session.delete(task)
                     session.commit()
                     report["deleted_tasks"] += 1

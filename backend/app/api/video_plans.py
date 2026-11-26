@@ -1,0 +1,103 @@
+import uuid
+
+from fastapi import APIRouter, Depends, HTTPException
+from pydantic import BaseModel, Field
+from sqlmodel import Session, select
+
+from app.database import get_session
+from app.models.video_plan import VideoPlan, VideoTranscriptSegment
+from app.models.voice_generation import VoiceGenerationTask
+from app.services.narration import voice_generation_queue as queue, voice_profile_service
+
+
+router = APIRouter(prefix="/tools/voice-generation/plans", tags=["video-plans"])
+
+
+class VideoPlanRequest(BaseModel):
+    title: str = Field(min_length=1, max_length=200)
+    original_transcript: str = Field(min_length=1, max_length=50000)
+    voice_profile_id: str = Field(min_length=1)
+    output_filename: str = Field(min_length=1, max_length=200)
+
+
+def _get_plan(session: Session, plan_id: str) -> VideoPlan:
+    plan = session.get(VideoPlan, plan_id)
+    if plan is None:
+        raise HTTPException(status_code=404, detail="视频生成计划不存在")
+    return plan
+
+
+@router.post("")
+def save_plan(payload: VideoPlanRequest, session: Session = Depends(get_session)) -> dict:
+    title = payload.title.strip()
+    lines = queue.split_transcript_lines(payload.original_transcript)
+    profile = voice_profile_service.get_profile(session, payload.voice_profile_id.strip())
+    if not title or not lines or not profile:
+        raise HTTPException(status_code=400, detail="请填写视频标题、逐字稿并选择有效音色")
+    try:
+        filename = queue.normalize_output_filename(payload.output_filename)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    config = voice_profile_service.load_profile_config(profile)
+    plan = VideoPlan(
+        id=uuid.uuid4().hex,
+        title=title,
+        original_transcript=payload.original_transcript,
+        voice_profile_id=profile.id,
+        voice_profile_name=profile.name,
+        reference_audio_path=profile.reference_audio_path,
+        tts_engine=str(config.get("tts_engine") or "qwen3_tts"),
+        language=voice_profile_service.profile_language(config),
+        reference_audio_text=str(config.get("reference_audio_text") or ""),
+        cosyvoice_speed=voice_profile_service.profile_cosyvoice_speed(config),
+        output_filename=filename,
+    )
+    session.add(plan)
+    session.flush()
+    segments = [
+        VideoTranscriptSegment(plan_id=plan.id, position=position, text=line)
+        for position, line in enumerate(lines, start=1)
+    ]
+    session.add_all(segments)
+    session.commit()
+    return {"success": True, "data": {"id": plan.id, "title": plan.title, "task_id": None}}
+
+
+@router.get("")
+def list_plans(session: Session = Depends(get_session)) -> dict:
+    rows = session.exec(
+        select(VideoPlan.id, VideoPlan.title, VoiceGenerationTask.id)
+        .outerjoin(VoiceGenerationTask, VoiceGenerationTask.plan_id == VideoPlan.id)
+        .order_by(VideoPlan.created_at.desc(), VideoPlan.id)
+    ).all()
+    return {
+        "success": True,
+        "data": [
+            {"id": plan_id, "title": title, "task_id": task_id} for plan_id, title, task_id in rows
+        ],
+    }
+
+
+@router.get("/{plan_id}")
+def get_plan(plan_id: str, session: Session = Depends(get_session)) -> dict:
+    plan = _get_plan(session, plan_id)
+    segments = queue.plan_segments(session, plan_id)
+    return {"success": True, "data": {**plan.model_dump(), "segments": segments}}
+
+
+@router.post("/{plan_id}/tts")
+def generate_plan_audio(plan_id: str, session: Session = Depends(get_session)) -> dict:
+    plan = _get_plan(session, plan_id)
+    try:
+        task = queue.enqueue(
+            session,
+            plan=plan,
+            voice_profile_id=plan.voice_profile_id,
+            text=plan.original_transcript,
+            output_filename=plan.output_filename,
+        )
+    except (OSError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    data = queue.serialize_task(session, task)
+    queue.wake_worker()
+    return {"success": True, "data": data}

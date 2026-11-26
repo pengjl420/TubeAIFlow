@@ -9,6 +9,8 @@ class ProductionAppContractTests(unittest.TestCase):
         required = {
             "/api/health",
             "/api/tools/voice-generation/tasks",
+            "/api/tools/voice-generation/plans",
+            "/api/standard-prompts",
             "/api/voices",
             "/api/compute/connections",
             "/api/compute/connections/{connection_id}/instances",
@@ -24,6 +26,7 @@ class ProductionAppContractTests(unittest.TestCase):
         active_prefixes = (
             "/api/health",
             "/api/tools/voice-generation",
+            "/api/standard-prompts",
             "/api/tools/select-directory",
             "/api/voices",
             "/api/compute/connections",

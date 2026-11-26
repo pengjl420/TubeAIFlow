@@ -1,0 +1,29 @@
+import { apiClient, unwrap } from './client'
+import type { VoiceGenerationTask } from './voiceGeneration'
+
+const plansPath = '/tools/voice-generation/plans'
+
+export interface VideoPlanSummary {
+  id: string
+  title: string
+  task_id: string | null
+}
+
+export interface VideoPlanInput {
+  title: string
+  original_transcript: string
+  voice_profile_id: string
+  output_filename: string
+}
+
+export async function listVideoPlans() {
+  return unwrap<VideoPlanSummary[]>(await apiClient.get(plansPath))
+}
+
+export async function saveVideoPlan(input: VideoPlanInput) {
+  return unwrap<VideoPlanSummary>(await apiClient.post(plansPath, input))
+}
+
+export async function generatePlanAudio(planId: string) {
+  return unwrap<VoiceGenerationTask>(await apiClient.post(`${plansPath}/${planId}/tts`))
+}

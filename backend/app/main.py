@@ -12,6 +12,8 @@ from app.api import (
     compute,
     providers,
     settings,
+    standard_prompts,
+    video_plans,
     voices,
     voice_generation,
     visual_styles,
@@ -117,4 +119,6 @@ app.include_router(providers.router, prefix="/api")
 app.include_router(settings.router, prefix="/api")
 app.include_router(voices.router, prefix="/api")
 app.include_router(voice_generation.router, prefix="/api")
+app.include_router(video_plans.router, prefix="/api")
+app.include_router(standard_prompts.router, prefix="/api")
 app.include_router(visual_styles.router, prefix="/api")

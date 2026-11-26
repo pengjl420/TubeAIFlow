@@ -4,7 +4,6 @@ import { AudioLines, CheckCircle2, ChevronLeft, ChevronRight, Clock3, Copy, Down
 import { listVoices, type VoiceProfile } from '../api/voices'
 import { voiceTagText } from '../utils/tts'
 import {
-  createVoiceGenerationTask,
   deleteVoiceGenerationTask,
   listVoiceGenerationTasks,
   pauseVoiceGenerationTask,
@@ -13,12 +12,20 @@ import {
   voiceGenerationSegmentAudioUrl,
   type VoiceGenerationTask,
 } from '../api/voiceGeneration'
+import { listStandardPrompts, TRANSCRIPT_PROMPT_KEY } from '../api/standardPrompts'
+import { generatePlanAudio, listVideoPlans, saveVideoPlan, type VideoPlanSummary } from '../api/videoPlans'
 import { confirmAction, showToast, usePageFeedback } from '../services/feedback'
 
 const voices = ref<VoiceProfile[]>([])
 const tasks = ref<VoiceGenerationTask[]>([])
 const voiceProfileId = ref('')
 const text = ref('')
+const transcriptEditor = ref<HTMLElement | null>(null)
+const title = ref('')
+const plans = ref<VideoPlanSummary[]>([])
+const selectedPlanId = ref('')
+const promptLoading = ref(false)
+const savingPlan = ref(false)
 const outputFilename = ref('配音.wav')
 const submitting = ref(false)
 const loading = ref(false)
@@ -32,16 +39,20 @@ const segmentPageSize = 5
 const lastUpdatedAt = ref<Date | null>(null)
 const error = ref('')
 let pollTimer: number | undefined
+let pageRevision = 0
+let pageRequestPending = false
 usePageFeedback(error, undefined, { errorTitle: '配音生成失败' })
 
 const transcriptLines = computed(() => text.value.split(/\r\n|\n|\r/).map(line => line.trim()).filter(Boolean))
-const ready = computed(() => Boolean(voiceProfileId.value && transcriptLines.value.length && outputFilename.value.trim()))
+const ready = computed(() => Boolean(title.value.trim() && voiceProfileId.value && transcriptLines.value.length
+  && text.value.length <= 50000 && outputFilename.value.trim()))
+const selectedPlan = computed(() => plans.value.find(plan => plan.id === selectedPlanId.value))
 const activeCount = computed(() => tasks.value.filter(task => ['queued', 'running'].includes(task.status)).length)
 const filteredTasks = computed(() => {
   const query = taskSearch.value.trim().toLocaleLowerCase()
   const priority: Record<string, number> = { running: 0, queued: 1, paused: 2, failed: 3, completed: 4 }
   return tasks.value.filter(task => statusFilter.value === 'all' || task.status === statusFilter.value)
-    .filter(task => !query || [task.id, task.output_filename, task.voice_profile_name, task.text].some(value => value.toLocaleLowerCase().includes(query)))
+    .filter(task => !query || [task.id, task.video_title || '', task.output_filename, task.voice_profile_name, task.text].some(value => value.toLocaleLowerCase().includes(query)))
     .slice().sort((a, b) => (priority[a.status] ?? 9) - (priority[b.status] ?? 9) || new Date(b.created_at).getTime() - new Date(a.created_at).getTime())
 })
 const totalPages = computed(() => Math.max(1, Math.ceil(filteredTasks.value.length / pageSize.value)))
@@ -104,40 +115,85 @@ function taskSegmentCount(task: VoiceGenerationTask) {
 }
 
 async function loadPage(silent = false) {
+  if (pageRequestPending) return
+  pageRequestPending = true
+  const revision = pageRevision
   if (!silent) loading.value = true
   try {
-    const [voiceItems, taskItems] = await Promise.all([listVoices(), listVoiceGenerationTasks()])
+    const [voiceItems, taskItems, planItems] = await Promise.all([listVoices(), listVoiceGenerationTasks(), listVideoPlans()])
+    if (revision !== pageRevision) return
     voices.value = voiceItems
     tasks.value = taskItems
+    plans.value = planItems
     lastUpdatedAt.value = new Date()
     if (!voiceProfileId.value && voiceItems.length) voiceProfileId.value = voiceItems[0].id
   } catch (err) {
-    if (!silent) error.value = err instanceof Error ? err.message : '页面数据加载失败'
+    if (!silent && revision === pageRevision) error.value = err instanceof Error ? err.message : '页面数据加载失败'
   } finally {
+    pageRequestPending = false
     loading.value = false
   }
 }
 
-async function submitTask() {
-  if (!ready.value) {
-    error.value = '请选择参考音色，并填写逐字稿和输出音频文件名'
-    return
+function updateTranscript(event: Event) {
+  text.value = (event.currentTarget as HTMLElement).innerText
+}
+
+async function copySegmentationPrompt() {
+  promptLoading.value = true
+  error.value = ''
+  try {
+    const prompt = (await listStandardPrompts()).find(item => item.key === TRANSCRIPT_PROMPT_KEY)
+    if (!prompt) throw new Error('逐字稿分段提示词不存在')
+    await copyText(prompt.content, '逐字稿分段提示词已复制')
+  } catch (err) {
+    error.value = err instanceof Error ? err.message : '读取分段提示词失败'
+  } finally {
+    promptLoading.value = false
   }
+}
+
+async function saveSegments() {
+  if (!ready.value || savingPlan.value) return
+  savingPlan.value = true
+  error.value = ''
+  try {
+    const count = transcriptLines.value.length
+    const plan = await saveVideoPlan({
+      title: title.value,
+      voice_profile_id: voiceProfileId.value,
+      original_transcript: text.value,
+      output_filename: outputFilename.value.trim(),
+    })
+    pageRevision++
+    plans.value = [plan, ...plans.value.filter(item => item.id !== plan.id)]
+    selectedPlanId.value = plan.id
+    title.value = ''
+    text.value = ''
+    if (transcriptEditor.value) transcriptEditor.value.textContent = ''
+    showToast({ title: `已保存 ${count} 条逐字稿分段`, tone: 'success' })
+  } catch (err) {
+    error.value = err instanceof Error ? err.message : '保存逐字稿分段失败'
+  } finally {
+    savingPlan.value = false
+  }
+}
+
+async function submitTask() {
+  const plan = selectedPlan.value
+  if (!plan || plan.task_id || submitting.value) return
   submitting.value = true
   error.value = ''
   try {
-    const task = await createVoiceGenerationTask({
-      voice_profile_id: voiceProfileId.value,
-      text: text.value,
-      output_filename: outputFilename.value.trim(),
-    })
+    const task = await generatePlanAudio(plan.id)
+    pageRevision++
+    plans.value = plans.value.map(item => item.id === plan.id ? { ...item, task_id: task.id } : item)
     tasks.value = [task, ...tasks.value.filter(item => item.id !== task.id)]
     showToast({
       title: `已提交 ${taskSegmentCount(task)} 个分段`,
       description: '系统将逐条生成并自动合并完整音频',
       tone: 'success',
     })
-    text.value = ''
   } catch (err) {
     error.value = err instanceof Error ? err.message : '配音任务提交失败'
   } finally {
@@ -192,7 +248,9 @@ async function deleteTask(task: VoiceGenerationTask) {
   operatingTaskId.value = task.id
   try {
     await deleteVoiceGenerationTask(task.id)
+    pageRevision++
     tasks.value = tasks.value.filter(item => item.id !== task.id)
+    plans.value = plans.value.map(plan => plan.task_id === task.id ? { ...plan, task_id: null } : plan)
     showToast({ title: '任务已删除', description: '生成文件（如有）已移入系统回收站。', tone: 'success' })
   } catch (err) {
     error.value = err instanceof Error ? err.message : '删除任务失败'
@@ -217,11 +275,12 @@ function formatDuration(value: number | null | undefined) {
 watch([taskSearch, statusFilter, pageSize], () => { taskPage.value = 1 })
 watch(totalPages, value => { if (taskPage.value > value) taskPage.value = value })
 
-onMounted(async () => {
-  await loadPage()
+onMounted(() => {
+  void loadPage()
   pollTimer = window.setInterval(() => { if (!document.hidden && activeCount.value > 0) void loadPage(true) }, 2500)
 })
 onBeforeUnmount(() => {
+  pageRevision++
   if (pollTimer !== undefined) window.clearInterval(pollTimer)
 })
 </script>
@@ -229,15 +288,19 @@ onBeforeUnmount(() => {
 <template>
   <section class="voice-page">
     <header class="taf-page-heading taf-sticky-heading">
-      <div><h1>配音生成</h1><p>配置音色与逐字稿，提交后自动生成完整音频。</p></div>
+      <div><h1>配音生成</h1><p>保存逐字稿分段后，可为视频计划生成完整音频。</p></div>
       <span class="queue-badge"><Clock3 :size="17" /> 生成队列 {{ activeCount }}</span>
     </header>
 
 
     <div class="page-layout">
       <article class="panel">
-        <header><span class="panel-icon"><AudioLines :size="21" /></span><div><h2>任务配置</h2><p>必填项完成后即可加入生成队列。</p></div></header>
-        <div class="form-grid">
+        <header><span class="panel-icon"><AudioLines :size="21" /></span><h2>新建视频生成计划</h2></header>
+        <fieldset class="form-grid plan-fields" :disabled="savingPlan">
+          <label class="field wide">
+            <span>视频标题 <b>*</b></span>
+            <input v-model="title" maxlength="200" placeholder="输入视频标题" />
+          </label>
           <label class="field">
             <span>参考音色 <b>*</b></span>
             <select v-model="voiceProfileId">
@@ -251,21 +314,41 @@ onBeforeUnmount(() => {
             <input v-model="outputFilename" maxlength="200" aria-label="输出音频文件名" placeholder="例如：人物开场白.wav" />
             <small>完整音频保留该名称；分段命名为“人物开场白_0001.wav”。</small>
           </label>
-          <label class="field wide">
-            <span>逐字稿文本 <b>*</b><em>{{ text.length }} / 50000 · {{ transcriptLines.length }} 段</em></span>
-            <textarea v-model="text" maxlength="50000" rows="6" aria-label="逐字稿文本" placeholder="每行输入一个需要单独生成的配音段落……" />
-            <small>仅以换行符作为分段边界；空行会被忽略，不按标点或字数二次切分。</small>
-          </label>
-        </div>
+          <div class="field wide">
+            <span id="original-transcript-label">原始逐字稿 <b>*</b><em>{{ text.length }} / 50000 · {{ transcriptLines.length }} 行</em></span>
+            <div ref="transcriptEditor" class="transcript-editor" :contenteditable="savingPlan ? 'false' : 'plaintext-only'"
+              role="textbox" aria-multiline="true" aria-labelledby="original-transcript-label" aria-describedby="transcript-hint"
+              :aria-invalid="text.length > 50000" @input="updateTranscript" />
+            <small id="transcript-hint">{{ text.length > 50000 ? '逐字稿超过 50000 字符，请缩短后再保存。' : '已分段稿请每行放一句，保存时会跳过空行。' }}</small>
+          </div>
+        </fieldset>
         <div v-if="transcriptLines.length" class="segment-preview">
           <strong>切段预览</strong>
           <ol><li v-for="(line, index) in transcriptLines.slice(0, 6)" :key="index"><b>{{ String(index + 1).padStart(4, '0') }}</b><span>{{ line }}</span></li></ol>
-          <small v-if="transcriptLines.length > 6">另有 {{ transcriptLines.length - 6 }} 段将在提交时一并生成</small>
+          <small v-if="transcriptLines.length > 6">另有 {{ transcriptLines.length - 6 }} 段将一并保存</small>
         </div>
-        <button class="submit-button" type="button" :disabled="!ready || submitting" @click="submitTask">
-          <Loader2 v-if="submitting" class="spin" :size="18" /><Play v-else :size="18" />
-          {{ submitting ? '正在提交…' : `生成配音（${transcriptLines.length} 段）` }}
-        </button>
+        <div class="plan-actions">
+          <button class="primary-button" type="button" :disabled="!ready || savingPlan" @click="saveSegments">
+            {{ savingPlan ? '正在保存…' : '已分段 · 保存逐字稿' }}
+          </button>
+          <button class="refresh" type="button" disabled>AI 自动分段（暂未开放）</button>
+          <button class="refresh" type="button" :disabled="promptLoading" @click="copySegmentationPrompt">
+            <Copy :size="15" /> 复制逐字稿分段提示词
+          </button>
+        </div>
+        <div class="saved-plan">
+          <label class="field">
+            <span>已保存的视频计划</span>
+            <select v-model="selectedPlanId" :disabled="submitting">
+              <option value="">{{ plans.length ? '请选择视频计划' : '暂无已保存的视频计划' }}</option>
+              <option v-for="plan in plans" :key="plan.id" :value="plan.id">{{ plan.title }}{{ plan.task_id ? '（已有配音任务）' : '' }}</option>
+            </select>
+          </label>
+          <button class="submit-button" type="button" :disabled="!selectedPlan || !!selectedPlan.task_id || submitting" @click="submitTask">
+            <Loader2 v-if="submitting" class="spin" :size="18" /><Play v-else :size="18" />
+            {{ submitting ? '正在提交…' : '为所选计划生成配音' }}
+          </button>
+        </div>
       </article>
 
 
@@ -299,7 +382,7 @@ onBeforeUnmount(() => {
           </span>
           <div class="task-main">
             <div class="task-summary">
-              <strong>{{ task.output_filename }}</strong><span>{{ task.voice_profile_name }}</span><span>{{ voiceTagText(task.tts_engine, task.language) }}</span><span>{{ taskSegmentCount(task) }} 段</span>
+              <strong>{{ task.video_title || task.output_filename }}</strong><span>{{ task.voice_profile_name }}</span><span>{{ voiceTagText(task.tts_engine, task.language) }}</span><span>{{ taskSegmentCount(task) }} 段</span>
               <div class="task-trace">
                 <span>任务 ID</span><code>{{ task.id }}</code>
                 <button type="button" :aria-label="`复制任务 ID ${task.id}`" title="复制完整任务 ID" @click="copyText(task.id, '任务 ID 已复制')">复制</button>
@@ -345,6 +428,41 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+.plan-fields { border: 0; margin: 0; min-width: 0; padding: 0; }
+.transcript-editor {
+  background: #fff;
+  border: 1px solid #dce3ec;
+  border-radius: 8px;
+  line-height: 1.7;
+  min-height: 150px;
+  overflow-wrap: anywhere;
+  padding: 11px 12px;
+  white-space: pre-wrap;
+}
+.transcript-editor:focus { border-color: #0864eb; outline: 2px solid #0864eb24; }
+.transcript-editor[aria-invalid="true"] { border-color: #d63b49; }
+.plan-actions {
+  align-items: center;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 16px;
+}
+.plan-actions .refresh { margin: 0; min-height: 38px; }
+.plan-actions button:disabled { cursor: not-allowed; opacity: .55; }
+.saved-plan {
+  align-items: end;
+  border-top: 1px solid #edf0f4;
+  display: grid;
+  gap: 12px;
+  grid-template-columns: minmax(0, 1fr) auto;
+  margin-top: 20px;
+  padding-top: 16px;
+}
+.saved-plan .submit-button { margin: 0; padding: 0 16px; width: auto; }
+@media (max-width: 600px) {
+  .saved-plan { grid-template-columns: minmax(0, 1fr); }
+}
 .voice-page{color:#172033}.queue-badge{align-items:center;background:#eaf2ff;border:1px solid #cfe0ff;border-radius:999px;color:#075bf5;display:flex;font-size:12px;font-weight:750;gap:7px;padding:8px 13px}.page-layout{align-items:start;display:grid;gap:16px;grid-template-columns:minmax(0,1fr)}.panel{background:#fff;border:1px solid #e1e7ef;border-radius:13px;box-shadow:0 5px 22px #34435f0a;padding:20px}.panel>header{align-items:center;border-bottom:1px solid #edf0f4;display:flex;gap:11px;margin:-2px 0 20px;padding-bottom:15px}.panel h2{font-size:16px;margin:0}.panel header p{color:#7b8799;font-size:11px;margin:4px 0 0}.panel-icon{align-items:center;background:#eaf2ff;border-radius:9px;color:#0864eb;display:flex;height:38px;justify-content:center;width:38px}.panel-icon.purple{background:#f1ecff;color:#7654d7}.form-grid{display:grid;gap:12px;grid-template-columns:1fr 1fr}.field{display:grid;gap:8px}.field.wide{grid-column:1/-1}.field>span{font-size:12px;font-weight:750}.field>span em{color:#8792a3;float:right;font-size:10px;font-style:normal;font-weight:500}.field b{color:#e13e49}.field input,.field select,.field textarea{background:#fff;border:1px solid #dce3ec;border-radius:8px;box-sizing:border-box;font:inherit;outline:none;padding:11px 12px;width:100%}.field textarea{line-height:1.7;resize:vertical}.field input:focus,.field select:focus,.field textarea:focus{border-color:#0864eb;box-shadow:0 0 0 3px #0864eb12}.field small{color:#8792a3;font-size:10px}.segment-preview{background:#f7f9fc;border:1px solid #e5eaf1;border-radius:9px;margin-top:17px;padding:13px}.segment-preview>strong{font-size:11px}.segment-preview ol{display:grid;gap:7px;list-style:none;margin:10px 0 4px;padding:0}.segment-preview li{display:grid;font-size:10px;gap:9px;grid-template-columns:34px 1fr}.segment-preview li b{color:#0864eb}.segment-preview li span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.segment-preview small{color:#8792a3;font-size:9px}.submit-button{align-items:center;background:#0864eb;border:0;border-radius:9px;color:#fff;display:flex;font-size:13px;font-weight:750;gap:8px;justify-content:center;margin-top:18px;min-height:46px;width:100%}.submit-button:disabled{cursor:not-allowed;opacity:.55}.flow-info.panel{padding:0;margin-top:12px}.voice-page .panel>header{margin-bottom:10px;padding-bottom:10px}.voice-page .panel>header p{display:none}.voice-page .field textarea{min-height:140px}.flow-info>summary{min-height:40px!important;padding:8px 12px!important}.flow-info>ol{display:grid;gap:17px;list-style:none;margin:0;padding:0}.flow-info li{display:grid;gap:4px;padding-left:22px;position:relative}.flow-info li:before{background:#0864eb;border-radius:50%;color:#fff;content:counter(list-item);font-size:9px;height:16px;left:0;line-height:16px;position:absolute;text-align:center;width:16px}.flow-info li b{font-size:12px}.flow-info li span{color:#68768a;font-size:10px;line-height:1.6}.task-panel{margin-top:16px}.refresh{align-items:center;background:#f7f9fc;border:1px solid #dce3ec;border-radius:7px;color:#46556b;display:flex;gap:6px;margin-left:auto;padding:7px 13px}.empty{color:#8792a3;font-size:12px;padding:25px;text-align:center}.task-list{display:grid;gap:9px}.task-row{align-items:start;border:1px solid #e8edf3;border-radius:9px;display:grid;gap:12px;grid-template-columns:auto minmax(0,1fr) auto;padding:13px}.status-icon{align-items:center;background:#f3f0ff;border-radius:50%;color:#7654d7;display:flex;height:38px;justify-content:center;width:38px}.status-icon.running{background:#eaf2ff;color:#0864eb}.status-icon.completed{background:#e6f8f1;color:#079e6b}.status-icon.failed{background:#fff0f1;color:#d63b49}.task-main{display:grid;gap:8px;min-width:0}.task-main>.task-summary{align-items:center;display:flex;flex-wrap:wrap;gap:9px}.task-main strong{font-size:12px}.task-main>.task-summary>span{background:#f2f5f9;border-radius:5px;color:#657389;font-size:9px;padding:3px 6px}.task-main>p{color:#68768a;display:-webkit-box;font-size:10px;line-height:1.5;margin:0;overflow:hidden;white-space:pre-line;-webkit-box-orient:vertical;-webkit-line-clamp:2}.task-error{color:#d63b49;font-size:10px}.full-audio{align-items:center!important;background:#f7fafc;border-radius:8px;display:grid!important;gap:9px!important;grid-template-columns:auto minmax(180px,420px) auto;padding:8px}.full-audio audio{height:32px;width:100%}.full-audio a,.segment-result a{align-items:center;color:#075bf5;display:flex;font-size:10px;font-weight:700;gap:4px}.segment-results{border-top:1px solid #edf0f4;padding-top:8px}.segment-results summary{color:#46556b;cursor:pointer;font-size:11px;font-weight:700}.segment-result{align-items:center;border-bottom:1px solid #f0f2f5;display:grid;gap:8px;grid-template-columns:34px minmax(120px,1fr) 52px minmax(180px,280px) auto;padding:8px 3px}.segment-result>b{color:#0864eb;font-size:9px}.segment-result>span{font-size:10px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.segment-result>small{color:#8792a3;font-size:9px}.segment-result audio{height:28px;width:100%}.task-meta{display:grid;gap:5px;justify-items:end;text-align:right}.task-meta b{color:#7654d7;font-size:11px}.task-meta b.running{color:#0864eb}.task-meta b.completed{color:#079e6b}.task-meta b.failed{color:#d63b49}.task-meta span{color:#8792a3;font-size:9px}.spin{animation:spin .8s linear infinite}@keyframes spin{to{transform:rotate(360deg)}}@media(max-width:1000px){.page-layout{grid-template-columns:1fr}}@media(max-width:750px){.form-grid{grid-template-columns:1fr}.field.wide{grid-column:auto}.task-row{grid-template-columns:auto 1fr}.task-meta{grid-column:2;justify-items:start;text-align:left}.segment-result{grid-template-columns:34px 1fr 52px}.segment-result audio,.segment-result a{grid-column:2/-1}.full-audio{grid-template-columns:1fr}.full-audio audio{grid-column:1}}
 
 /* Keep this page isolated from the global settings form grid. */

@@ -13,6 +13,13 @@ from app.models.project import Project
 from app.models.settings import SystemSetting
 from app.models.storyboard import SceneRevision, SubtitleCue, VisualScene
 from app.models.task import TaskRun
+from app.models.video_plan import (
+    StandardPrompt,
+    VideoPlan,
+    VideoShot,
+    VideoShotSegment,
+    VideoTranscriptSegment,
+)
 from app.models.visual_style import (
     StyleAsset,
     StyleAssetMatch,
@@ -25,6 +32,7 @@ from app.models.voice_generation import VoiceGenerationTask
 __all__ = [
     "BatchItem",
     "BatchJob",
+    "ComputeConnection",
     "GeneratedImageVariant",
     "MediaFile",
     "MediaKeyframe",
@@ -45,4 +53,9 @@ __all__ = [
     "VisualScene",
     "VoiceProfile",
     "VoiceGenerationTask",
+    "StandardPrompt",
+    "VideoPlan",
+    "VideoShot",
+    "VideoShotSegment",
+    "VideoTranscriptSegment",
 ]

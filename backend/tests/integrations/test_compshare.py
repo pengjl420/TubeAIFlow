@@ -24,7 +24,7 @@ def test_schema_migration_is_repeatable(tmp_path, monkeypatch):
     database._apply_migrations()
     database._apply_migrations()
     with engine.connect() as connection:
-        assert connection.exec_driver_sql("SELECT MAX(version) FROM schema_migrations").scalar_one() == 27
+        assert connection.exec_driver_sql("SELECT MAX(version) FROM schema_migrations").scalar_one() == database.LATEST_SCHEMA_VERSION
         columns = {row[1] for row in connection.exec_driver_sql("PRAGMA table_info(compute_connections)")}
         assert {"credential_id", "instance_id", "config_version"} <= columns
         assert "private_key" not in columns

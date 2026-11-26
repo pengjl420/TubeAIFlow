@@ -12,7 +12,7 @@ from sqlmodel import Session, SQLModel, create_engine
 from app.config import DATABASE_PATH
 
 
-LATEST_SCHEMA_VERSION = 27
+LATEST_SCHEMA_VERSION = 28
 logger = logging.getLogger(__name__)
 
 
@@ -660,6 +660,66 @@ def _apply_migrations() -> None:
             created_at VARCHAR NOT NULL
         )
     """]
+    migrations[28] = [
+        """
+        CREATE TABLE IF NOT EXISTS video_plans (
+            id VARCHAR NOT NULL PRIMARY KEY,
+            title VARCHAR NOT NULL,
+            original_transcript VARCHAR NOT NULL,
+            voice_profile_id VARCHAR NOT NULL,
+            voice_profile_name VARCHAR NOT NULL,
+            reference_audio_path VARCHAR NOT NULL,
+            tts_engine VARCHAR NOT NULL,
+            language VARCHAR NOT NULL,
+            reference_audio_text VARCHAR NOT NULL,
+            cosyvoice_speed FLOAT NOT NULL,
+            output_filename VARCHAR NOT NULL,
+            created_at VARCHAR NOT NULL
+        )
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS video_transcript_segments (
+            plan_id VARCHAR NOT NULL REFERENCES video_plans (id),
+            position INTEGER NOT NULL,
+            text VARCHAR NOT NULL,
+            audio_path VARCHAR,
+            audio_duration FLOAT,
+            PRIMARY KEY (plan_id, position)
+        )
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS video_shots (
+            plan_id VARCHAR NOT NULL REFERENCES video_plans (id),
+            position INTEGER NOT NULL,
+            visual_style VARCHAR NOT NULL,
+            original_prompt VARCHAR NOT NULL,
+            visual_description VARCHAR NOT NULL,
+            image_url VARCHAR,
+            video_url VARCHAR,
+            generation_seconds FLOAT,
+            video_duration FLOAT,
+            PRIMARY KEY (plan_id, position)
+        )
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS video_shot_segments (
+            plan_id VARCHAR NOT NULL,
+            shot_position INTEGER NOT NULL,
+            segment_position INTEGER NOT NULL,
+            PRIMARY KEY (plan_id, shot_position, segment_position),
+            FOREIGN KEY (plan_id, shot_position) REFERENCES video_shots (plan_id, position),
+            FOREIGN KEY (plan_id, segment_position) REFERENCES video_transcript_segments (plan_id, position)
+        )
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS standard_prompts (
+            key VARCHAR NOT NULL PRIMARY KEY,
+            title VARCHAR NOT NULL,
+            content VARCHAR NOT NULL,
+            updated_at VARCHAR NOT NULL
+        )
+        """,
+    ]
     with engine.begin() as connection:
         connection.exec_driver_sql(
             "CREATE TABLE IF NOT EXISTS schema_migrations "
@@ -682,10 +742,31 @@ def _apply_migrations() -> None:
                 _migrate_source_subtitles(connection)
             if version in {16, 21}:
                 _install_referential_integrity_triggers(connection)
+            if version == 28:
+                _migrate_video_plans(connection)
             connection.exec_driver_sql(
                 "INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)",
                 (version, utc_now_iso()),
             )
+
+
+def _migrate_video_plans(connection) -> None:
+    from app.models.video_plan import DEFAULT_TRANSCRIPT_PROMPT, TRANSCRIPT_PROMPT_KEY
+    from app.shared.time import utc_now_iso
+
+    columns = connection.exec_driver_sql("PRAGMA table_info(voice_generation_tasks)").fetchall()
+    if not any(column[1] == "plan_id" for column in columns):
+        connection.exec_driver_sql(
+            "ALTER TABLE voice_generation_tasks ADD COLUMN plan_id VARCHAR REFERENCES video_plans (id)"
+        )
+    connection.exec_driver_sql(
+        "CREATE UNIQUE INDEX IF NOT EXISTS uq_voice_generation_tasks_plan ON voice_generation_tasks (plan_id)"
+    )
+    connection.exec_driver_sql(
+        "INSERT INTO standard_prompts (key, title, content, updated_at) VALUES (?, ?, ?, ?) "
+        "ON CONFLICT(key) DO NOTHING",
+        (TRANSCRIPT_PROMPT_KEY, "逐字稿分段", DEFAULT_TRANSCRIPT_PROMPT, utc_now_iso()),
+    )
 
 
 def _migrate_source_subtitles(connection) -> None:

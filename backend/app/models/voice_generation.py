@@ -1,3 +1,4 @@
+from sqlalchemy import Index
 from sqlmodel import Field, SQLModel
 
 from app.shared.time import utc_now_iso
@@ -5,8 +6,10 @@ from app.shared.time import utc_now_iso
 
 class VoiceGenerationTask(SQLModel, table=True):
     __tablename__ = "voice_generation_tasks"
+    __table_args__ = (Index("uq_voice_generation_tasks_plan", "plan_id", unique=True),)
 
     id: str = Field(primary_key=True)
+    plan_id: str | None = Field(default=None, foreign_key="video_plans.id")
     voice_profile_id: str = Field(index=True)
     voice_profile_name: str
     text: str

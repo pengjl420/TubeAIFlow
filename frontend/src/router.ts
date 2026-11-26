@@ -14,6 +14,7 @@ const router = createRouter({
     { path: '/styles', component: VisualStyles, meta: { title: '风格中心' } },
     { path: '/cloud-gpu', component: () => import('./pages/CloudGpu.vue'), meta: { title: '云 GPU 平台' } },
     { path: '/voice-generation', component: VoiceGeneration, meta: { title: '配音生成' } },
+    { path: '/standard-prompts', component: () => import('./pages/StandardPrompts.vue'), meta: { title: '标准提示词' } },
     { path: '/voices', component: VoiceProfiles, meta: { title: '音色中心' } },
     {
       path: '/settings',

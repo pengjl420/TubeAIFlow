@@ -640,6 +640,7 @@ class DatabaseMigrationTests(unittest.TestCase):
                 (25,),
                 (26,),
                 (27,),
+                (28,),
             ],
         )
 

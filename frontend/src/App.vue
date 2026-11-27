@@ -9,6 +9,7 @@ const route = useRoute()
 const navigation = [
   { label: '独立工具', items: [
     { to: '/voice-generation', label: '配音生成', icon: Mic2 },
+    { to: '/subtitle-test', label: '字幕对齐测试', icon: FileText },
   ] },
   { label: '资源与系统', items: [
     { to: '/cloud-gpu', label: '云 GPU 平台', icon: Cloud },

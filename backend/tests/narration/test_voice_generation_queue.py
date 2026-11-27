@@ -70,6 +70,38 @@ class VoiceGenerationQueueTests(unittest.TestCase):
             ["第一句。第二句！", "第三行"],
         )
 
+    def test_completed_task_exports_each_subtitle_mode_next_to_audio(self) -> None:
+        directory = Path(self.temp_dir.name)
+        wav = directory / "voice.wav"
+        wav.touch()
+        segment_dir = directory / "segments"
+        segment_dir.mkdir()
+        segments = [segment_dir / f"voice_{index:04d}.wav" for index in (1, 2)]
+        for path in segments:
+            path.touch()
+
+        with Session(self.engine) as session:
+            task = VoiceGenerationTask(
+                id="subtitles", voice_profile_id="voice", voice_profile_name="Narrator",
+                text="第一段。\n第二段。", output_filename=wav.name, output_path=str(wav),
+                queue_sequence=1, status="completed",
+            )
+            session.add(task)
+            session.commit()
+            with patch.object(voice_generation_queue.forced_subtitles, "generate_srt") as align:
+                for mode in ("original", "spoken"):
+                    align.return_value = f"SRT {mode}\n"
+                    result = voice_generation_queue.generate_task_subtitles(session, task, mode)
+                    align.assert_called_with(
+                        list(zip(segments, ["第一段。", "第二段。"])), mode, "Chinese"
+                    )
+                    self.assertEqual(result["filename"], f"voice.{mode}.srt")
+                    self.assertEqual(
+                        (directory / result["filename"]).read_text(encoding="utf-8"),
+                        result["content"],
+                    )
+            self.assertEqual(task.status, "completed")
+
     def test_uuid_is_unique_and_persisted_through_resume_and_restart(self) -> None:
         with Session(self.engine) as session:
             session.add(

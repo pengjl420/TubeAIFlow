@@ -36,6 +36,14 @@ export interface ConnectionCheck {
   worker_ready: boolean
   management_mode: string
 }
+export interface PowerSchedule {
+  id: string
+  action: 'start' | 'stop'
+  scheduled_at: number
+  status: string
+  finished_at: number | null
+  result: string
+}
 const base = '/compute/connections'
 const path = (id: string) => `${base}/${encodeURIComponent(id)}`
 // Platform queries may take the backend's full 30 second timeout.
@@ -58,4 +66,18 @@ export async function checkComputeConnection(id: string): Promise<ConnectionChec
 
 export async function powerComputeInstance(id: string, instanceId: string, action: 'start' | 'stop'): Promise<{ accepted: boolean; expected_state: string }> {
   return unwrap(await apiClient.post(`${path(id)}/${action}`, { instance_id: instanceId }, { timeout: 90000 }))
+}
+
+export async function listPowerSchedules(id: string, instanceId: string): Promise<PowerSchedule[]> {
+  return unwrap(await apiClient.get(`${path(id)}/power-schedules`, { params: { instance_id: instanceId } }))
+}
+
+export async function createPowerSchedules(id: string, instanceId: string, startAt: string | null, stopAt: string | null): Promise<void> {
+  unwrap(await apiClient.post(`${path(id)}/power-schedules`, {
+    instance_id: instanceId, start_at: startAt, stop_at: stopAt,
+  }, queryOptions))
+}
+
+export async function cancelPowerSchedule(id: string, scheduleId: string): Promise<void> {
+  unwrap(await apiClient.delete(`${path(id)}/power-schedules/${encodeURIComponent(scheduleId)}`))
 }

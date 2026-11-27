@@ -20,6 +20,7 @@ from app.api import (
 )
 from app.database import create_db_and_tables, engine
 from app.integrations.image_generation.seedream import bind_builtin_provider_runtimes
+from app.services import compute_power_scheduler
 from app.services.narration import voice_generation_queue, voice_profile_service
 from app.services.settings import system_settings_service
 from app.services.settings import cleanup_service
@@ -40,11 +41,13 @@ async def lifespan(_app: FastAPI):
     voice_generation_queue.recover_and_start_worker()
     style_test_queue.recover_and_start_worker()
     cleanup_stop, cleanup_thread = cleanup_service.start_worker()
+    compute_stop, compute_thread = compute_power_scheduler.start_worker(compute.execute_schedule)
     try:
         yield
     finally:
         cleanup_stop.set()
-        await asyncio.to_thread(cleanup_thread.join)
+        compute_stop.set()
+        await asyncio.gather(asyncio.to_thread(cleanup_thread.join), asyncio.to_thread(compute_thread.join))
 
 
 app = FastAPI(title="TubeAiFolw Engine", version="0.2.0", lifespan=lifespan)

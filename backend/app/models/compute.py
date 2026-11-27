@@ -16,3 +16,18 @@ class ComputeConnection(SQLModel, table=True):
     config_version: int = 1
     management_mode: str = "manual"
     created_at: str = Field(default_factory=utc_now_iso)
+
+
+class ComputePowerSchedule(SQLModel, table=True):
+    __tablename__ = "compute_power_schedules"
+
+    id: str = Field(primary_key=True)
+    connection_id: str = Field(foreign_key="compute_connections.id")
+    instance_id: str
+    action: str
+    scheduled_at: int
+    deadline_at: int
+    status: str = "pending"
+    started_at: int | None = None
+    finished_at: int | None = None
+    result: str = ""

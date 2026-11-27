@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref } from 'vue'
-import { Cloud, RefreshCw, Power, Square, Settings2, X, ScrollText } from 'lucide-vue-next'
+import { Cloud, RefreshCw, Power, Square, Settings2, X, ScrollText, Clock } from 'lucide-vue-next'
+import ComputePowerSchedules from '../components/ComputePowerSchedules.vue'
 import { confirmAction } from '../services/feedback'
 import { ApiError } from '../api/client'
 import { listComputeConnections, listComputeInstances, powerComputeInstance, type ComputeConnection, type ComputeInstance } from '../api/compute'
@@ -14,6 +15,7 @@ const error = ref('')
 const pending = ref<Record<string, boolean>>({})
 const history = ref<{ key: string; time: string; operation: string; result: string }[]>([])
 const logTarget = ref<Resource | null>(null)
+const scheduleTarget = ref<Resource | null>(null)
 const resources = computed(() => connections.value.flatMap(connection => (snapshots.value[connection.id]?.instances || []).map(instance => ({ ...instance, connection }))))
 const logs = computed(() => history.value.filter(item => item.key === (logTarget.value ? key(logTarget.value) : '')))
 const states: Record<string, string> = { Running: '运行中', Stopped: '已关机', Starting: '启动中', Stopping: '关机中', Install: '安装中', Rebooting: '重启中' }
@@ -102,11 +104,25 @@ onUnmounted(() => { disposed = true; if (timer) clearInterval(timer) })
     <section v-if="connections.length" class="gpu-card">
       <div class="section-heading"><h2>GPU 实例</h2><span class="instance-count">{{ resources.length }} 个实例</span></div>
       <div class="table-scroll"><table><thead><tr><th>实例 / 平台连接</th><th>状态</th><th>地域 / 可用区</th><th>GPU</th><th>类型</th><th>操作</th></tr></thead><tbody>
-        <tr v-for="item in resources" :key="key(item)"><td><strong>{{ item.name || '未命名实例' }}</strong><small>{{ item.instance_id }}</small><small>{{ item.connection.name }}</small></td><td><span class="status-pill" :class="{ running: item.state === 'Running' }">{{ states[item.state] || item.state }}</span><small v-if="error || snapshots[item.connection.id]?.error">状态待更新</small></td><td>{{ item.region || '—' }}<small>{{ item.zone || '—' }}</small></td><td>{{ item.gpu_type || '未提供型号' }} × {{ item.gpu_count }}</td><td>{{ item.is_spot ? '抢占式' : '非抢占式' }}</td><td><div class="row-actions"><span :title="disabledReason(item, 'start')"><button class="primary" :disabled="!!disabledReason(item, 'start')" @click="power(item, 'start')"><Power :size="14" />开机</button></span><span :title="disabledReason(item, 'stop')"><button :disabled="!!disabledReason(item, 'stop')" @click="power(item, 'stop')"><Square :size="14" />关机</button></span><button @click="logTarget = item"><ScrollText :size="14" />操作日志</button></div></td></tr>
+        <tr v-for="item in resources" :key="key(item)">
+          <td><strong>{{ item.name || '未命名实例' }}</strong><small>{{ item.instance_id }}</small><small>{{ item.connection.name }}</small></td>
+          <td><span class="status-pill" :class="{ running: item.state === 'Running' }">{{ states[item.state] || item.state }}</span><small v-if="error || snapshots[item.connection.id]?.error">状态待更新</small></td>
+          <td>{{ item.region || '—' }}<small>{{ item.zone || '—' }}</small></td>
+          <td>{{ item.gpu_type || '未提供型号' }} × {{ item.gpu_count }}</td>
+          <td>{{ item.is_spot ? '抢占式' : '非抢占式' }}</td>
+          <td><div class="row-actions">
+            <span :title="disabledReason(item, 'start')"><button class="primary" :disabled="!!disabledReason(item, 'start')" @click="power(item, 'start')"><Power :size="14" />开机</button></span>
+            <span :title="disabledReason(item, 'stop')"><button :disabled="!!disabledReason(item, 'stop')" @click="power(item, 'stop')"><Square :size="14" />关机</button></span>
+            <button @click="scheduleTarget = item"><Clock :size="14" />定时开关机</button>
+            <button @click="logTarget = item"><ScrollText :size="14" />操作日志</button>
+          </div></td>
+        </tr>
         <tr v-if="!resources.length"><td colspan="6" class="empty">{{ refreshing ? '正在读取实例…' : '暂无实例，请检查连接配置和查询范围。' }}</td></tr>
       </tbody></table></div>
     </section>
     <Teleport to="body"><div v-if="logTarget" class="log-backdrop" @click.self="logTarget = null" @keydown.esc="logTarget = null"><aside class="log-drawer" role="dialog" aria-modal="true" aria-label="实例操作日志" tabindex="-1"><div class="section-heading"><h2>操作日志</h2><button autofocus aria-label="关闭操作日志" @click="logTarget = null"><X :size="18" /></button></div><p>{{ logTarget.connection.name }} · {{ logTarget.name || logTarget.instance_id }}</p><p class="muted">{{ logTarget.instance_id }} · 本次页面会话全部操作记录</p><p v-if="!logs.length" class="empty">此实例暂无操作记录。</p><ol class="log-list"><li v-for="(entry, index) in logs" :key="index"><time>{{ entry.time }}</time><strong>{{ entry.operation }}</strong><p>{{ entry.result }}</p></li></ol></aside></div></Teleport>
+    <ComputePowerSchedules v-if="scheduleTarget" :instance="scheduleTarget" :connection-id="scheduleTarget.connection.id"
+      :connection-name="scheduleTarget.connection.name" @close="scheduleTarget = null" />
   </div>
 </template>
 <style scoped src="../cloud-gpu.css"></style>

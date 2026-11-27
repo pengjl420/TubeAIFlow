@@ -605,6 +605,7 @@ class DatabaseMigrationTests(unittest.TestCase):
         self.assertIn("visual_style_profiles", table_names)
         self.assertIn("visual_style_revisions", table_names)
         self.assertIn("style_test_runs", table_names)
+        self.assertIn("compute_power_schedules", table_names)
         self.assertIn("client_request_id", style_test_columns)
         self.assertIn("candidate_count", style_test_columns)
         self.assertIn("started_at", style_test_columns)
@@ -641,6 +642,8 @@ class DatabaseMigrationTests(unittest.TestCase):
                 (26,),
                 (27,),
                 (28,),
+                (29,),
+                (30,),
             ],
         )
 

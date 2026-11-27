@@ -11,12 +11,13 @@ from sqlmodel import Session, select
 from app.database import engine
 from app.config import get_settings
 from app.infrastructure import process_runner as task_control
+from app.infrastructure.atomic_files import write_text_atomic
 from app.infrastructure.logging_config import task_log_context
 from app.infrastructure.recycle_bin import move_existing_to_recycle_bin
 from app.models.narration import VoiceProfile
 from app.models.video_plan import VideoPlan, VideoTranscriptSegment
 from app.models.voice_generation import VoiceGenerationTask
-from app.services.narration import tts_service, voice_profile_service
+from app.services.narration import forced_subtitles, tts_service, voice_profile_service
 from app.shared.time import elapsed_seconds, utc_now_iso
 
 
@@ -188,6 +189,48 @@ def list_tasks(session: Session, limit: int = 100) -> list[dict]:
         select(VoiceGenerationTask).order_by(VoiceGenerationTask.queue_sequence.desc()).limit(limit)
     ).all()
     return [serialize_task(session, task) for task in tasks]
+
+
+def generate_task_subtitles(
+    session: Session, task: VoiceGenerationTask, mode: forced_subtitles.SubtitleMode
+) -> dict:
+    with forced_subtitles.alignment_slot():
+        with _queue_state_lock:
+            current = session.get(VoiceGenerationTask, task.id, populate_existing=True)
+            if not current or current.status != "completed" or not current.output_path:
+                raise ValueError("请先完成配音生成")
+            task = current
+            audio_path = Path(task.output_path)
+            if not audio_path.is_file():
+                raise ValueError("完整配音文件已被移动或删除")
+            plan = session.get(VideoPlan, task.plan_id) if task.plan_id else None
+            segments = plan_segments(session, plan.id) if plan else []
+            profile = voice_profile_service.get_profile(session, task.voice_profile_id) if not plan else None
+            language = plan.language if plan else voice_profile_service.profile_language(
+                voice_profile_service.load_profile_config(profile) if profile else {}
+            )
+            stem = Path(task.output_filename).stem
+            sources = [
+                (audio_path.parent / "segments" / f"{stem}_{index:04d}.wav", text)
+                for index, text in (
+                    [(segment.position, segment.text) for segment in segments]
+                    if segments else enumerate(split_transcript_lines(task.text), start=1)
+                )
+            ]
+            if not sources or any(not path.is_file() for path, _ in sources):
+                # Older jobs can have only a merged WAV. The same per-input limit applies.
+                if forced_subtitles.audio_duration(audio_path) > forced_subtitles.MAX_AUDIO_SECONDS:
+                    raise ValueError("分段音频缺失，且完整音频超过 5 分钟，请重新生成配音")
+                sources = [(audio_path, task.text)]
+        content = forced_subtitles.generate_srt(
+            sources, mode, forced_subtitles.LANGUAGES.get(language, "Chinese")
+        )
+        filename = f"{stem}.{mode}.srt"
+        with _queue_state_lock:
+            if not audio_path.is_file():
+                raise ValueError("对齐期间配音文件已被移动或删除")
+            write_text_atomic(audio_path.with_name(filename), content)
+        return {"filename": filename, "content": content}
 
 
 def pause_task(session: Session, task: VoiceGenerationTask) -> VoiceGenerationTask:

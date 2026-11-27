@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { AudioLines, CheckCircle2, ChevronLeft, ChevronRight, Clock3, Copy, Download, Loader2, Pause, Play, RefreshCw, RotateCcw, Search, Trash2, XCircle } from 'lucide-vue-next'
 import { listVoices, type VoiceProfile } from '../api/voices'
+import { downloadSubtitles, generateTaskSubtitles, subtitleModes, type SubtitleMode } from '../api/forcedSubtitles'
 import { voiceTagText } from '../utils/tts'
 import {
   deleteVoiceGenerationTask,
@@ -30,6 +31,7 @@ const outputFilename = ref('配音.wav')
 const submitting = ref(false)
 const loading = ref(false)
 const operatingTaskId = ref('')
+const subtitleRun = ref<{ taskId: string; mode: SubtitleMode } | null>(null)
 const taskSearch = ref('')
 const statusFilter = ref('all')
 const taskPage = ref(1)
@@ -57,6 +59,23 @@ const filteredTasks = computed(() => {
 })
 const totalPages = computed(() => Math.max(1, Math.ceil(filteredTasks.value.length / pageSize.value)))
 const pagedTasks = computed(() => filteredTasks.value.slice((taskPage.value - 1) * pageSize.value, taskPage.value * pageSize.value))
+
+async function exportSubtitles(task: VoiceGenerationTask, mode: SubtitleMode) {
+  if (subtitleRun.value) return
+  subtitleRun.value = { taskId: task.id, mode }
+  try {
+    downloadSubtitles(await generateTaskSubtitles(task.id, mode))
+    showToast({ title: '字幕已生成', description: 'SRT 已保存到配音目录，并开始下载。', tone: 'success' })
+  } catch (cause) {
+    showToast({
+      title: '字幕生成失败',
+      description: cause instanceof Error ? cause.message : '请稍后重试。',
+      tone: 'danger',
+    })
+  } finally {
+    subtitleRun.value = null
+  }
+}
 
 function taskSegments(task: VoiceGenerationTask) {
   return task.segments || []
@@ -397,6 +416,11 @@ onBeforeUnmount(() => {
               </div>
             </div>
             <div v-if="task.audio_url" class="full-audio"><b>完整音频</b><audio controls preload="metadata" :src="voiceGenerationAudioUrl(task)" /><a :href="voiceGenerationAudioUrl(task, true)"><Download :size="14" /> 下载</a></div>
+            <div v-if="task.status === 'completed' && task.audio_url" class="task-actions subtitle-actions" aria-label="生成字幕">
+              <button v-for="mode in subtitleModes" :key="mode.id" type="button" :disabled="subtitleRun !== null" @click="exportSubtitles(task, mode.id)">
+                {{ subtitleRun?.taskId === task.id && subtitleRun.mode === mode.id ? '正在对齐…' : `SRT · ${mode.label}` }}
+              </button>
+            </div>
             <details v-if="taskSegments(task).length" class="segment-results">
               <summary><span>分段音频</span><b>{{ taskSegments(task).length }} 段</b></summary>
               <div v-for="segment in pagedTaskSegments(task)" :key="segment.index" class="segment-result">
@@ -428,6 +452,7 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+.subtitle-actions { flex-wrap: wrap; }
 .plan-fields { border: 0; margin: 0; min-width: 0; padding: 0; }
 .transcript-editor {
   background: #fff;

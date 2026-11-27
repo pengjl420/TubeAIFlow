@@ -1,5 +1,5 @@
 from app.models.batch import BatchItem, BatchJob
-from app.models.compute import ComputeConnection
+from app.models.compute import ComputeConnection, ComputePowerSchedule
 from app.models.media import (
     GeneratedImageVariant,
     MediaFile,
@@ -33,6 +33,7 @@ __all__ = [
     "BatchItem",
     "BatchJob",
     "ComputeConnection",
+    "ComputePowerSchedule",
     "GeneratedImageVariant",
     "MediaFile",
     "MediaKeyframe",

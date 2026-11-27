@@ -12,7 +12,7 @@ from sqlmodel import Session, SQLModel, create_engine
 from app.config import DATABASE_PATH
 
 
-LATEST_SCHEMA_VERSION = 28
+LATEST_SCHEMA_VERSION = 30
 logger = logging.getLogger(__name__)
 
 
@@ -718,6 +718,44 @@ def _apply_migrations() -> None:
             content VARCHAR NOT NULL,
             updated_at VARCHAR NOT NULL
         )
+        """,
+    ]
+    migrations[29] = [
+        """
+        CREATE TABLE IF NOT EXISTS compute_power_schedules (
+            id VARCHAR NOT NULL PRIMARY KEY,
+            connection_id VARCHAR NOT NULL REFERENCES compute_connections (id),
+            instance_id VARCHAR NOT NULL,
+            action VARCHAR NOT NULL,
+            scheduled_at INTEGER NOT NULL,
+            deadline_at INTEGER NOT NULL,
+            status VARCHAR NOT NULL,
+            started_at INTEGER,
+            finished_at INTEGER,
+            result VARCHAR NOT NULL
+        )
+        """,
+        "CREATE INDEX IF NOT EXISTS ix_compute_power_schedule_due "
+        "ON compute_power_schedules (status, scheduled_at)",
+        "CREATE INDEX IF NOT EXISTS ix_compute_power_schedule_instance "
+        "ON compute_power_schedules (connection_id, instance_id, scheduled_at)",
+        "CREATE UNIQUE INDEX IF NOT EXISTS uq_compute_power_schedule_active "
+        "ON compute_power_schedules (connection_id, instance_id, action) "
+        "WHERE status IN ('pending', 'running')",
+    ]
+    migrations[30] = [
+        "DROP INDEX IF EXISTS uq_compute_power_schedule_active",
+        """
+        CREATE TRIGGER IF NOT EXISTS compute_power_schedule_time_conflict
+        BEFORE INSERT ON compute_power_schedules
+        WHEN NEW.status IN ('pending', 'running') AND EXISTS (
+            SELECT 1 FROM compute_power_schedules
+            WHERE connection_id = NEW.connection_id AND instance_id = NEW.instance_id
+              AND scheduled_at = NEW.scheduled_at AND status IN ('pending', 'running')
+        )
+        BEGIN
+            SELECT RAISE(ABORT, 'compute_power_schedule_time_conflict');
+        END
         """,
     ]
     with engine.begin() as connection:

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted, ref } from 'vue'
 import { useRoute } from 'vue-router'
-import { AudioLines, Cloud, FileText, Image, Mic2, Settings2 } from 'lucide-vue-next'
+import { AudioLines, Clapperboard, Cloud, FileText, Image, Mic2, Settings2 } from 'lucide-vue-next'
 import AppFeedback from './components/common/AppFeedback.vue'
 import { getEngineHealth } from './api/client'
 
@@ -10,6 +10,7 @@ const navigation = [
   { label: '独立工具', items: [
     { to: '/voice-generation', label: '配音生成', icon: Mic2 },
     { to: '/subtitle-test', label: '字幕对齐测试', icon: FileText },
+    { to: '/shot-books', label: '分镜管理', icon: Clapperboard },
   ] },
   { label: '资源与系统', items: [
     { to: '/cloud-gpu', label: '云 GPU 平台', icon: Cloud },

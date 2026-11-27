@@ -12,7 +12,7 @@ from sqlmodel import Session, SQLModel, create_engine
 from app.config import DATABASE_PATH
 
 
-LATEST_SCHEMA_VERSION = 30
+LATEST_SCHEMA_VERSION = 31
 logger = logging.getLogger(__name__)
 
 
@@ -758,6 +758,7 @@ def _apply_migrations() -> None:
         END
         """,
     ]
+    migrations[31] = []
     with engine.begin() as connection:
         connection.exec_driver_sql(
             "CREATE TABLE IF NOT EXISTS schema_migrations "
@@ -782,6 +783,11 @@ def _apply_migrations() -> None:
                 _install_referential_integrity_triggers(connection)
             if version == 28:
                 _migrate_video_plans(connection)
+            if version == 31:
+                from app.models.shot_book import BOOK_TABLES
+
+                for model in BOOK_TABLES:
+                    model.__table__.create(connection, checkfirst=True)
             connection.exec_driver_sql(
                 "INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)",
                 (version, utc_now_iso()),

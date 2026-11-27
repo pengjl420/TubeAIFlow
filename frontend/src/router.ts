@@ -15,6 +15,8 @@ const router = createRouter({
     { path: '/cloud-gpu', component: () => import('./pages/CloudGpu.vue'), meta: { title: '云 GPU 平台' } },
     { path: '/voice-generation', component: VoiceGeneration, meta: { title: '配音生成' } },
     { path: '/subtitle-test', component: () => import('./pages/SubtitleTest.vue'), meta: { title: '字幕对齐测试' } },
+    { path: '/shot-books', component: () => import('./pages/ShotBooks.vue'), meta: { title: '分镜管理' } },
+    { path: '/shot-books/import', component: () => import('./pages/ShotBookImport.vue'), meta: { title: '导入分镜' } },
     { path: '/standard-prompts', component: () => import('./pages/StandardPrompts.vue'), meta: { title: '标准提示词' } },
     { path: '/voices', component: VoiceProfiles, meta: { title: '音色中心' } },
     {

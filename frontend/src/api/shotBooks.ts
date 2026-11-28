@@ -30,15 +30,18 @@ export interface Shot extends ShotFields {
 
 interface Issue { issue_order: number; object_id: string; code: string; detail: string }
 interface Cue { cue_id: string; text_original: string; start_ms: number; end_ms: number }
-interface Reference {
+export interface BookAsset {
   asset_id: string
   display_name: string
   variant_key: string
   reference_mode: string
   reference_prompt: string
   source_note: string
-  usage_note: string
+  image_status: 'missing' | 'review' | 'approved'
+  image_sha256: string
 }
+export interface Reference extends BookAsset { usage_note: string; required: boolean }
+export interface AssetWithDependencies extends BookAsset { required_by: string[] }
 
 export interface BookDetails { book: ShotBook; shots: Shot[]; issues: Issue[] }
 export interface ShotDetails { shot: Shot; cues: Cue[]; references: Reference[] }
@@ -54,6 +57,8 @@ export interface ImportPreview {
 const base = '/shot-books'
 const bookPath = (id: string) => `${base}/${encodeURIComponent(id)}`
 const shotPath = (id: string, shot: string) => `${bookPath(id)}/shots/${encodeURIComponent(shot)}`
+const assetsPath = (book: string) => `${bookPath(book)}/assets`
+const assetPath = (book: string, asset: string) => `${assetsPath(book)}/${encodeURIComponent(asset)}`
 
 async function upload<T>(file: File, action: 'preview' | 'import'): Promise<T> {
   const form = new FormData()
@@ -66,30 +71,91 @@ export const importBook = (file: File) => upload<ShotBook>(file, 'import')
 export const listBooks = async () => unwrap<ShotBook[]>(await apiClient.get(base))
 export const getBook = async (id: string) => unwrap<BookDetails>(await apiClient.get(bookPath(id)))
 export const getShot = async (id: string, shot: string) => unwrap<ShotDetails>(await apiClient.get(shotPath(id, shot)))
+interface DeleteResult { unconfirmed_remote: number }
+async function deleteContent(path: string, terminateTasks: boolean) {
+  const result = unwrap<true | DeleteResult>(await apiClient.delete(path, {
+    params: { terminate_tasks: terminateTasks },
+    timeout: 120000,
+  }))
+  return result === true ? { unconfirmed_remote: 0 } : result
+}
+export const deleteBook = (id: string, terminateTasks = false) => deleteContent(bookPath(id), terminateTasks)
+export const deleteShot = (id: string, shot: string, terminateTasks = false) =>
+  deleteContent(shotPath(id, shot), terminateTasks)
 export const saveShot = async (id: string, shot: string, fields: ShotFields) =>
   unwrap<Shot>(await apiClient.put(shotPath(id, shot), fields))
+export const listBookAssets = async (book: string) =>
+  unwrap<AssetWithDependencies[]>(await apiClient.get(assetsPath(book)))
+export const referenceImageUrl = (book: string, asset: BookAsset) =>
+  `${API_BASE_URL}${assetPath(book, asset.asset_id)}/image/${encodeURIComponent(asset.image_sha256)}`
+export const uploadReference = async (book: string, asset: string, file: File) => {
+  const form = new FormData()
+  form.append('file', file)
+  return unwrap<BookAsset>(await apiClient.put(`${assetPath(book, asset)}/image`, form, { timeout: 60000 }))
+}
+export const setReferenceRequirement = async (book: string, shot: string, asset: string, required: boolean) =>
+  unwrap<boolean>(await apiClient.put(`${shotPath(book, shot)}/references/${encodeURIComponent(asset)}`, { required }))
 
 export interface ShotImageJob {
+  media_kind: 'image' | 'video'
+  source_image_job_id: string | null
+  videos: { filename: string; width: number; height: number; duration_ms: number }[]
   id: string
   port: number
   status: string
   error: string
   prompt_id: string
   created_at: string
+  elapsed_ms: number | null
   images: { filename: string; width: number; height: number; sha256: string }[]
+  references: { asset_id: string; display_name: string; variant_key: string; sha256: string; usage_note: string }[]
 }
 
 interface ShotImageRequest {
+  generate_video?: boolean
   port: number
   request_id: string
   workflow?: string
   positive_node?: string
   negative_node?: string
   output_node?: string
+  reference_nodes?: string[]
+  skip_optional_assets?: string[]
+  expected_reference_hashes?: string[]
 }
 
-const imageJobs = (book: string, shot: string) => `${shotPath(book, shot)}/image-jobs`
+const imageJobs = (book: string, subject: string, asset: boolean) =>
+  `${asset ? assetPath(book, subject) : shotPath(book, subject)}/image-jobs`
+
+const mediaBatches = (book: string) => `${bookPath(book)}/media-batches`
+export interface MediaBatch {
+  id: string
+  port: number
+  status: string
+  error: string
+  created_at: number
+  elapsed_ms: number
+  merge_elapsed_ms: number | null
+  duration_ms: number | null
+}
+interface BatchStage { status: string; error: string; elapsed_ms: number | null }
+export interface MediaBatchDetails extends MediaBatch {
+  items: { shot_id: string; image: BatchStage | null; video: BatchStage | null }[]
+}
+export const createMediaBatch = async (book: string, input: ShotImageRequest & { shot_ids?: string[] }) =>
+  unwrap<MediaBatch>(await apiClient.post(mediaBatches(book), input, { timeout: 120000 }))
+export const listMediaBatches = async (book: string) =>
+  unwrap<MediaBatch[]>(await apiClient.get(mediaBatches(book)))
+export const getMediaBatch = async (book: string, id: string) =>
+  unwrap<MediaBatchDetails>(await apiClient.get(`${mediaBatches(book)}/${encodeURIComponent(id)}`))
+export const retryMediaMerge = async (book: string, id: string) =>
+  unwrap<MediaBatch>(await apiClient.post(`${mediaBatches(book)}/${encodeURIComponent(id)}/merge`))
+export const mediaBatchVideoUrl = (book: string, id: string) =>
+  `${API_BASE_URL}${mediaBatches(book)}/${encodeURIComponent(id)}/video`
 export interface ShotImageConnection {
+  video_configured?: boolean
+  video_workflow_path?: string
+  video_duration_node?: string
   port: number
   ssh_host: string
   ssh_user: string
@@ -99,15 +165,34 @@ export interface ShotImageConnection {
 }
 export const listShotImageConnections = async () =>
   unwrap<ShotImageConnection[]>(await apiClient.get('/shot-image-connections'))
+type VideoNodeMapping = { input_node: string; positive_node: string; output_node: string; duration_node?: string }
+type SavedVideoWorkflow = { video_configured: boolean; video_workflow_path: string; video_duration_node: string }
+interface VideoNode { id: string; label: string }
+export interface VideoWorkflowPreview {
+  sha256: string
+  outputs: (VideoNode & { inputs: VideoNode[]; prompts: VideoNode[]; durations: VideoNode[]; suggested_prompt: string | null })[]
+}
+export const listComfyWorkflows = async (port: number) =>
+  unwrap<string[]>(await apiClient.get(`/shot-image-connections/${port}/workflows`))
+export const previewComfyVideoWorkflow = async (port: number, path: string) =>
+  unwrap<VideoWorkflowPreview>(await apiClient.get(`/shot-image-connections/${port}/video-workflow/preview`, { params: { path } }))
+export const selectComfyVideoWorkflow = async (port: number, input: VideoNodeMapping & { path: string; sha256: string }) =>
+  unwrap<SavedVideoWorkflow>(await apiClient.put(`/shot-image-connections/${port}/video-workflow/select`, input))
+export const saveShotVideoWorkflow = async (port: number, input: VideoNodeMapping & { workflow: string }) =>
+  unwrap<SavedVideoWorkflow>(await apiClient.put(`/shot-image-connections/${port}/video-workflow`, input))
+export const createShotVideoJob = async (book: string, shot: string, input: { port: number; request_id: string }) =>
+  unwrap<ShotImageJob>(await apiClient.post(`${imageJobs(book, shot, false)}/video`, input))
+export const shotVideoUrl = (book: string, shot: string, id: string, filename: string) =>
+  `${API_BASE_URL}${imageJobs(book, shot, false)}/${encodeURIComponent(id)}/videos/${encodeURIComponent(filename)}`
 export const checkShotImageConnection = async (connection: ShotImageConnection, token: string, password: string) =>
   unwrap<{ devices: string[] }>(await apiClient.post('/shot-image-connections/check', {
     ...connection, token: token || undefined, ssh_password: password || undefined,
   }, { timeout: 60000 }))
-export const listShotImageJobs = async (book: string, shot: string) =>
-  unwrap<ShotImageJob[]>(await apiClient.get(imageJobs(book, shot)))
-export const createShotImageJob = async (book: string, shot: string, input: ShotImageRequest) =>
-  unwrap<ShotImageJob>(await apiClient.post(imageJobs(book, shot), input))
-export const updateShotImageJob = async (book: string, shot: string, id: string, action: 'resume' | 'resolve-unknown') =>
-  unwrap<ShotImageJob>(await apiClient.post(`${imageJobs(book, shot)}/${encodeURIComponent(id)}/${action}`))
-export const shotImageUrl = (book: string, shot: string, id: string, filename: string) =>
-  `${API_BASE_URL}${imageJobs(book, shot)}/${encodeURIComponent(id)}/images/${encodeURIComponent(filename)}`
+export const listShotImageJobs = async (book: string, subject: string, asset: boolean) =>
+  unwrap<ShotImageJob[]>(await apiClient.get(imageJobs(book, subject, asset)))
+export const createShotImageJob = async (book: string, subject: string, input: ShotImageRequest, asset: boolean) =>
+  unwrap<ShotImageJob>(await apiClient.post(imageJobs(book, subject, asset), input))
+export const updateShotImageJob = async (book: string, subject: string, id: string, action: 'resume' | 'resolve-unknown', asset: boolean) =>
+  unwrap<ShotImageJob>(await apiClient.post(`${imageJobs(book, subject, asset)}/${encodeURIComponent(id)}/${action}`))
+export const shotImageUrl = (book: string, subject: string, id: string, filename: string, asset: boolean) =>
+  `${API_BASE_URL}${imageJobs(book, subject, asset)}/${encodeURIComponent(id)}/images/${encodeURIComponent(filename)}`

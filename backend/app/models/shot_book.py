@@ -90,6 +90,20 @@ class BookShotAsset(BookRow, table=True):
     asset_id: str = Field(primary_key=True)
     ref_order: int
     usage_note: str
+    required: bool = True
+
+
+class BookAssetImage(BookRow, table=True):
+    __tablename__ = "book_asset_images"
+    __table_args__ = (
+        ForeignKeyConstraint(["book_id", "asset_id"], ["book_assets.book_id", "book_assets.asset_id"]),
+    )
+
+    asset_id: str = Field(primary_key=True)
+    sha256: str
+    extension: str
+    workspace: str
+    approved: bool = False
 
 
 class BookIssue(BookRow, table=True):

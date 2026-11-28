@@ -1,11 +1,24 @@
+import json
+import time
+
 from fastapi import APIRouter, Depends, HTTPException, UploadFile
+from fastapi.responses import FileResponse
+from PIL import Image
+from pydantic import BaseModel, Field
+from sqlalchemy import delete, update
 from sqlalchemy.dialects.sqlite import insert
 from sqlmodel import Session, select
 
+from app.config import get_settings
 from app.database import get_session
+from app.infrastructure import process_runner
+from app.integrations.comfyui import MAX_IMAGE_BYTES
 from app.models.shot_book import (
-    BookAsset, BookCue, BookIssue, BookShot, BookShotAsset, BookShotCue, ShotBook, ShotFields,
+    BookAsset, BookAssetImage, BookCue, BookIssue, BookShot, BookShotAsset, BookShotCue, ShotBook, ShotFields,
 )
+from app.models.shot_image import ACTIVE_ASSET_STATUSES, ShotImageJob, ShotMediaBatch
+from app.services.shot_image_queue import cancel_remote, image_path, inspect_image, merge_process_id
+from app.services.shot_references import describe_asset, image_status, load_references, reference_path, store_reference
 from app.services.shot_book_import import MAX_FILE_SIZE, parse_shot_book
 
 
@@ -69,18 +82,206 @@ def get_book(book_id: str, session: Session = Depends(get_session)):
     }}
 
 
+@router.delete("/{book_id}")
+def delete_book(book_id: str, terminate_tasks: bool = False, session: Session = Depends(get_session)):
+    return _delete_book_content(session, book_id, terminate_tasks=terminate_tasks)
+
+
+@router.delete("/{book_id}/shots/{shot_id}")
+def delete_shot(book_id: str, shot_id: str, terminate_tasks: bool = False, session: Session = Depends(get_session)):
+    return _delete_book_content(session, book_id, shot_id, terminate_tasks=terminate_tasks)
+
+
+def _delete_book_content(session: Session, book_id: str, shot_id: str | None = None, *, terminate_tasks: bool):
+    # Serialize the dependency checks and deletion with queue writes.
+    session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+    target = _require(session, book_id, shot_id)
+    if shot_id is not None:
+        reused_by = session.exec(select(BookShot.shot_id).where(
+            BookShot.book_id == book_id, BookShot.reuse_shot_id == shot_id,
+        ).order_by(BookShot.shot_order)).first()
+        if reused_by:
+            raise HTTPException(409, f"镜头 {reused_by} 正在复用此镜头，请先删除复用镜头。")
+    batches = session.exec(select(ShotMediaBatch).where(
+        ShotMediaBatch.book_id == book_id,
+        ShotMediaBatch.status.in_(("images", "videos", "merge_pending", "merging", "merge_failed")),
+    )).all()
+    if shot_id is not None:
+        batches = [batch for batch in batches if any(item["shot_id"] == shot_id for item in json.loads(batch.items_json))]
+    else:
+        batches = [batch for batch in batches if batch.status != "merge_failed"]
+    batch_ids = [batch.id for batch in batches]
+    jobs = select(ShotImageJob.id, ShotImageJob.port, ShotImageJob.prompt_id, ShotImageJob.status).where(
+        ShotImageJob.book_id == book_id,
+        ShotImageJob.status.in_((*ACTIVE_ASSET_STATUSES, "waiting_references")),
+    )
+    if shot_id is not None:
+        jobs = jobs.where((ShotImageJob.shot_id == shot_id) | ShotImageJob.batch_id.in_(batch_ids))
+    active_jobs = session.exec(jobs).all()
+    if (batches or active_jobs) and not terminate_tasks:
+        raise HTTPException(409, {
+            "code": "SHOT_DELETE_REQUIRES_TERMINATION",
+            "error": "此分镜有关联的生成任务或可重试批次，请确认是否终止后删除。",
+        })
+
+    merging = [batch.id for batch in batches if batch.status == "merging"]
+    if shot_id is not None and batch_ids:
+        now = time.time()
+        session.exec(update(ShotMediaBatch).where(ShotMediaBatch.id.in_(batch_ids)).values(
+            status="cancelled", finished_at=now, error="用户终止批次并删除了其中的镜头。",
+        ))
+        session.exec(update(ShotImageJob).where(
+            ShotImageJob.batch_id.in_(batch_ids),
+            ShotImageJob.status.in_((*ACTIVE_ASSET_STATUSES, "waiting_references")),
+        ).values(status="closed", finished_at=now, error="用户终止了批量生成。"))
+
+    for model in (ShotImageJob, BookShotAsset, BookShotCue, BookIssue):
+        statement = delete(model).where(model.book_id == book_id)
+        if shot_id is not None:
+            subject = BookIssue.object_id if model is BookIssue else model.shot_id
+            statement = statement.where(subject == shot_id)
+        session.exec(statement)
+    if shot_id is None:
+        for model in (ShotMediaBatch, BookAssetImage, BookAsset, BookCue, BookShot):
+            session.exec(delete(model).where(model.book_id == book_id))
+    session.delete(target)
+    session.commit()
+    if not terminate_tasks:
+        return {"success": True, "data": True}
+    for batch_id in merging:
+        process_runner.cancel(merge_process_id(batch_id))
+    unconfirmed = sum(
+        not cancel_remote(session, job.port, job.prompt_id)
+        for job in active_jobs if job.status in ("submitting", "remote", "waiting_remote", "submission_unknown")
+    )
+    return {"success": True, "data": {"unconfirmed_remote": unconfirmed}}
+
+
+ASSETS = "/{book_id}/assets"
+
+
+def _require_asset(session: Session, book_id: str, asset_id: str) -> BookAsset:
+    asset = session.get(BookAsset, (book_id, asset_id))
+    if asset is None:
+        raise HTTPException(404, "参考资产不存在。")
+    return asset
+
+
+@router.get(ASSETS)
+def list_assets(book_id: str, session: Session = Depends(get_session)):
+    _require(session, book_id)
+    images = {image.asset_id: image for image in session.exec(
+        select(BookAssetImage).where(BookAssetImage.book_id == book_id)
+    )}
+    dependencies: dict[str, list[str]] = {}
+    for link in session.exec(select(BookShotAsset).where(BookShotAsset.book_id == book_id)):
+        if link.required:
+            dependencies.setdefault(link.asset_id, []).append(link.shot_id)
+    assets = session.exec(select(BookAsset).where(BookAsset.book_id == book_id).order_by(BookAsset.asset_id))
+    return {"success": True, "data": [
+        {**describe_asset(asset, images.get(asset.asset_id)), "required_by": sorted(dependencies.get(asset.asset_id, []))}
+        for asset in assets
+    ]}
+
+
+def _save_reference(session: Session, asset: BookAsset, data: bytes) -> dict:
+    if len(data) > MAX_IMAGE_BYTES:
+        raise HTTPException(422, "参考图不能超过 32 MB。")
+    try:
+        extension, _, _ = inspect_image(data)
+    except (OSError, ValueError, Image.DecompressionBombWarning, Image.DecompressionBombError) as exc:
+        raise HTTPException(422, "请使用不超过 2400 万像素的静态 PNG、JPEG 或 WebP 图片。") from exc
+    workspace = str(get_settings().workspace_dir.resolve())
+    store_reference(session, asset.book_id, asset.asset_id, workspace, data, extension)
+    session.commit()
+    return {"success": True, "data": describe_asset(asset, session.get(BookAssetImage, (asset.book_id, asset.asset_id)))}
+
+
+@router.put(ASSETS + "/{asset_id}/image")
+def upload_reference(book_id: str, asset_id: str, file: UploadFile, session: Session = Depends(get_session)):
+    return _save_reference(session, _require_asset(session, book_id, asset_id), file.file.read(MAX_IMAGE_BYTES + 1))
+
+
+class GeneratedReference(BaseModel):
+    job_id: str
+    filename: str
+
+
+@router.post(ASSETS + "/{asset_id}/image/from-job")
+def select_generated_reference(book_id: str, asset_id: str, payload: GeneratedReference,
+                               session: Session = Depends(get_session)):
+    asset = _require_asset(session, book_id, asset_id)
+    job = session.get(ShotImageJob, payload.job_id)
+    if job is None or (job.book_id, job.asset_id) != (book_id, asset_id) or job.status != "succeeded":
+        raise HTTPException(404, "资产出图任务不存在。")
+    if not any(image["filename"] == payload.filename for image in json.loads(job.images_json)):
+        raise HTTPException(404, "生成图片不存在。")
+    path = image_path(job, payload.filename)
+    try:
+        with path.open("rb") as stream:
+            data = stream.read(MAX_IMAGE_BYTES + 1)
+    except OSError as exc:
+        raise HTTPException(404, "本地图片已移除。") from exc
+    return _save_reference(session, asset, data)
+
+
+class Approval(BaseModel):
+    sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+@router.post(ASSETS + "/{asset_id}/image/approve")
+def approve_reference(book_id: str, asset_id: str, payload: Approval, session: Session = Depends(get_session)):
+    asset = _require_asset(session, book_id, asset_id)
+    image = session.get(BookAssetImage, (book_id, asset_id))
+    if image_status(image) == "missing" or image.sha256 != payload.sha256:
+        raise HTTPException(409, "待审核图片已变化或丢失，请刷新后重试。")
+    result = session.exec(update(BookAssetImage).where(
+        BookAssetImage.book_id == book_id, BookAssetImage.asset_id == asset_id, BookAssetImage.sha256 == payload.sha256,
+    ).values(approved=True))
+    if not result.rowcount:
+        raise HTTPException(409, "待审核图片已变化，请刷新后重试。")
+    session.commit()
+    return {"success": True, "data": describe_asset(asset, session.get(BookAssetImage, (book_id, asset_id)))}
+
+
+@router.get(ASSETS + "/{asset_id}/image/{sha256}")
+def get_reference_image(book_id: str, asset_id: str, sha256: str, session: Session = Depends(get_session)):
+    image = session.get(BookAssetImage, (book_id, asset_id))
+    if image is None or image.sha256 != sha256 or image_status(image) == "missing":
+        raise HTTPException(404, "参考图不存在。")
+    return FileResponse(reference_path(image.workspace, book_id, sha256, image.extension),
+                        headers={"X-Content-Type-Options": "nosniff"})
+
+
+class ReferenceRequirement(BaseModel):
+    required: bool
+
+
+@router.put("/{book_id}/shots/{shot_id}/references/{asset_id}")
+def set_reference_requirement(book_id: str, shot_id: str, asset_id: str, payload: ReferenceRequirement,
+                              session: Session = Depends(get_session)):
+    link = session.get(BookShotAsset, (book_id, shot_id, asset_id))
+    if link is None:
+        raise HTTPException(404, "镜头参考关联不存在。")
+    link.required = payload.required
+    session.add(link)
+    session.commit()
+    return {"success": True, "data": link.required}
+
+
 @router.get("/{book_id}/shots/{shot_id}")
 def get_shot(book_id: str, shot_id: str, session: Session = Depends(get_session)):
     shot = _require(session, book_id, shot_id)
     cues = session.exec(select(BookCue).join(BookShotCue).where(
         BookShotCue.book_id == book_id, BookShotCue.shot_id == shot_id,
     ).order_by(BookCue.cue_order)).all()
-    references = session.exec(select(BookAsset, BookShotAsset.usage_note).join(BookShotAsset).where(
-        BookShotAsset.book_id == book_id, BookShotAsset.shot_id == shot_id,
-    ).order_by(BookShotAsset.ref_order)).all()
+    references = load_references(session, book_id, shot_id)
     return {"success": True, "data": {
         "shot": shot, "cues": cues,
-        "references": [{**asset.model_dump(), "usage_note": note} for asset, note in references],
+        "references": [
+            {**describe_asset(asset, image), "usage_note": link.usage_note, "required": link.required}
+            for asset, link, image in references
+        ],
     }}
 
 

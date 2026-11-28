@@ -46,13 +46,16 @@ async def lifespan(_app: FastAPI):
     cleanup_stop, cleanup_thread = cleanup_service.start_worker()
     compute_stop, compute_thread = compute_power_scheduler.start_worker(compute.execute_schedule)
     image_stop, image_thread = shot_image_queue.start_worker()
+    merge_stop, merge_thread = shot_image_queue.start_merge_worker()
     try:
         yield
     finally:
         cleanup_stop.set()
         compute_stop.set()
         image_stop.set()
-        await asyncio.gather(*(asyncio.to_thread(thread.join) for thread in (cleanup_thread, compute_thread, image_thread)))
+        merge_stop.set()
+        await asyncio.gather(*(asyncio.to_thread(thread.join)
+                               for thread in (cleanup_thread, compute_thread, image_thread, merge_thread)))
         await asyncio.to_thread(tunnels.stop)
 
 

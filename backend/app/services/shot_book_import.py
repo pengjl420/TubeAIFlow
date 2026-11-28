@@ -44,6 +44,9 @@ def _rows(workbook, sheet, fields):
 
 def _table(workbook, sheet, model, book_id):
     fields = {key: field for key, field in model.model_fields.items() if key not in {"book_id", "issue_order"}}
+    if model is BookShotAsset:
+        # Required/optional is set in the app. The v1 workbook headers stay compatible.
+        fields.pop("required")
     result = []
     seen = set()
     for number, values in _rows(workbook, sheet, fields):

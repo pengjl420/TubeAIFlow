@@ -12,7 +12,7 @@ from sqlmodel import Session, SQLModel, create_engine
 from app.config import DATABASE_PATH
 
 
-LATEST_SCHEMA_VERSION = 33
+LATEST_SCHEMA_VERSION = 37
 logger = logging.getLogger(__name__)
 
 
@@ -761,6 +761,10 @@ def _apply_migrations() -> None:
     migrations[31] = []
     migrations[32] = []
     migrations[33] = []
+    migrations[34] = []
+    migrations[35] = []
+    migrations[36] = []
+    migrations[37] = []
     with engine.begin() as connection:
         connection.exec_driver_sql(
             "CREATE TABLE IF NOT EXISTS schema_migrations "
@@ -802,10 +806,72 @@ def _apply_migrations() -> None:
                         "ALTER TABLE shot_image_connections ADD COLUMN "
                         "ssh_password_credential_id VARCHAR NOT NULL DEFAULT ''"
                     )
+            if version == 34:
+                with connection.begin_nested():
+                    _migrate_shot_references(connection)
+            if version == 35:
+                from app.models.shot_image import ShotImageJob
+
+                with connection.begin_nested():
+                    connection.exec_driver_sql("DROP INDEX IF EXISTS ix_shot_image_job_active_shot")
+                    index = next(index for index in ShotImageJob.__table__.indexes
+                                 if index.name == "ix_shot_image_job_active_shot")
+                    index.create(connection)
+            if version == 36:
+                for table, additions in (
+                    ("shot_image_connections", {"video_workflow_json": ""}),
+                    ("shot_image_jobs", {"media_kind": "image", "video_json": "{}"}),
+                ):
+                    columns = connection.exec_driver_sql(f"PRAGMA table_info({table})").fetchall()
+                    for name, default in additions.items():
+                        if not any(column[1] == name for column in columns):
+                            connection.exec_driver_sql(
+                                f"ALTER TABLE {table} ADD COLUMN {name} VARCHAR NOT NULL DEFAULT '{default}'"
+                            )
+            if version == 37:
+                from app.models.shot_image import ShotMediaBatch
+
+                ShotMediaBatch.__table__.create(connection, checkfirst=True)
+                columns = {column[1] for column in connection.exec_driver_sql(
+                    "PRAGMA table_info(shot_image_jobs)"
+                )}
+                for name, definition in (
+                    ("batch_id", "VARCHAR"),
+                    ("started_at", "FLOAT NOT NULL DEFAULT 0"),
+                    ("finished_at", "FLOAT NOT NULL DEFAULT 0"),
+                ):
+                    if name not in columns:
+                        connection.exec_driver_sql(f"ALTER TABLE shot_image_jobs ADD COLUMN {name} {definition}")
+                connection.exec_driver_sql(
+                    "CREATE INDEX IF NOT EXISTS ix_shot_image_jobs_batch_id ON shot_image_jobs (batch_id)"
+                )
             connection.exec_driver_sql(
                 "INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)",
                 (version, utc_now_iso()),
             )
+
+
+def _migrate_shot_references(connection) -> None:
+    from app.models.shot_book import BookAssetImage
+    from app.models.shot_image import ShotImageJob
+
+    BookAssetImage.__table__.create(connection, checkfirst=True)
+    columns = connection.exec_driver_sql("PRAGMA table_info(book_shot_assets)").fetchall()
+    if not any(column[1] == "required" for column in columns):
+        connection.exec_driver_sql("ALTER TABLE book_shot_assets ADD COLUMN required BOOLEAN NOT NULL DEFAULT 1")
+    columns = connection.exec_driver_sql("PRAGMA table_info(shot_image_jobs)").fetchall()
+    if any(column[1] == "asset_id" for column in columns):
+        return
+    connection.exec_driver_sql("ALTER TABLE shot_image_jobs RENAME TO shot_image_jobs_v33")
+    for index in ShotImageJob.__table__.indexes:
+        connection.exec_driver_sql(f"DROP INDEX IF EXISTS {index.name}")
+    ShotImageJob.__table__.create(connection)
+    previous_columns = {column[1] for column in columns}
+    names = ", ".join(column.name for column in ShotImageJob.__table__.columns if column.name in previous_columns)
+    connection.exec_driver_sql(
+        f"INSERT INTO shot_image_jobs ({names}, references_json) SELECT {names}, '[]' FROM shot_image_jobs_v33"
+    )
+    connection.exec_driver_sql("DROP TABLE shot_image_jobs_v33")
 
 
 def _migrate_video_plans(connection) -> None:

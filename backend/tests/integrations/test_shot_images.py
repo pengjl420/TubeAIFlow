@@ -1,5 +1,7 @@
+import hashlib
 import io
 import json
+import re
 import socket
 from threading import Thread
 from types import SimpleNamespace
@@ -10,22 +12,26 @@ import paramiko
 import pytest
 from fastapi.testclient import TestClient
 from PIL import Image
+from sqlalchemy import event
 from sqlmodel import Session, create_engine
 
 from app import database
-from app.api import shot_images
+from app.api import shot_books, shot_images
 from app.database import get_session
 from app.integrations import comfyui, ssh_password, ssh_tunnel
 from app.main import app
-from app.models.shot_book import BookShot, ShotBook
-from app.models.shot_image import ShotImageConnection, ShotImageJob
+from app.models.shot_book import (
+    BOOK_TABLES, BookAsset, BookAssetImage, BookCue, BookIssue, BookShot, BookShotAsset, BookShotCue, ShotBook,
+)
+from app.models.shot_image import ShotImageConnection, ShotImageJob, ShotMediaBatch
 from app.services import shot_image_queue as queue
 
 
 @pytest.fixture
 def setup(tmp_path, monkeypatch):
     engine = create_engine(f"sqlite:///{tmp_path / 'db.sqlite'}")
-    for model in (ShotBook, BookShot, ShotImageConnection, ShotImageJob):
+    for model in (ShotBook, BookShot, BookAsset, BookAssetImage, BookShotAsset, BookCue, BookShotCue, BookIssue,
+                  ShotImageConnection, ShotImageJob, ShotMediaBatch):
         model.__table__.create(engine)
     with Session(engine) as session:
         session.add(ShotBook(id="book", workbook_name="shots.xlsx", project_title="Example", schema_version="1",
@@ -42,6 +48,7 @@ def setup(tmp_path, monkeypatch):
 
     secrets = {}
     monkeypatch.setattr(shot_images, "get_settings", lambda: SimpleNamespace(workspace_dir=tmp_path))
+    monkeypatch.setattr(shot_books, "get_settings", lambda: SimpleNamespace(workspace_dir=tmp_path))
     monkeypatch.setattr(queue.credential_store, "store_secret", secrets.__setitem__)
     monkeypatch.setattr(queue.credential_store, "load_secret", lambda key: secrets.get(key, ""))
     monkeypatch.setattr(queue.credential_store, "delete_secret", lambda key: secrets.pop(key, None))
@@ -57,6 +64,64 @@ JOBS = "/api/shot-books/book/shots/s1/image-jobs"
 TOKEN = "comfy-test-token"
 
 
+def test_delete_shot_and_book_respect_dependencies_and_keep_local_files(setup, tmp_path):
+    api, engine = setup
+    engine.dispose()
+    event.listen(engine, "connect", database._enable_sqlite_foreign_keys)
+    archive = tmp_path / "shot-books" / "book" / "original.png"
+    archive.parent.mkdir(parents=True)
+    archive.write_bytes(b"archive")
+    with Session(engine) as session:
+        session.add(ShotImageConnection(port=8189, credential_id="test"))
+        session.add(BookShot(book_id="book", shot_id="s2", shot_order=2, start_ms=1000, end_ms=2000,
+                             duration_ms=1000, visual_source="reuse_shot", reuse_shot_id="s1",
+                             visual_description="Reuse lighthouse"))
+        session.add(BookCue(book_id="book", cue_id="c1", cue_order=1, start_ms=1000, end_ms=2000,
+                            text_original="Lighthouse"))
+        session.commit()
+        session.add(BookShotCue(book_id="book", shot_id="s2", cue_id="c1"))
+        session.add(BookIssue(book_id="book", issue_order=1, severity="warning", object_id="s2",
+                              code="test", detail="Check shot"))
+        session.add(ShotMediaBatch(id="batch", book_id="book", port=8189, workspace=str(tmp_path), created_at=1))
+        session.commit()
+
+    book_url = "/api/shot-books/book"
+    assert api.delete(f"{book_url}/shots/s1").status_code == 409
+    assert api.delete(book_url).status_code == 409
+    with Session(engine) as session:
+        session.get(ShotMediaBatch, "batch").status = "succeeded"
+        session.commit()
+
+    assert api.delete(f"{book_url}/shots/s2").status_code == 200
+    assert api.get(f"{book_url}/shots/s2").status_code == 404
+    data = api.get(book_url).json()["data"]
+    assert [(shot["shot_id"], shot["start_ms"], shot["end_ms"]) for shot in data["shots"]] == [("s1", 0, 1000)]
+    assert data["issues"] == []
+    with Session(engine) as session:
+        assert session.get(BookShotCue, ("book", "c1")) is None
+        assert session.get(BookCue, ("book", "c1")) is not None
+        assert session.get(ShotMediaBatch, "batch") is not None
+        session.add(ShotImageJob(id="job", request_id="request", book_id="book", shot_id="s1", port=8189,
+                                 status="waiting_download", workflow_json="{}", workflow_sha256="test",
+                                 output_node="1", workspace=str(tmp_path)))
+        session.commit()
+
+    assert api.delete(f"{book_url}/shots/s1").status_code == 409
+    assert api.delete(book_url).status_code == 409
+    with Session(engine) as session:
+        session.get(ShotImageJob, "job").status = "succeeded"
+        session.commit()
+    assert api.delete(book_url).status_code == 200
+    assert api.get(book_url).status_code == 404
+    assert api.get("/api/shot-books").json()["data"] == []
+    with Session(engine) as session:
+        assert session.get(BookCue, ("book", "c1")) is None
+        assert session.get(ShotMediaBatch, "batch") is None
+        assert session.get(ShotImageJob, "job") is None
+        assert session.get(ShotImageConnection, 8189) is not None
+    assert archive.read_bytes() == b"archive"
+
+
 def mock_http(monkeypatch, callback):
     def client(port, token):
         assert port == 8189
@@ -66,6 +131,90 @@ def mock_http(monkeypatch, callback):
     monkeypatch.setattr(comfyui, "client", client)
 
 
+def test_terminate_and_delete_shot_cancels_its_batch_and_late_remote_submission(setup, monkeypatch, tmp_path):
+    api, engine = setup
+    book_url = "/api/shot-books/book"
+    monkeypatch.setattr(queue.credential_store, "load_secret", lambda _: TOKEN)
+    with Session(engine) as session:
+        session.add(ShotImageConnection(port=8189, credential_id="test"))
+        session.add(BookShot(book_id="book", shot_id="s2", shot_order=2, start_ms=1000, end_ms=2000,
+                             duration_ms=1000, visual_source="generate_image", visual_description="Other shot"))
+        session.add(ShotMediaBatch(id="batch", book_id="book", port=8189, workspace=str(tmp_path), created_at=1,
+                                   items_json='[{"shot_id":"s1","image_id":"job","video_id":"video"}]'))
+        for job_id, shot_id in (("job", "s1"), ("other", "s2")):
+            session.add(ShotImageJob(id=job_id, request_id=job_id, book_id="book", shot_id=shot_id, port=8189,
+                                     batch_id="batch" if shot_id == "s1" else None, workflow_json="{}",
+                                     workflow_sha256="test", output_node="1", workspace=str(tmp_path)))
+        session.commit()
+
+    requests = []
+
+    def remote(request):
+        requests.append(request.url.path)
+        if request.url.path == "/system_stats":
+            return httpx.Response(200, json={"devices": []})
+        if request.url.path == "/prompt":
+            blocked = api.delete(f"{book_url}/shots/s1")
+            assert blocked.json()["code"] == "SHOT_DELETE_REQUIRES_TERMINATION"
+            deleted = api.delete(f"{book_url}/shots/s1", params={"terminate_tasks": True})
+            assert deleted.json()["data"] == {"unconfirmed_remote": 1}
+            return httpx.Response(200, json={"prompt_id": "late-id"})
+        assert request.url.path == "/api/jobs/late-id/cancel"
+        return httpx.Response(200, json={"cancelled": True})
+
+    mock_http(monkeypatch, remote)
+    assert process(engine)
+    assert requests == ["/system_stats", "/prompt", "/api/jobs/late-id/cancel"]
+    with Session(engine) as session:
+        assert session.get(BookShot, ("book", "s1")) is None
+        assert session.get(ShotImageJob, "job") is None
+        assert session.get(ShotImageJob, "other").status == "pending"
+        assert session.get(ShotMediaBatch, "batch").status == "cancelled"
+
+
+def test_legacy_remote_cancellation_does_not_interrupt_unscoped_work():
+    calls = []
+
+    def remote(request):
+        calls.append((request.method, request.url.path))
+        if request.url.path == "/api/jobs/running/cancel":
+            return httpx.Response(404)
+        if request.method == "POST":
+            assert json.loads(request.content) == {"delete": ["running"]}
+            return httpx.Response(200)
+        return httpx.Response(200, json={"queue_running": [[0, "running"]], "queue_pending": []})
+
+    with httpx.Client(base_url="http://127.0.0.1:8189", transport=httpx.MockTransport(remote)) as client:
+        assert not comfyui.cancel_prompt(client, "running")
+    assert calls == [("POST", "/api/jobs/running/cancel"), ("POST", "/queue"), ("GET", "/queue")]
+
+
+def test_terminate_and_delete_book_signals_running_merge(setup, monkeypatch, tmp_path):
+    api, engine = setup
+    with Session(engine) as session:
+        session.add(ShotImageConnection(port=8189, credential_id="test"))
+        session.add(ShotMediaBatch(id="batch", book_id="book", port=8189, workspace=str(tmp_path), created_at=1,
+                                   status="merge_pending", items_json='[{"shot_id":"s1","video_id":"video"}]'))
+        session.add(ShotImageJob(id="video", request_id="video", book_id="book", shot_id="s1", port=8189,
+                                 batch_id="batch", media_kind="video", status="succeeded", workflow_json="{}",
+                                 workflow_sha256="test", output_node="1", workspace=str(tmp_path)))
+        session.commit()
+
+    def merge(_paths, _output, process_id):
+        book_url = "/api/shot-books/book"
+        assert api.delete(book_url).json()["code"] == "SHOT_DELETE_REQUIRES_TERMINATION"
+        assert api.delete(book_url, params={"terminate_tasks": True}).json()["data"] == {"unconfirmed_remote": 0}
+        queue.process_runner.check_cancelled(process_id)
+        pytest.fail("Merge did not receive the cancellation signal")
+
+    monkeypatch.setattr(queue, "_merge_clips", merge)
+    with Session(engine) as session:
+        assert queue._process_merge(session)
+        assert session.get(ShotBook, "book") is None
+        assert session.get(ShotMediaBatch, "batch") is None
+        assert session.get(ShotImageJob, "video") is None
+
+
 def check(api, **extra):
     return api.post("/api/shot-image-connections/check", json={"port": 8189, "token": TOKEN, **extra})
 
@@ -73,6 +222,175 @@ def check(api, **extra):
 def process(engine):
     with Session(engine) as session:
         return queue.process_next(session)
+
+
+def test_existing_references_are_used_without_approval_and_pinned_at_enqueue(setup, monkeypatch):
+    api, engine = setup
+    uploaded = []
+
+    def png(color):
+        buffer = io.BytesIO()
+        Image.new("RGB", (8, 4), color).save(buffer, "PNG")
+        return buffer.getvalue()
+
+    person, scene = png("red"), png("blue")
+
+    def remote(request):
+        if request.url.path == "/system_stats":
+            return httpx.Response(200, json={"devices": [{"name": "GPU"}]})
+        if request.url.path == "/upload/image":
+            name = re.search(rb'filename="([^"]+)"', request.content)[1].decode()
+            uploaded.append(name)
+            assert (person, scene)[len(uploaded) - 1] in request.content
+            return httpx.Response(200, json={"name": name, "subfolder": "", "type": "input"})
+        assert request.url.path == "/prompt"
+        graph = json.loads(request.content)["prompt"]
+        assert [graph[node]["inputs"]["image"] for node in ("9000", "9001")] == uploaded
+        assert graph["18:7"]["inputs"]["positive"] == ["9010", 0]
+        assert graph["18:7"]["inputs"]["negative"] == ["9010", 1]
+        assert graph["18:7"]["inputs"]["latent_image"] == ["18:6", 0]
+        assert "<ref_image_1> Palace" in graph["18:17"]["inputs"]["value"]
+        return httpx.Response(200, json={"prompt_id": "references-1"})
+
+    mock_http(monkeypatch, remote)
+    assert check(api).status_code == 200
+    with Session(engine) as session:
+        for order, (asset_id, name) in enumerate([("person", "Emperor"), ("scene", "Palace")]):
+            session.add(BookAsset(book_id="book", asset_id=asset_id, asset_type=asset_id,
+                                  entity_id=asset_id, variant_key="v1", display_name=name,
+                                  reference_mode="generate", reference_prompt=name))
+            session.add(BookShotAsset(book_id="book", shot_id="s1", asset_id=asset_id,
+                                      ref_order=order, usage_note=f"Match {name}"))
+        session.commit()
+    request = {"port": 8189, "request_id": str(uuid4())}
+    assert api.put("/api/shot-books/book/shots/s1/references/scene", json={"required": False}).status_code == 200
+    asset_path = "/api/shot-books/book/assets"
+    for asset_id, data in [("person", person), ("scene", scene)]:
+        path = f"{asset_path}/{asset_id}/image"
+        uploaded_asset = api.put(path, files={"file": ("ref.png", data, "image/png")}).json()["data"]
+        assert uploaded_asset["image_status"] == "approved"
+    with Session(engine) as session:
+        legacy_image = session.get(BookAssetImage, ("book", "person"))
+        legacy_image.approved = False
+        session.commit()
+    response = api.post(JOBS, json={**request, "expected_reference_hashes": []})
+    assert response.status_code == 409
+    job = api.post(JOBS, json=request).json()["data"]
+    assert [ref["sha256"] for ref in job["references"]] == [
+        hashlib.sha256(data).hexdigest() for data in (person, scene)
+    ]
+    assert api.put(f"{asset_path}/person/image", files={"file": ("new.png", png("green"), "image/png")}).status_code == 200
+    assert process(engine)
+    assert api.get(JOBS).json()["data"][0]["prompt_id"] == "references-1"
+
+
+def test_selecting_archived_asset_image_automatically_enables_it(setup, monkeypatch):
+    api, engine = setup
+    mock_http(monkeypatch, lambda _: httpx.Response(200, json={"devices": []}))
+    assert check(api).status_code == 200
+    base = "/api/shot-books/book/assets/person"
+    with Session(engine) as session:
+        session.add(BookAsset(book_id="book", asset_id="person", asset_type="character", entity_id="person",
+                              variant_key="young", display_name="Emperor", reference_mode="generate",
+                              reference_prompt="Portrait of the young emperor"))
+        session.commit()
+    response = api.post(base + "/image-jobs", json={"port": 8189, "request_id": str(uuid4())})
+    assert response.status_code == 202
+    job_id = response.json()["data"]["id"]
+    with Session(engine) as session:
+        job = session.get(ShotImageJob, job_id)
+        assert job.shot_id is None and job.asset_id == "person"
+        assert "young emperor" in job.workflow_json
+        path = queue.image_path(job, "01.png")
+        path.parent.mkdir(parents=True)
+        Image.new("RGB", (8, 4), "red").save(path)
+        job.status, job.images_json = "succeeded", '[{"filename": "01.png"}]'
+        session.commit()
+    assert api.get(f"{base}/image-jobs/{job_id}/images/01.png").status_code == 200
+    assert api.get(f"{JOBS}/{job_id}/images/01.png").status_code == 404
+    response = api.post(base + "/image/from-job", json={"job_id": job_id, "filename": "01.png"})
+    assert response.json()["data"]["image_status"] == "approved"
+
+
+def test_missing_reference_is_generated_once_for_two_shots_and_used_after_download_recovery(setup, monkeypatch):
+    api, engine = setup
+    image = io.BytesIO()
+    Image.new("RGB", (8, 4), "red").save(image, "PNG")
+    image_bytes = image.getvalue()
+    sha256 = hashlib.sha256(image_bytes).hexdigest()
+    now = SimpleNamespace(value=100.0)
+    monkeypatch.setattr(queue, "time", SimpleNamespace(time=lambda: now.value))
+    prompts = []
+    uploads = []
+    fail_download = True
+
+    def remote(request):
+        if request.url.path == "/system_stats":
+            return httpx.Response(200, json={"devices": []})
+        if request.url.path == "/prompt":
+            graph = json.loads(request.content)["prompt"]
+            prompts.append(graph)
+            return httpx.Response(200, json={"prompt_id": f"prompt-{len(prompts)}"})
+        if request.url.path.startswith("/history/"):
+            prompt_id = request.url.path.rsplit("/", 1)[1]
+            return httpx.Response(200, json={prompt_id: {"status": {"completed": True}, "outputs": {
+                "9": {"images": [{"filename": "ref.png", "subfolder": "", "type": "output"}]},
+            }}})
+        if request.url.path == "/view":
+            return httpx.Response(500) if fail_download else httpx.Response(
+                200, content=image_bytes, headers={"content-type": "image/png"},
+            )
+        assert request.url.path == "/upload/image"
+        assert image_bytes in request.content
+        name = re.search(rb'filename="([^"]+)"', request.content)[1].decode()
+        uploads.append(name)
+        return httpx.Response(200, json={"name": name, "subfolder": "", "type": "input"})
+
+    mock_http(monkeypatch, remote)
+    assert check(api).status_code == 200
+    with Session(engine) as session:
+        session.add(BookShot(book_id="book", shot_id="s2", shot_order=2, start_ms=1000, end_ms=2000,
+                             duration_ms=1000, visual_source="generate_image", visual_description="Palace",
+                             image_prompt="Wide shot of the palace"))
+        session.add(BookAsset(book_id="book", asset_id="person", asset_type="character", entity_id="person",
+                              variant_key="young", display_name="Emperor", reference_mode="source",
+                              source_note="Wearing ceremonial red robes"))
+        session.add(BookAssetImage(book_id="book", asset_id="person", sha256="0" * 64, extension="png",
+                                   workspace=str(shot_images.get_settings().workspace_dir), approved=True))
+        for shot_id in ("s1", "s2"):
+            session.add(BookShotAsset(book_id="book", shot_id=shot_id, asset_id="person",
+                                      ref_order=1, usage_note="Match the red robes"))
+        session.commit()
+    second = JOBS.replace("/s1/", "/s2/")
+    for endpoint in (JOBS, second):
+        payload = {"port": 8189, "request_id": str(uuid4())}
+        response = api.post(endpoint, json=payload)
+        assert response.status_code == 202
+        assert response.json()["data"]["status"] == "waiting_references"
+        assert api.post(endpoint, json=payload).json() == response.json()
+        assert api.post(endpoint, json={**payload, "request_id": str(uuid4())}).status_code == 409
+    asset_jobs = "/api/shot-books/book/assets/person/image-jobs"
+    assert len(api.get(asset_jobs).json()["data"]) == 1
+    for _ in range(5):
+        assert process(engine)
+    dependency = api.get(asset_jobs).json()["data"][0]
+    assert dependency["status"] == "waiting_download"
+    assert len(prompts) == 1 and "ceremonial red robes" in prompts[0]["18:17"]["inputs"]["value"]
+    assert not uploads
+    fail_download = False
+    assert api.post(f"{asset_jobs}/{dependency['id']}/resume").status_code == 200
+    now.value += 4
+    while process(engine):
+        pass
+    assert len(prompts) == 3 and len(uploads) == 2
+    assert all("9000" in prompt for prompt in prompts[1:])
+    for endpoint in (JOBS, second):
+        job = api.get(endpoint).json()["data"][0]
+        assert job["status"] == "succeeded"
+        assert job["references"][0]["sha256"] == sha256
+    with Session(engine) as session:
+        stored = session.get(BookAssetImage, ("book", "person"))
+        assert stored.approved and stored.sha256 == sha256
 
 
 def test_archives_only_formal_output_and_resumes_download(setup, monkeypatch):
@@ -134,6 +452,240 @@ def test_archives_only_formal_output_and_resumes_download(setup, monkeypatch):
     assert api.get(f"{JOBS}/{job_id}/images/wrong.png").status_code == 404
     assert counts == {"submit": 1, "history": 1, "view": 2}
     assert all(target.host == "gpu.example" and port == 8189 for port, target in ensure)
+
+
+def test_video_waits_for_archived_image_and_regeneration_uses_latest_image(setup, monkeypatch):
+    api, engine = setup
+    with Session(engine) as session:
+        shot = session.get(BookShot, ("book", "s1"))
+        shot.motion_prompt = "Dolly toward the lighthouse"
+        shot.duration_ms = 14160
+        shot.end_ms = shot.start_ms + shot.duration_ms
+        session.commit()
+
+    images = []
+    for color in ("red", "blue"):
+        buffer = io.BytesIO()
+        Image.new("RGB", (8, 4), color).save(buffer, "PNG")
+        images.append(buffer.getvalue())
+    submitted = []
+    uploaded = []
+    dimensions = [2560, 1408, "20:11"]
+    remote_path = "视频/镜头.api.json"
+    workflow = {
+        "1": {"class_type": "LoadImage", "inputs": {"image": "placeholder.png"}},
+        "2": {"class_type": "CLIPTextEncode", "inputs": {"text": "placeholder"}},
+        "3": {"class_type": "SaveVideo", "inputs": {"video": ["4", 0], "filename_prefix": "video"}},
+        "4": {"class_type": "ImageToVideo", "inputs": {"image": ["1", 0], "positive": ["2", 0],
+                                                      "negative": ["5", 0], "duration": ["6", 0]}},
+        "5": {"class_type": "CLIPTextEncode", "inputs": {"text": "negative"}},
+        "6": {"class_type": "PrimitiveInt", "inputs": {"value": 5}},
+    }
+
+    def remote(request):
+        if request.url.path == "/system_stats":
+            return httpx.Response(200, json={"devices": []})
+        if request.url.path == "/userdata":
+            assert dict(request.url.params) == {"dir": "workflows", "recurse": "true"}
+            return httpx.Response(200, json=[remote_path, "../private.json", "画布.json", "readme.txt"])
+        if request.url.path == "/userdata/workflows/画布.json":
+            return httpx.Response(200, json={"nodes": [], "links": []})
+        if request.url.path == f"/userdata/workflows/{remote_path}":
+            assert b"workflows%2F" in request.url.raw_path
+            return httpx.Response(200, json=workflow)
+        if request.url.path == "/upload/image":
+            filename = re.search(rb'filename="([^"]+)"', request.content).group(1).decode()
+            uploaded.append(request.content)
+            return httpx.Response(200, json={"name": filename, "subfolder": "", "type": "input"})
+        if request.url.path == "/prompt":
+            submitted.append(json.loads(request.content)["prompt"])
+            return httpx.Response(200, json={"prompt_id": str(len(submitted))})
+        if request.url.path.startswith("/history/"):
+            prompt_id = request.url.path.rsplit("/", 1)[1]
+            video = "3" in submitted[int(prompt_id) - 1]
+            output = "3" if video else "9"
+            filename = f"{prompt_id}.mp4" if video else f"{prompt_id}.png"
+            key = "gifs" if video else "images"
+            return httpx.Response(200, json={prompt_id: {"status": {"completed": True}, "outputs": {
+                output: {key: [{"filename": filename, "subfolder": "", "type": "output"}]},
+            }}})
+        filename = request.url.params["filename"]
+        if filename.endswith(".mp4"):
+            return httpx.Response(200, content=b"test mp4", headers={"Content-Type": "video/mp4"})
+        index = 0 if filename == "1.png" else 1
+        return httpx.Response(200, content=images[index], headers={"Content-Type": "image/png"})
+
+    monkeypatch.setattr(queue, "probe_media", lambda _: {
+        "width": dimensions[0], "height": dimensions[1], "duration_ms": 1000,
+        "sample_aspect_ratio": "1:1", "display_aspect_ratio": dimensions[2], "format_name": "mov,mp4",
+    })
+    mock_http(monkeypatch, remote)
+    assert check(api).status_code == 200
+    connection = "/api/shot-image-connections/8189"
+    assert set(api.get(f"{connection}/workflows").json()["data"]) == {remote_path, "画布.json"}
+    preview_url = f"{connection}/video-workflow/preview"
+    assert api.get(preview_url, params={"path": "../private.json"}).status_code == 422
+    assert api.get(preview_url, params={"path": "画布.json"}).status_code == 422
+    preview = api.get(preview_url, params={"path": remote_path}).json()["data"]
+    output, = preview["outputs"]
+    assert output["suggested_prompt"] == "2"
+    assert [node["id"] for node in output["inputs"]] == ["1"]
+    assert [node["id"] for node in output["durations"]] == ["6"]
+    config = {"path": remote_path, "sha256": preview["sha256"], "input_node": "1",
+              "positive_node": "2", "output_node": "3"}
+    select_url = f"{connection}/video-workflow/select"
+    workflow["2"]["inputs"]["text"] = "updated"
+    assert api.put(select_url, json=config).status_code == 409
+    workflow["2"]["inputs"]["text"] = "placeholder"
+    assert api.put(select_url, json=config).status_code == 200
+    assert api.put(select_url, json={**config, "duration_node": "5"}).status_code == 422
+    assert api.put(select_url, json={**config, "duration_node": "6"}).status_code == 200
+    public = api.get("/api/shot-image-connections").json()["data"][0]
+    assert public["video_workflow_path"] == remote_path
+    assert public["video_duration_node"] == "6"
+    assert "video_workflow_json" not in public
+
+    def enqueue(path=JOBS, **extra):
+        response = api.post(path, json={"port": 8189, "request_id": str(uuid4()), **extra})
+        assert response.status_code == 202, response.text
+        return response.json()["data"]["id"]
+
+    first_image = enqueue(generate_video=True)
+    assert process(engine) and process(engine)
+    assert len(submitted) == 1 and not uploaded
+    assert process(engine)
+    jobs = api.get(JOBS).json()["data"]
+    first_video = jobs[0]["id"]
+    assert jobs[0]["source_image_job_id"] == first_image
+    assert jobs[0]["status"] == "pending" and jobs[1]["status"] == "succeeded"
+    assert process(engine) and process(engine) and process(engine)
+    assert images[0] in uploaded[0]
+    assert submitted[1]["2"]["inputs"]["text"] == "Dolly toward the lighthouse"
+    assert submitted[1]["5"]["inputs"]["text"] == "negative"
+    assert submitted[1]["6"]["inputs"]["value"] == 15
+    assert api.get(JOBS).json()["data"][0]["videos"] == [
+        {"filename": "01.mp4", "width": 2560, "height": 1408, "duration_ms": 1000}
+    ]
+    assert api.get(f"{JOBS}/{first_video}/videos/01.mp4").content == b"test mp4"
+
+    second_image = enqueue()
+    assert process(engine) and process(engine) and process(engine)
+    assert not process(engine)
+    invalid_video = enqueue(f"{JOBS}/video")
+    dimensions[:] = [1080, 1920, "9:16"]
+    assert process(engine) and process(engine) and process(engine)
+    jobs = api.get(JOBS).json()["data"]
+    assert jobs[0]["id"] == invalid_video and jobs[0]["status"] == "failed"
+    assert jobs[0]["source_image_job_id"] == second_image
+    assert images[1] in uploaded[-1]
+    assert submitted[-1]["6"]["inputs"]["value"] == 15
+    assert next(job for job in jobs if job["videos"])["id"] == first_video
+    assert api.get(f"{JOBS}/{invalid_video}/videos/01.mp4").status_code == 404
+
+    dimensions[:] = [1920, 1080, "16:9"]
+    imported = {"workflow": json.dumps(workflow), "input_node": "1", "positive_node": "2", "output_node": "3"}
+    assert api.put(f"{connection}/video-workflow", json=imported).status_code == 200
+    second_video = enqueue(f"{JOBS}/video")
+    assert process(engine) and process(engine) and process(engine)
+    assert submitted[-1]["6"]["inputs"]["value"] == 5
+    assert next(job for job in api.get(JOBS).json()["data"] if job["videos"])["id"] == second_video
+
+
+def test_media_batch_waits_for_every_image_and_preserves_order_through_merge(setup, monkeypatch):
+    api, engine = setup
+    workflow = {
+        "1": {"class_type": "LoadImage", "inputs": {"image": "placeholder.png"}},
+        "2": {"class_type": "CLIPTextEncode", "inputs": {"text": "placeholder"}},
+        "3": {"class_type": "SaveVideo", "inputs": {"video": ["4", 0], "filename_prefix": "video"}},
+        "4": {"class_type": "ImageToVideo", "inputs": {"image": ["1", 0], "positive": ["2", 0]}},
+    }
+    with Session(engine) as session:
+        first = session.get(BookShot, ("book", "s1"))
+        first.shot_order = 2
+        first.motion_prompt = "second video"
+        session.add(BookShot(book_id="book", shot_id="s2", shot_order=1, start_ms=0, end_ms=1000,
+                             duration_ms=1000, visual_source="generate_image", visual_description="First shot",
+                             image_prompt="first image", motion_prompt="first video"))
+        session.add(BookAsset(book_id="book", asset_id="ref", entity_id="tower", asset_type="object",
+                              display_name="Tower", variant_key="default", reference_mode="generate"))
+        session.add(BookShotAsset(book_id="book", shot_id="s1", asset_id="ref", ref_order=1, usage_note="Background"))
+        spec = shot_images.VideoWorkflow(workflow=json.dumps(workflow), input_node="1",
+                                         positive_node="2", output_node="3")
+        session.add(ShotImageConnection(port=8189, credential_id="batch-token", video_workflow_json=spec.model_dump_json()))
+        session.commit()
+    monkeypatch.setattr(queue.credential_store, "load_secret", lambda _: TOKEN)
+    calls = []
+    archived_videos = []
+
+    def dispatch(session, job):
+        calls.append((job.shot_id or job.asset_id, "reference" if job.asset_id else job.media_kind))
+        job.status = "downloading"
+        job.started_at = queue.time.time()
+        session.commit()
+
+    download_interrupted = True
+
+    def download(session, job):
+        nonlocal download_interrupted
+        if job.asset_id is not None:
+            job.images_json = json.dumps([{"filename": "01.png", "sha256": "reference-hash"}])
+        if job.shot_id == "s2" and job.media_kind == "image" and download_interrupted:
+            download_interrupted = False
+            job.status = "waiting_download"
+            return
+        if job.media_kind == "video":
+            source = session.get(ShotImageJob, json.loads(job.video_json)["source_image_job_id"])
+            assert source.shot_id == job.shot_id and source.status == "succeeded"
+            archived_videos.append(queue.image_path(job, "01.mp4"))
+        job.status = "succeeded"
+
+    monkeypatch.setattr(queue, "_dispatch", dispatch)
+    monkeypatch.setattr(queue, "_download", download)
+    url = "/api/shot-books/book/media-batches"
+    request = {"port": 8189, "request_id": str(uuid4())}
+    response = api.post(url, json=request)
+    assert response.status_code == 202, response.text
+    batch_id = response.json()["data"]["id"]
+    assert api.post(url, json=request).json()["data"]["id"] == batch_id
+    assert api.post(JOBS, json={**request, "request_id": str(uuid4())}).status_code == 409
+    assert process(engine) and process(engine)
+    assert calls == [("ref", "reference")]
+    assert process(engine) and process(engine)
+    assert not process(engine)
+    details = api.get(f"{url}/{batch_id}").json()["data"]
+    assert [item["shot_id"] for item in details["items"]] == ["s2", "s1"]
+    assert details["items"][0]["image"]["status"] == "waiting_download"
+    assert all(item["video"] is None for item in details["items"])
+    first_jobs = JOBS.replace("/s1/", "/s2/")
+    image_id = api.get(first_jobs).json()["data"][0]["id"]
+    assert api.post(f"{first_jobs}/{image_id}/resume").status_code == 200
+    for _ in range(20):
+        process(engine)
+    assert calls == [("ref", "reference"), ("s2", "image"), ("s1", "image"), ("s2", "video"), ("s1", "video")]
+
+    def failed_merge(_paths, _output, _process_id):
+        raise RuntimeError("test merge error")
+
+    monkeypatch.setattr(queue, "_merge_clips", failed_merge)
+    with Session(engine) as session:
+        assert queue._process_merge(session)
+    assert api.get(f"{url}/{batch_id}").json()["data"]["status"] == "merge_failed"
+    assert api.post(f"{url}/{batch_id}/merge").status_code == 200
+
+    def merge(paths, output, _process_id):
+        assert paths == archived_videos
+        output.parent.mkdir(parents=True)
+        output.write_bytes(b"merged mp4")
+        return 2000
+
+    monkeypatch.setattr(queue, "_merge_clips", merge)
+    with Session(engine) as session:
+        assert queue._process_merge(session)
+    details = api.get(f"{url}/{batch_id}").json()["data"]
+    assert details["status"] == "succeeded" and details["duration_ms"] == 2000
+    assert details["elapsed_ms"] >= details["merge_elapsed_ms"] >= 0
+    assert all(item[kind]["elapsed_ms"] >= 0 for item in details["items"] for kind in ("image", "video"))
+    assert api.get(f"{url}/{batch_id}/video").content == b"merged mp4"
 
 
 def test_ambiguous_submission_never_posts_again(setup, monkeypatch):
@@ -213,6 +765,9 @@ def test_v32_connection_migrates_without_replacing_saved_token(tmp_path, monkeyp
     monkeypatch.setattr(database, "engine", engine)
     try:
         with engine.begin() as connection:
+            for model in BOOK_TABLES:
+                model.__table__.create(connection)
+            connection.exec_driver_sql("ALTER TABLE book_shot_assets DROP COLUMN required")
             connection.exec_driver_sql("CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at VARCHAR)")
             connection.exec_driver_sql("INSERT INTO schema_migrations VALUES (?, '')", [(n,) for n in range(1, 33)])
             connection.exec_driver_sql(
@@ -222,11 +777,24 @@ def test_v32_connection_migrates_without_replacing_saved_token(tmp_path, monkeyp
             connection.exec_driver_sql(
                 "INSERT INTO shot_image_connections VALUES (8189, 'saved-token', 'gpu.example', 'root', 23, 8188)"
             )
+            connection.exec_driver_sql(
+                "CREATE TABLE shot_image_jobs (id VARCHAR PRIMARY KEY, book_id VARCHAR NOT NULL, "
+                "shot_id VARCHAR NOT NULL, port INTEGER, request_id VARCHAR, workflow_json VARCHAR, "
+                "workflow_sha256 VARCHAR, output_node VARCHAR, workspace VARCHAR, status VARCHAR, "
+                "prompt_id VARCHAR, outputs_json VARCHAR, images_json VARCHAR, error VARCHAR, "
+                "deadline FLOAT, next_check FLOAT, created_at VARCHAR)"
+            )
+            connection.exec_driver_sql(
+                "INSERT INTO shot_image_jobs VALUES ('old', 'book', 's1', 8189, 'request', '{}', 'hash', "
+                "'9', 'workspace', 'remote', 'remote-1', '[]', '[]', '', 1, 1, 'created')"
+            )
         database._apply_migrations()
         with Session(engine) as session:
             row = session.get(ShotImageConnection, 8189)
             assert row.credential_id == "saved-token"
             assert row.ssh_password_credential_id == ""
+            job = session.get(ShotImageJob, "old")
+            assert (job.shot_id, job.asset_id, job.prompt_id, job.references_json) == ("s1", None, "remote-1", "[]")
     finally:
         engine.dispose()
 

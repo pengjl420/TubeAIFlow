@@ -568,6 +568,7 @@ class DatabaseMigrationTests(unittest.TestCase):
                 style_test_indexes = {
                     index["name"] for index in inspect(engine).get_indexes("style_test_runs")
                 }
+                shot_job_columns = {column["name"] for column in inspect(engine).get_columns("shot_image_jobs")}
                 with engine.connect() as connection:
                     versions = connection.exec_driver_sql(
                         "SELECT version FROM schema_migrations ORDER BY version"
@@ -608,6 +609,9 @@ class DatabaseMigrationTests(unittest.TestCase):
         self.assertIn("compute_power_schedules", table_names)
         self.assertIn("shot_image_connections", table_names)
         self.assertIn("shot_image_jobs", table_names)
+        self.assertIn("shot_media_batches", table_names)
+        self.assertTrue({"batch_id", "started_at", "finished_at"} <= shot_job_columns)
+        self.assertIn("book_asset_images", table_names)
         self.assertIn("client_request_id", style_test_columns)
         self.assertIn("candidate_count", style_test_columns)
         self.assertIn("started_at", style_test_columns)
@@ -649,6 +653,10 @@ class DatabaseMigrationTests(unittest.TestCase):
                 (31,),
                 (32,),
                 (33,),
+                (34,),
+                (35,),
+                (36,),
+                (37,),
             ],
         )
 

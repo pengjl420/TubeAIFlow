@@ -21,6 +21,7 @@ class ShotImageConnection(SQLModel, table=True):
     ssh_port: int = 22
     remote_port: int = 8188
     video_workflow_json: str = Field(default="", sa_column_kwargs={"server_default": ""})
+    image_workflow_json: str = Field(default="", sa_column_kwargs={"server_default": ""})
 
 
 class ShotImageJob(SQLModel, table=True):

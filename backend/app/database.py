@@ -12,7 +12,7 @@ from sqlmodel import Session, SQLModel, create_engine
 from app.config import DATABASE_PATH
 
 
-LATEST_SCHEMA_VERSION = 37
+LATEST_SCHEMA_VERSION = 38
 logger = logging.getLogger(__name__)
 
 
@@ -765,6 +765,7 @@ def _apply_migrations() -> None:
     migrations[35] = []
     migrations[36] = []
     migrations[37] = []
+    migrations[38] = []
     with engine.begin() as connection:
         connection.exec_driver_sql(
             "CREATE TABLE IF NOT EXISTS schema_migrations "
@@ -828,6 +829,12 @@ def _apply_migrations() -> None:
                             connection.exec_driver_sql(
                                 f"ALTER TABLE {table} ADD COLUMN {name} VARCHAR NOT NULL DEFAULT '{default}'"
                             )
+            if version == 38:
+                columns = connection.exec_driver_sql("PRAGMA table_info(shot_image_connections)")
+                if not any(column[1] == "image_workflow_json" for column in columns):
+                    connection.exec_driver_sql(
+                        "ALTER TABLE shot_image_connections ADD COLUMN image_workflow_json VARCHAR NOT NULL DEFAULT ''"
+                    )
             if version == 37:
                 from app.models.shot_image import ShotMediaBatch
 

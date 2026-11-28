@@ -224,6 +224,33 @@ def process(engine):
         return queue.process_next(session)
 
 
+def image_workflow_spec(reference_count=0):
+    nodes = [str(index + 10) for index in range(reference_count)]
+    workflow = {
+        "1": {"class_type": "CLIPTextEncode", "inputs": {"text": "positive"}},
+        "2": {"class_type": "UNETLoader", "inputs": {"unet_name": "selected_model.safetensors"}},
+        "3": {"class_type": "EmptyLatentImage", "inputs": {"width": 1280, "height": 720}},
+        "9": {"class_type": "SaveImage", "inputs": {
+            "images": ["1", 0], "model": ["2", 0], "latent": ["3", 0], "filename_prefix": "test",
+        }},
+    }
+    for node in nodes:
+        workflow[node] = {"class_type": "LoadImage", "inputs": {"image": "default.png"}}
+        workflow["9"]["inputs"][f"reference_{node}"] = [node, 0]
+    return shot_images.SavedImageWorkflow(
+        workflow=json.dumps(workflow), remote_path="selected.api.json",
+        positive_node="1", output_node="9", reference_nodes=nodes,
+    )
+
+
+def save_test_image_workflow(engine, reference_count=0):
+    with Session(engine) as session:
+        session.get(ShotImageConnection, 8189).image_workflow_json = (
+            image_workflow_spec(reference_count).model_dump_json()
+        )
+        session.commit()
+
+
 def test_existing_references_are_used_without_approval_and_pinned_at_enqueue(setup, monkeypatch):
     api, engine = setup
     uploaded = []
@@ -245,15 +272,13 @@ def test_existing_references_are_used_without_approval_and_pinned_at_enqueue(set
             return httpx.Response(200, json={"name": name, "subfolder": "", "type": "input"})
         assert request.url.path == "/prompt"
         graph = json.loads(request.content)["prompt"]
-        assert [graph[node]["inputs"]["image"] for node in ("9000", "9001")] == uploaded
-        assert graph["18:7"]["inputs"]["positive"] == ["9010", 0]
-        assert graph["18:7"]["inputs"]["negative"] == ["9010", 1]
-        assert graph["18:7"]["inputs"]["latent_image"] == ["18:6", 0]
-        assert "<ref_image_1> Palace" in graph["18:17"]["inputs"]["value"]
+        assert [graph[node]["inputs"]["image"] for node in ("10", "11")] == uploaded
+        assert "参考图 2 Palace" in graph["1"]["inputs"]["text"]
         return httpx.Response(200, json={"prompt_id": "references-1"})
 
     mock_http(monkeypatch, remote)
     assert check(api).status_code == 200
+    save_test_image_workflow(engine, reference_count=2)
     with Session(engine) as session:
         for order, (asset_id, name) in enumerate([("person", "Emperor"), ("scene", "Palace")]):
             session.add(BookAsset(book_id="book", asset_id=asset_id, asset_type=asset_id,
@@ -288,6 +313,7 @@ def test_selecting_archived_asset_image_automatically_enables_it(setup, monkeypa
     api, engine = setup
     mock_http(monkeypatch, lambda _: httpx.Response(200, json={"devices": []}))
     assert check(api).status_code == 200
+    save_test_image_workflow(engine)
     base = "/api/shot-books/book/assets/person"
     with Session(engine) as session:
         session.add(BookAsset(book_id="book", asset_id="person", asset_type="character", entity_id="person",
@@ -312,7 +338,10 @@ def test_selecting_archived_asset_image_automatically_enables_it(setup, monkeypa
     assert response.json()["data"]["image_status"] == "approved"
 
 
-def test_missing_reference_is_generated_once_for_two_shots_and_used_after_download_recovery(setup, monkeypatch):
+@pytest.mark.parametrize("source", ["saved_image_input", "saved_text_to_image", "imported_text_to_image"])
+def test_missing_reference_is_generated_once_for_two_shots_and_used_after_download_recovery(
+    setup, monkeypatch, source,
+):
     api, engine = setup
     image = io.BytesIO()
     Image.new("RGB", (8, 4), "red").save(image, "PNG")
@@ -348,6 +377,11 @@ def test_missing_reference_is_generated_once_for_two_shots_and_used_after_downlo
 
     mock_http(monkeypatch, remote)
     assert check(api).status_code == 200
+    if source == "imported_text_to_image":
+        workflow_input = image_workflow_spec().model_dump(exclude={"remote_path"})
+    else:
+        save_test_image_workflow(engine, reference_count=int(source == "saved_image_input"))
+        workflow_input = {"use_saved_workflow": True}
     with Session(engine) as session:
         session.add(BookShot(book_id="book", shot_id="s2", shot_order=2, start_ms=1000, end_ms=2000,
                              duration_ms=1000, visual_source="generate_image", visual_description="Palace",
@@ -363,7 +397,7 @@ def test_missing_reference_is_generated_once_for_two_shots_and_used_after_downlo
         session.commit()
     second = JOBS.replace("/s1/", "/s2/")
     for endpoint in (JOBS, second):
-        payload = {"port": 8189, "request_id": str(uuid4())}
+        payload = {"port": 8189, "request_id": str(uuid4()), **workflow_input}
         response = api.post(endpoint, json=payload)
         assert response.status_code == 202
         assert response.json()["data"]["status"] == "waiting_references"
@@ -375,17 +409,24 @@ def test_missing_reference_is_generated_once_for_two_shots_and_used_after_downlo
         assert process(engine)
     dependency = api.get(asset_jobs).json()["data"][0]
     assert dependency["status"] == "waiting_download"
-    assert len(prompts) == 1 and "ceremonial red robes" in prompts[0]["18:17"]["inputs"]["value"]
+    assert len(prompts) == 1
+    assert "ceremonial red robes" in prompts[0]["1"]["inputs"]["text"]
     assert not uploads
     fail_download = False
     assert api.post(f"{asset_jobs}/{dependency['id']}/resume").status_code == 200
     now.value += 4
     while process(engine):
         pass
-    assert len(prompts) == 3 and len(uploads) == 2
-    assert all("9000" in prompt for prompt in prompts[1:])
+    assert len(prompts) == 3
+    assert {prompt["2"]["inputs"]["unet_name"] for prompt in prompts} == {"selected_model.safetensors"}
+    if source != "saved_image_input":
+        assert not uploads
+        assert all("ceremonial red robes" in prompt["1"]["inputs"]["text"] for prompt in prompts[1:])
+    else:
+        assert [prompt["10"]["inputs"]["image"] for prompt in prompts[1:]] == uploads
     for endpoint in (JOBS, second):
-        job = api.get(endpoint).json()["data"][0]
+        job, = api.get(endpoint).json()["data"]
+        assert job["media_kind"] == "image"
         assert job["status"] == "succeeded"
         assert job["references"][0]["sha256"] == sha256
     with Session(engine) as session:
@@ -406,9 +447,9 @@ def test_archives_only_formal_output_and_resumes_download(setup, monkeypatch):
         if request.url.path == "/prompt":
             counts["submit"] += 1
             payload = json.loads(request.content)
-            latent = payload["prompt"]["18:6"]["inputs"]
+            latent = payload["prompt"]["3"]["inputs"]
             assert (latent["width"], latent["height"]) == (1280, 720)
-            assert payload["prompt"]["18:17"]["inputs"]["value"] == "film grain\n\nweathered lighthouse"
+            assert payload["prompt"]["1"]["inputs"]["text"] == "film grain\n\nweathered lighthouse"
             assert payload["prompt"]["9"]["inputs"]["filename_prefix"] == f"TubeAiFolw/{payload['client_id']}"
             return httpx.Response(200, json={"prompt_id": "remote-1"})
         if request.url.path == "/history/remote-1":
@@ -430,6 +471,7 @@ def test_archives_only_formal_output_and_resumes_download(setup, monkeypatch):
     assert check(api, ssh_host="gpu.example", ssh_user="root", ssh_port=23).status_code == 200
     assert TOKEN not in api.get("/api/shot-image-connections").text
     assert check(api, ssh_host="different.example", ssh_user="root").status_code == 409
+    save_test_image_workflow(engine)
     request = {"port": 8189, "request_id": str(uuid4())}
     first = api.post(JOBS, json=request)
     assert first.status_code == 202
@@ -502,7 +544,7 @@ def test_video_waits_for_archived_image_and_regeneration_uses_latest_image(setup
             return httpx.Response(200, json={"prompt_id": str(len(submitted))})
         if request.url.path.startswith("/history/"):
             prompt_id = request.url.path.rsplit("/", 1)[1]
-            video = "3" in submitted[int(prompt_id) - 1]
+            video = submitted[int(prompt_id) - 1].get("3", {}).get("class_type") == "SaveVideo"
             output = "3" if video else "9"
             filename = f"{prompt_id}.mp4" if video else f"{prompt_id}.png"
             key = "gifs" if video else "images"
@@ -539,10 +581,14 @@ def test_video_waits_for_archived_image_and_regeneration_uses_latest_image(setup
     workflow["2"]["inputs"]["text"] = "placeholder"
     assert api.put(select_url, json=config).status_code == 200
     assert api.put(select_url, json={**config, "duration_node": "5"}).status_code == 422
-    assert api.put(select_url, json={**config, "duration_node": "6"}).status_code == 200
+    response = api.put(select_url, json={**config, "duration_node": "6"})
+    assert response.status_code == 200
+    saved = response.json()["data"]
+    assert saved == {"video_configured": True, "video_workflow_path": remote_path,
+                     "video_input_node": "1", "video_positive_node": "2",
+                     "video_output_node": "3", "video_duration_node": "6"}
     public = api.get("/api/shot-image-connections").json()["data"][0]
-    assert public["video_workflow_path"] == remote_path
-    assert public["video_duration_node"] == "6"
+    assert {key: public[key] for key in saved} == saved
     assert "video_workflow_json" not in public
 
     def enqueue(path=JOBS, **extra):
@@ -550,6 +596,7 @@ def test_video_waits_for_archived_image_and_regeneration_uses_latest_image(setup
         assert response.status_code == 202, response.text
         return response.json()["data"]["id"]
 
+    save_test_image_workflow(engine)
     first_image = enqueue(generate_video=True)
     assert process(engine) and process(engine)
     assert len(submitted) == 1 and not uploaded
@@ -591,6 +638,63 @@ def test_video_waits_for_archived_image_and_regeneration_uses_latest_image(setup
     assert next(job for job in api.get(JOBS).json()["data"] if job["videos"])["id"] == second_video
 
 
+def test_select_remote_image_workflow_and_snapshot_for_new_jobs(setup, monkeypatch):
+    api, engine = setup
+    path = "image/Z-Image-Turbo FP8.api.json"
+    workflow = {
+        "1": {"class_type": "CLIPTextEncode", "inputs": {"text": "positive"}},
+        "2": {"class_type": "CLIPTextEncode", "inputs": {"text": "negative"}},
+        "3": {"class_type": "UNETLoader", "inputs": {"unet_name": "z_image_turbo_fp8.safetensors"}},
+        "4": {"class_type": "KSampler", "inputs": {"positive": ["1", 0], "negative": ["2", 0], "model": ["3", 0]}},
+        "5": {"class_type": "SaveImage", "inputs": {"images": ["4", 0], "filename_prefix": "old"}},
+        "6": {"class_type": "SaveImage", "inputs": {"images": ["4", 0]}},
+    }
+
+    def remote(request):
+        if request.url.path == "/system_stats":
+            return httpx.Response(200, json={"devices": []})
+        assert request.url.path == f"/userdata/workflows/{path}"
+        return httpx.Response(200, json=workflow)
+
+    mock_http(monkeypatch, remote)
+    assert check(api).status_code == 200
+    request = {"port": 8189, "request_id": str(uuid4()), "use_saved_workflow": True}
+    assert api.post(JOBS, json=request).status_code == 422
+    url = "/api/shot-image-connections/8189/image-workflow"
+    response = api.get(f"{url}/preview", params={"path": path})
+    assert response.status_code == 200, response.text
+    preview = response.json()["data"]
+    assert [item["id"] for item in preview["outputs"]] == ["5", "6"]
+    output = preview["outputs"][0]
+    assert (output["suggested_prompt"], output["suggested_negative"]) == ("1", "2")
+    config = {"path": path, "sha256": preview["sha256"], "output_node": "5",
+              "positive_node": "1", "negative_node": "2"}
+    assert api.put(f"{url}/select", json={**config, "reference_nodes": ["3"]}).status_code == 422
+    workflow["1"]["inputs"]["text"] = "changed"
+    assert api.put(f"{url}/select", json=config).status_code == 409
+    workflow["1"]["inputs"]["text"] = "positive"
+    response = api.put(f"{url}/select", json=config)
+    assert response.status_code == 200
+    saved = response.json()["data"]
+    assert saved == {"image_workflow_path": path, "image_output_node": "5",
+                     "image_positive_node": "1", "image_negative_node": "2", "image_reference_nodes": []}
+    public = api.get("/api/shot-image-connections").json()["data"][0]
+    assert {key: public[key] for key in saved} == saved
+    assert "image_workflow_json" not in public
+
+    workflow["3"]["inputs"]["unet_name"] = "changed-after-save.safetensors"
+    response = api.post(JOBS, json=request)
+    assert response.status_code == 202, response.text
+    with Session(engine) as session:
+        job = session.get(ShotImageJob, response.json()["data"]["id"])
+        compiled = json.loads(job.workflow_json)
+        assert job.workflow_sha256 == preview["sha256"]
+        assert job.output_node == "5" and "6" not in compiled
+        assert compiled["1"]["inputs"]["text"] == "film grain\n\nweathered lighthouse"
+        assert compiled["2"]["inputs"]["text"] == "blur\n\nrain"
+        assert compiled["3"]["inputs"]["unet_name"] == "z_image_turbo_fp8.safetensors"
+
+
 def test_media_batch_waits_for_every_image_and_preserves_order_through_merge(setup, monkeypatch):
     api, engine = setup
     workflow = {
@@ -611,7 +715,17 @@ def test_media_batch_waits_for_every_image_and_preserves_order_through_merge(set
         session.add(BookShotAsset(book_id="book", shot_id="s1", asset_id="ref", ref_order=1, usage_note="Background"))
         spec = shot_images.VideoWorkflow(workflow=json.dumps(workflow), input_node="1",
                                          positive_node="2", output_node="3")
-        session.add(ShotImageConnection(port=8189, credential_id="batch-token", video_workflow_json=spec.model_dump_json()))
+        image = shot_images.SavedImageWorkflow(
+            workflow=json.dumps({
+                "1": {"class_type": "LoadImage", "inputs": {"image": "placeholder.png"}},
+                "2": {"class_type": "CLIPTextEncode", "inputs": {"text": "placeholder"}},
+                "3": {"class_type": "SaveImage", "inputs": {"images": ["4", 0]}},
+                "4": {"class_type": "ImageSampler", "inputs": {"image": ["1", 0], "positive": ["2", 0]}},
+            }), remote_path="image.api.json", positive_node="2", output_node="3", reference_nodes=["1"],
+        )
+        session.add(ShotImageConnection(port=8189, credential_id="batch-token",
+                                        video_workflow_json=spec.model_dump_json(),
+                                        image_workflow_json=image.model_dump_json()))
         session.commit()
     monkeypatch.setattr(queue.credential_store, "load_secret", lambda _: TOKEN)
     calls = []
@@ -619,6 +733,12 @@ def test_media_batch_waits_for_every_image_and_preserves_order_through_merge(set
 
     def dispatch(session, job):
         calls.append((job.shot_id or job.asset_id, "reference" if job.asset_id else job.media_kind))
+        if job.media_kind == "image":
+            compiled = json.loads(job.workflow_json)
+            assert compiled["3"]["class_type"] == "SaveImage"
+            if job.shot_id == "s1":
+                reference, = json.loads(job.references_json)
+                assert reference["node"] == "1"
         job.status = "downloading"
         job.started_at = queue.time.time()
         session.commit()
@@ -642,7 +762,7 @@ def test_media_batch_waits_for_every_image_and_preserves_order_through_merge(set
     monkeypatch.setattr(queue, "_dispatch", dispatch)
     monkeypatch.setattr(queue, "_download", download)
     url = "/api/shot-books/book/media-batches"
-    request = {"port": 8189, "request_id": str(uuid4())}
+    request = {"port": 8189, "request_id": str(uuid4()), "use_saved_workflow": True}
     response = api.post(url, json=request)
     assert response.status_code == 202, response.text
     batch_id = response.json()["data"]["id"]
@@ -704,6 +824,7 @@ def test_ambiguous_submission_never_posts_again(setup, monkeypatch):
     payload = {"port": 8189, "request_id": str(uuid4())}
     bad = api.post(JOBS, json={**payload, "workflow": '{"nodes":[]}'})
     assert bad.status_code == 422
+    save_test_image_workflow(engine)
     job_id = api.post(JOBS, json=payload).json()["data"]["id"]
     assert process(engine)
     assert api.get(JOBS).json()["data"][0]["status"] == "submission_unknown"
@@ -717,6 +838,7 @@ def test_restart_preserves_an_interrupted_submission_as_unknown(setup, monkeypat
     api, engine = setup
     mock_http(monkeypatch, lambda request: httpx.Response(200, json={"devices": []}))
     assert check(api).status_code == 200
+    save_test_image_workflow(engine)
     payload = {"port": 8189, "request_id": str(uuid4())}
     job_id = api.post(JOBS, json=payload).json()["data"]["id"]
     with Session(engine) as session:

@@ -3,7 +3,6 @@ import json
 import re
 import secrets
 import time
-from pathlib import Path
 from typing import Literal
 from uuid import UUID, uuid4
 
@@ -32,7 +31,6 @@ ASSET_JOBS = "/shot-books/{book_id}/assets/{asset_id}/image-jobs"
 BATCHES = "/shot-books/{book_id}/media-batches"
 Scope = Literal["shots", "assets"]
 CONNECTIONS = "/shot-image-connections"
-BUILTIN = Path(comfyui.__file__).with_name("workflows") / "flux3_klein_image.json"
 
 
 class TunnelSettings(BaseModel):
@@ -57,6 +55,24 @@ class ImageRequest(BaseModel):
     skip_optional_assets: set[str] = Field(default_factory=set, max_length=256)
     expected_reference_hashes: list[str] | None = Field(default=None, max_length=MAX_REFERENCES)
     generate_video: bool = False
+    use_saved_workflow: bool = False
+
+
+class ImageNodeMapping(BaseModel):
+    positive_node: str = Field(min_length=1, max_length=128)
+    negative_node: str = Field(default="", max_length=128)
+    output_node: str = Field(min_length=1, max_length=128)
+    reference_nodes: list[str] = Field(default_factory=list, max_length=MAX_REFERENCES)
+
+
+class SavedImageWorkflow(ImageNodeMapping):
+    workflow: str = Field(min_length=1, max_length=2 * 1024 * 1024)
+    remote_path: str = Field(min_length=1, max_length=512)
+
+
+class RemoteImageWorkflow(ImageNodeMapping):
+    path: str = Field(min_length=1, max_length=512)
+    sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
 
 
 class VideoWorkflow(BaseModel):
@@ -96,7 +112,7 @@ def _public(job: ShotImageJob) -> dict:
             "source_image_job_id": json.loads(job.video_json).get("source_image_job_id") if video else None,
             "references": [
                 {key: value for key, value in reference.items()
-                 if key not in {"workspace", "extension", "node", "dependency_id"}}
+                 if key not in {"workspace", "extension", "node", "dependency_id", "description"}}
                 for reference in json.loads(job.references_json)
             ]}
 
@@ -107,11 +123,11 @@ def list_connections(session: Session = Depends(get_session)):
         ShotImageConnection.port,
     )).all()
     return {"success": True, "data": [{
-        **row.model_dump(exclude={"credential_id", "ssh_password_credential_id", "video_workflow_json"}),
+        **row.model_dump(exclude={"credential_id", "ssh_password_credential_id",
+                                  "video_workflow_json", "image_workflow_json"}),
+        **_public_image_workflow(row),
         "ssh_auth": "password" if row.ssh_password_credential_id else "key",
-        "video_configured": bool(row.video_workflow_json),
-        "video_workflow_path": json.loads(row.video_workflow_json or "{}").get("remote_path", ""),
-        "video_duration_node": json.loads(row.video_workflow_json or "{}").get("duration_node", ""),
+        **_public_video_workflow(row),
     } for row in rows]}
 
 
@@ -295,8 +311,17 @@ def _save_video_workflow(port: int, payload: VideoWorkflow, session: Session):
         raise HTTPException(422, {"error": str(exc)}) from exc
     connection.video_workflow_json = payload.model_dump_json()
     session.commit()
-    return {"success": True, "data": {"video_configured": True, "video_workflow_path": payload.remote_path,
-                                      "video_duration_node": payload.duration_node}}
+    return {"success": True, "data": _public_video_workflow(connection)}
+
+
+def _public_video_workflow(connection: ShotImageConnection) -> dict:
+    spec = json.loads(connection.video_workflow_json or "{}")
+    return {"video_configured": bool(connection.video_workflow_json),
+            "video_workflow_path": spec.get("remote_path", ""),
+            "video_input_node": spec.get("input_node", ""),
+            "video_positive_node": spec.get("positive_node", ""),
+            "video_output_node": spec.get("output_node", ""),
+            "video_duration_node": spec.get("duration_node", "")}
 
 
 def _fetch_remote_workflow(session: Session, port: int, path: str) -> str:
@@ -317,6 +342,10 @@ def _fetch_remote_workflow(session: Session, port: int, path: str) -> str:
 
 
 def _video_node_choices(workflow: dict) -> list[dict]:
+    return _workflow_node_choices(workflow, image=False)
+
+
+def _workflow_node_choices(workflow: dict, *, image: bool) -> list[dict]:
     def choice(node_id: str) -> dict:
         node = workflow[node_id]
         metadata = node.get("_meta")
@@ -325,7 +354,7 @@ def _video_node_choices(workflow: dict) -> list[dict]:
 
     outputs = []
     for output_id, output in workflow.items():
-        if output["class_type"] not in {"SaveVideo", "VHS_VideoCombine"}:
+        if output["class_type"] not in ({"SaveImage"} if image else {"SaveVideo", "VHS_VideoCombine"}):
             continue
         dependencies = _output_dependencies(workflow, output_id)
         inputs, prompts, durations, positive, negative = [], [], [], set(), set()
@@ -344,9 +373,16 @@ def _video_node_choices(workflow: dict) -> list[dict]:
                 link = values.get(field)
                 if isinstance(link, list) and len(link) == 2 and isinstance(link[0], str) and link[0] in workflow:
                     branch.add(link[0])
-        if inputs and prompts:
+        if prompts and (image or inputs):
             positive_only = _output_dependencies(workflow, *positive) - _output_dependencies(workflow, *negative)
             preferred = [item["id"] for item in prompts if item["id"] in positive_only]
+            if image:
+                negative_only = _output_dependencies(workflow, *negative) - _output_dependencies(workflow, *positive)
+                exclusions = [item["id"] for item in prompts if item["id"] in negative_only]
+                outputs.append({**choice(output_id), "inputs": inputs, "prompts": prompts,
+                                "suggested_prompt": preferred[0] if len(preferred) == 1 else None,
+                                "suggested_negative": exclusions[0] if len(exclusions) == 1 else None})
+                continue
             outputs.append({**choice(output_id), "inputs": inputs, "prompts": prompts,
                             "durations": durations,
                             "suggested_prompt": preferred[0] if len(preferred) == 1 else None})
@@ -383,6 +419,57 @@ def select_remote_video_workflow(port: int, payload: RemoteVideoWorkflow, sessio
     return _save_video_workflow(port, spec, session)
 
 
+def _public_image_workflow(connection: ShotImageConnection) -> dict:
+    spec = json.loads(connection.image_workflow_json or "{}")
+    return {"image_workflow_path": spec.get("remote_path", ""),
+            "image_output_node": spec.get("output_node", ""),
+            "image_positive_node": spec.get("positive_node", ""),
+            "image_negative_node": spec.get("negative_node", ""),
+            "image_reference_nodes": spec.get("reference_nodes", [])}
+
+
+@router.get(CONNECTIONS + "/{port}/image-workflow/preview")
+def preview_remote_image_workflow(port: int, path: str = Query(min_length=1, max_length=512),
+                                  session: Session = Depends(get_session)):
+    raw = _fetch_remote_workflow(session, port, path)
+    outputs = _workflow_node_choices(_parse_workflow(raw), image=True)
+    if not outputs:
+        raise HTTPException(422, {"error": "未找到连有可编辑提示词的 SaveImage 节点。"})
+    return {"success": True, "data": {"sha256": hashlib.sha256(raw.encode()).hexdigest(), "outputs": outputs}}
+
+
+@router.put(CONNECTIONS + "/{port}/image-workflow/select")
+def select_remote_image_workflow(port: int, payload: RemoteImageWorkflow, session: Session = Depends(get_session)):
+    raw = _fetch_remote_workflow(session, port, payload.path)
+    if hashlib.sha256(raw.encode()).hexdigest() != payload.sha256:
+        raise HTTPException(409, {"error": "云端工作流已修改，请重新选择并核对节点。"})
+    connection = session.get(ShotImageConnection, port)
+    if connection is None:
+        raise HTTPException(404, "请先保存 SSH 隧道连接。")
+    try:
+        token = shot_image_queue.connection_token(connection)
+        if len(token) >= 8 and token in raw:
+            raise ValueError("请先将 Token 从工作流中移除。")
+        outputs = _workflow_node_choices(_parse_workflow(raw), image=True)
+        output = next((item for item in outputs if item["id"] == payload.output_node), None)
+        if output is None:
+            raise ValueError("请选择有效的图片保存节点。")
+        prompts = {item["id"] for item in output["prompts"]}
+        inputs = {item["id"] for item in output["inputs"]}
+        if (payload.positive_node not in prompts or payload.positive_node == payload.negative_node
+                or (payload.negative_node and payload.negative_node not in prompts)):
+            raise ValueError("请选择不同且已接入图片输出的提示词节点。")
+        if len(set(payload.reference_nodes)) != len(payload.reference_nodes) or not set(payload.reference_nodes) <= inputs:
+            raise ValueError("请选择不同且已接入图片输出的 LoadImage 节点。")
+        spec = SavedImageWorkflow(workflow=raw, remote_path=payload.path,
+                                  **payload.model_dump(exclude={"path", "sha256"}))
+    except (ValueError, RecursionError, comfyui.ComfyError) as exc:
+        raise HTTPException(422, {"error": str(exc)}) from exc
+    connection.image_workflow_json = spec.model_dump_json()
+    session.commit()
+    return {"success": True, "data": _public_image_workflow(connection)}
+
+
 def _new_video_job(connection: ShotImageConnection, shot: BookShot, request_id: str, workspace: str) -> ShotImageJob:
     if not connection.video_workflow_json:
         raise ValueError("请先为此连接保存图生视频工作流。")
@@ -401,10 +488,11 @@ def _new_video_job(connection: ShotImageConnection, shot: BookShot, request_id: 
 
 def compile_workflow(payload: ImageRequest, book: ShotBook, fields: ShotFields, job_id: str,
                      references: list[dict], *, vary_seed: bool = False) -> tuple[str, str, str]:
-    raw = BUILTIN.read_text(encoding="utf-8") if payload.workflow is None else payload.workflow
+    raw = payload.workflow
+    if raw is None:
+        raise ValueError("请先为云端连接保存图片工作流。")
     workflow = _parse_workflow(raw)
-    positive, negative, output = (("18:17", "", "9") if payload.workflow is None else
-                                  (payload.positive_node, payload.negative_node, payload.output_node))
+    positive, negative, output = payload.positive_node, payload.negative_node, payload.output_node
     if not positive or positive == negative or output not in workflow:
         raise ValueError("请填写正向文本节点和正式输出节点，正负向节点须不同。")
     positive_text = "\n\n".join(filter(None, (book.style_prompt, fields.image_prompt)))
@@ -412,47 +500,46 @@ def compile_workflow(payload: ImageRequest, book: ShotBook, fields: ShotFields, 
     if vary_seed:
         _vary_seeds(workflow)
     if references:
-        builtin = payload.workflow is None
-        if builtin:
-            negative = "18:5"
-            workflow["18:4"]["inputs"]["text"] = [positive, 0]
-            node_id = "9010"
-            sampler = workflow["18:7"]["inputs"]
-            workflow[node_id] = {"class_type": "ReferenceMultiLatent", "inputs": {
-                "positive": sampler["positive"], "negative": sampler["negative"], "vae": ["18:3", 0],
-                "resolution": "resize", "resolution.megapixels": 1.0,
-            }}
-            sampler.update(positive=[node_id, 0], negative=[node_id, 1])
-            nodes = [str(9000 + index) for index in range(len(references))]
-            for index, node in enumerate(nodes):
-                workflow[node] = {"class_type": "LoadImage", "inputs": {"image": ""}}
-                workflow[node_id]["inputs"][f"images.image{index}"] = [node, 0]
-            negative_text = "\n".join([negative_text, " ".join(
-                f"<ref_image_{index}>" for index in range(len(references))
-            )]).strip()
-        else:
-            nodes = payload.reference_nodes
-            if len(nodes) != len(references) or len(set(nodes)) != len(nodes):
-                raise ValueError("请按参考图顺序为每张图片填写不同的 LoadImage 节点 ID。")
-            if not set(nodes).issubset(_output_dependencies(workflow, output)):
-                raise ValueError("参考图 LoadImage 节点必须接入正式输出工作流。")
-        for index, (node, reference) in enumerate(zip(nodes, references, strict=True)):
-            loader = workflow.get(node, {})
-            if loader.get("class_type") != "LoadImage" or not isinstance(loader["inputs"].get("image"), str):
-                raise ValueError(f"参考图节点 {node} 必须是带图片字段的 LoadImage。")
-            reference["node"] = node
-            label = f"<ref_image_{index}>" if builtin else f"参考图 {index + 1}"
-            positive_text += f"\n{label} {reference['display_name']} · {reference['variant_key']}。{reference['usage_note']}"
+        nodes = payload.reference_nodes[:len(references)]
+        mapped = [node for node in nodes if node]
+        if len(set(mapped)) != len(mapped):
+            raise ValueError("请为每张参考图填写不同的 LoadImage 节点 ID。")
+        if mapped and not set(mapped).issubset(_output_dependencies(workflow, output)):
+            raise ValueError("参考图 LoadImage 节点必须接入正式输出工作流。")
+        for index, reference in enumerate(references):
+            node = nodes[index] if index < len(nodes) else ""
+            label = f"{reference['display_name']} · {reference['variant_key']}"
+            if node:
+                loader = workflow[node]
+                if loader.get("class_type") != "LoadImage" or not isinstance(loader["inputs"].get("image"), str):
+                    raise ValueError(f"参考图节点 {node} 必须是带图片字段的 LoadImage。")
+                reference["node"] = node
+                positive_text += f"\n参考图 {index + 1} {label}。{reference['usage_note']}"
+            else:
+                guidance = "\n".join(filter(None, (reference["description"], reference["usage_note"])))
+                positive_text += f"\n参考资产 {label}。{guidance}"
     _inject(workflow, positive, positive_text)
     if negative:
         _inject(workflow, negative, negative_text)
     output_inputs = workflow[output]["inputs"]
     if isinstance(output_inputs.get("filename_prefix"), str):
         output_inputs["filename_prefix"] = f"TubeAiFolw/{job_id}"
-    if references and payload.workflow is None:
+    if payload.use_saved_workflow:
         required_nodes = _output_dependencies(workflow, output)
         workflow = {node_id: node for node_id, node in workflow.items() if node_id in required_nodes}
     return json.dumps(workflow, ensure_ascii=False, allow_nan=False), output, hashlib.sha256(raw.encode()).hexdigest()
+
+
+def _resolve_image_workflow(payload: ImageRequest, connection: ShotImageConnection) -> ImageRequest:
+    if payload.workflow is not None:
+        return payload
+    if not connection.image_workflow_json:
+        raise ValueError("请先为云端连接保存图片工作流。")
+    spec = SavedImageWorkflow.model_validate_json(connection.image_workflow_json)
+    return payload.model_copy(update={
+        **spec.model_dump(exclude={"remote_path"}),
+        "use_saved_workflow": True,
+    })
 
 
 @router.post(JOBS, status_code=202)
@@ -511,7 +598,7 @@ def _existing_request(session: Session, request_id: str, book_id: str, shot_id: 
     return job
 
 
-def _queue_reference(session: Session, book: ShotBook, asset: BookAsset, port: int, workspace: str,
+def _queue_reference(session: Session, book: ShotBook, asset: BookAsset, payload: ImageRequest, workspace: str,
                      batch_id: str | None = None) -> str:
     job_id = uuid4().hex
     prompt = asset.reference_prompt.strip() or (
@@ -519,11 +606,11 @@ def _queue_reference(session: Session, book: ShotBook, asset: BookAsset, port: i
         f"Asset type: {asset.asset_type}. Variant: {asset.variant_key}.\n{asset.source_note}"
     )
     workflow, output, template_hash = compile_workflow(
-        ImageRequest(port=port, request_id=uuid4()), book,
+        payload, book,
         ShotFields(visual_description=asset.display_name, image_prompt=prompt), job_id, [], vary_seed=True,
     )
     session.exec(insert(ShotImageJob).values(**ShotImageJob(
-        id=job_id, book_id=book.id, asset_id=asset.asset_id, port=port, request_id=str(uuid4()),
+        id=job_id, book_id=book.id, asset_id=asset.asset_id, port=payload.port, request_id=str(uuid4()),
         workspace=workspace, workflow_json=workflow, output_node=output, workflow_sha256=template_hash,
         batch_id=batch_id,
     ).model_dump()).on_conflict_do_nothing())
@@ -554,7 +641,8 @@ def _shot_references(session: Session, shot: BookShot, payload: ImageRequest):
         if not link.required and asset.asset_id in payload.skip_optional_assets:
             continue
         reference = {**asset.model_dump(include={"asset_id", "display_name", "variant_key"}),
-                     "usage_note": link.usage_note}
+                     "usage_note": link.usage_note,
+                     "description": asset.reference_prompt.strip() or asset.source_note.strip()}
         if image_status(image) != "missing" and image is not None:
             reference.update(image.model_dump(include={"sha256", "workspace", "extension"}))
             references.append(reference)
@@ -602,12 +690,11 @@ def enqueue(book_id: str, scope: Scope, subject_id: str, payload: ImageRequest, 
         raise HTTPException(422, "请先检查并保存 SSH 隧道连接。")
     if batch is None:
         _reserve_generation(session, book_id, payload.port)
-    elif payload.workflow is not None:
-        payload = payload.model_copy(update={"reference_nodes": payload.reference_nodes[:len(references)]})
     job_id = uuid4().hex
     workspace = str(get_settings().workspace_dir.resolve())
     followup = "{}"
     try:
+        payload = _resolve_image_workflow(payload, connection)
         workflow, output, template_hash = compile_workflow(
             payload, book, fields, job_id, references, vary_seed=True,
         )
@@ -636,7 +723,7 @@ def enqueue(book_id: str, scope: Scope, subject_id: str, payload: ImageRequest, 
                 reference.update(current.model_dump(include={"sha256", "workspace", "extension"}))
                 enable_images.append(current)
             else:
-                reference["dependency_id"] = _queue_reference(session, book, asset, payload.port, workspace,
+                reference["dependency_id"] = _queue_reference(session, book, asset, payload, workspace,
                                                                job.batch_id)
         for image in enable_images:
             image.approved = True

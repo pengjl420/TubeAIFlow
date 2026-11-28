@@ -1,17 +1,19 @@
 <script setup lang="ts">
+import { Clapperboard as ClapperboardIcon, Cloud, Image, Video } from 'lucide-vue-next'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import ShotImageWorkflowPicker from './ShotImageWorkflowPicker.vue'
 import {
   checkShotImageConnection, createShotImageJob, createShotVideoJob, listShotImageJobs, listShotImageConnections,
   listComfyWorkflows, previewComfyVideoWorkflow, saveShotVideoWorkflow, selectComfyVideoWorkflow,
   shotImageUrl, shotVideoUrl, updateShotImageJob, type Reference, type ShotImageConnection,
-  type ShotImageJob, type VideoWorkflowPreview,
+  type SavedImageWorkflow, type ShotImageJob, type VideoWorkflowPreview,
 } from '../../api/shotBooks'
 
 const props = defineProps<{
   bookId: string; shotId: string; disabled: boolean; references?: Reference[]; asset?: boolean
-  configurationOnly?: boolean; configuredPort?: number
+  configurationOnly?: boolean; configuredPort?: number; visible?: boolean
 }>()
-const emit = defineEmits<{ 'references-changed': []; 'video-configured': [port: number] }>()
+const emit = defineEmits<{ 'references-changed': []; 'workflow-configured': [port: number] }>()
 const skipped = ref<string[]>([])
 const missing = computed(() => (props.references || []).filter(item => item.required && item.image_status === 'missing'))
 const used = computed(() => (props.references || []).filter(item =>
@@ -33,7 +35,7 @@ const token = ref('')
 const hasSavedPassword = computed(() => connections.value.some(connection =>
   connection.port === port.value && connection.ssh_auth === 'password'))
 const connectionMessage = ref('')
-const workflowSource = ref<'flux-klein' | 'custom'>('flux-klein')
+const workflowSource = ref<'saved' | 'custom'>('saved')
 const workflowFile = ref<File>()
 const positiveNode = ref('')
 const negativeNode = ref('')
@@ -45,9 +47,16 @@ const videoOutputNode = ref('')
 const videoDurationNode = ref('')
 const savingVideoWorkflow = ref(false)
 const savedConnection = computed(() => connections.value.find(connection => connection.port === port.value))
+const usesTextReferences = computed(() => workflowSource.value === 'saved'
+  ? !!savedConnection.value?.image_workflow_path &&
+    used.value.length > (savedConnection.value.image_reference_nodes?.length || 0)
+  : used.value.some(item => !referenceNodes.value[item.asset_id]))
+const imageBlock = computed(() => workflowSource.value === 'saved' && !savedConnection.value?.image_workflow_path
+  ? '请先从 ComfyUI 选择图片生成工作流。' : '')
 const videoConfigured = computed(() => !!savedConnection.value?.video_configured)
 const videoWorkflowOpen = ref(false)
 const remoteWorkflows = ref<string[]>([])
+const savedVideoPath = computed(() => savedConnection.value?.video_workflow_path || '')
 const remotePath = ref('')
 const remotePreview = ref<VideoWorkflowPreview>()
 const remoteOutput = ref('')
@@ -82,6 +91,24 @@ let timer: number | undefined
 let disposed = false
 let refreshSequence = 0
 let referenceVersion: string | undefined
+let connectionRequest = 0
+
+async function refreshConnections() {
+  const request = ++connectionRequest
+  try {
+    const result = await listShotImageConnections()
+    if (disposed || request !== connectionRequest) return
+    connections.value = result
+    if (result.length && !ports.value.includes(port.value)) port.value = result[0].port
+    loadConnection()
+  } catch (reason) {
+    if (!disposed && request === connectionRequest) error.value = (reason as Error).message
+  }
+}
+
+watch(() => props.visible, visible => {
+  if (visible && !checking.value && !savingVideoWorkflow.value) void refreshConnections()
+})
 
 function loadConnection() {
   const saved = connections.value.find(connection => connection.port === port.value)
@@ -96,11 +123,20 @@ function loadConnection() {
 
 watch(port, () => {
   sshPassword.value = ''
+  videoFile.value = undefined
   loadConnection()
 })
 
+watch([port, () => savedConnection.value?.video_output_node, () => savedConnection.value?.video_input_node,
+  () => savedConnection.value?.video_positive_node, () => savedConnection.value?.video_duration_node],
+() => {
+  videoInputNode.value = savedConnection.value?.video_input_node || ''
+  videoPromptNode.value = savedConnection.value?.video_positive_node || ''
+  videoOutputNode.value = savedConnection.value?.video_output_node || ''
+  videoDurationNode.value = savedConnection.value?.video_duration_node || ''
+}, { immediate: true })
+
 watch([port, videoWorkflowOpen, () => !!savedConnection.value], () => {
-  remoteWorkflows.value = []
   if (videoWorkflowOpen.value && savedConnection.value) void refreshWorkflows()
   else resetWorkflowSelection()
 })
@@ -118,25 +154,33 @@ function resetWorkflowSelection() {
 
 async function refreshWorkflows() {
   resetWorkflowSelection()
+  remoteWorkflows.value = []
   const request = catalogRequest
   loadingWorkflows.value = true
   try {
     const paths = await listComfyWorkflows(port.value)
-    if (!disposed && request === catalogRequest) remoteWorkflows.value = paths
+    if (disposed || request !== catalogRequest) return
+    remoteWorkflows.value = paths
+    if (paths.includes(savedVideoPath.value)) remotePath.value = savedVideoPath.value
   } catch (reason) {
     if (!disposed && request === catalogRequest) remoteError.value = (reason as Error).message
   } finally {
     if (request === catalogRequest) loadingWorkflows.value = false
   }
+  if (!disposed && request === catalogRequest && remotePath.value && !remoteError.value) await previewRemoteWorkflow()
 }
 
 function selectRemoteOutput() {
   const mapping = remoteMapping.value
-  remoteInput.value = mapping?.inputs.length === 1 ? mapping.inputs[0].id : ''
-  remotePrompt.value = mapping?.suggested_prompt || (mapping?.prompts.length === 1 ? mapping.prompts[0].id : '')
   const saved = savedConnection.value
-  const savedDuration = saved?.video_workflow_path === remotePath.value ? saved?.video_duration_node : ''
-  remoteDuration.value = mapping?.durations?.find(node => node.id === savedDuration)?.id || ''
+  const restore = savedVideoPath.value === remotePath.value && remoteOutput.value === saved?.video_output_node
+  remoteInput.value = restore
+    ? mapping?.inputs.find(node => node.id === saved?.video_input_node)?.id || ''
+    : mapping?.inputs.length === 1 ? mapping.inputs[0].id : ''
+  remotePrompt.value = restore
+    ? mapping?.prompts.find(node => node.id === saved?.video_positive_node)?.id || ''
+    : mapping?.suggested_prompt || (mapping?.prompts.length === 1 ? mapping.prompts[0].id : '')
+  remoteDuration.value = restore ? mapping?.durations.find(node => node.id === saved?.video_duration_node)?.id || '' : ''
 }
 
 async function previewRemoteWorkflow() {
@@ -150,7 +194,10 @@ async function previewRemoteWorkflow() {
     const preview = await previewComfyVideoWorkflow(port.value, remotePath.value)
     if (disposed || request !== previewRequest) return
     remotePreview.value = preview
-    remoteOutput.value = preview.outputs.length === 1 ? preview.outputs[0].id : ''
+    const savedOutput = remotePath.value === savedVideoPath.value ? savedConnection.value?.video_output_node : undefined
+    remoteOutput.value = savedOutput !== undefined
+      ? preview.outputs.find(node => node.id === savedOutput)?.id || ''
+      : preview.outputs.length === 1 ? preview.outputs[0].id : ''
     selectRemoteOutput()
   } catch (reason) {
     if (!disposed && request === previewRequest) remoteError.value = (reason as Error).message
@@ -187,12 +234,7 @@ async function poll() {
 onMounted(() => {
   if (!props.configurationOnly) void poll()
   if (props.asset) return
-  void listShotImageConnections().then(result => {
-    if (disposed) return
-    connections.value = result
-    if (result.length && !ports.value.includes(port.value)) port.value = result[0].port
-    loadConnection()
-  }).catch(reason => { if (!disposed) error.value = (reason as Error).message })
+  void refreshConnections()
 })
 
 onBeforeUnmount(() => {
@@ -201,6 +243,7 @@ onBeforeUnmount(() => {
 })
 
 async function check() {
+  connectionRequest++
   const connection = { port: port.value, ssh_host: managed.value ? host.value : '',
     ssh_user: managed.value ? user.value : '', ssh_port: sshPort.value, remote_port: remotePort.value,
     ssh_auth: managed.value ? sshAuth.value : 'key' as const }
@@ -230,6 +273,7 @@ async function saveVideoWorkflow(source: 'remote' | 'file') {
   const file = videoFile.value
   const preview = remotePreview.value
   if (savingVideoWorkflow.value) return
+  connectionRequest++
   savingVideoWorkflow.value = true
   remoteError.value = ''
   try {
@@ -251,7 +295,8 @@ async function saveVideoWorkflow(source: 'remote' | 'file') {
     }
     const connection = connections.value.find(item => item.port === chosenPort)
     if (connection) Object.assign(connection, saved)
-    if (!disposed) emit('video-configured', chosenPort)
+    if (source === 'file' && chosenPort === port.value) resetWorkflowSelection()
+    if (!disposed) emit('workflow-configured', chosenPort)
   } catch (reason) {
     if (!disposed && chosenPort === port.value) remoteError.value = (reason as Error).message
   } finally {
@@ -259,8 +304,19 @@ async function saveVideoWorkflow(source: 'remote' | 'file') {
   }
 }
 
+function onImageWorkflowSaved(chosenPort: number, saved: SavedImageWorkflow) {
+  connectionRequest++
+  const connection = connections.value.find(item => item.port === chosenPort)
+  if (connection) Object.assign(connection, saved)
+  emit('workflow-configured', chosenPort)
+}
+
+function submitImageForm(event: SubmitEvent) {
+  void submit((event.submitter as HTMLButtonElement | null)?.value === 'sequence' ? 'sequence' : 'image')
+}
+
 async function submit(mode: 'sequence' | 'image' | 'video') {
-  if (!canSubmit.value || (mode !== 'video' && used.value.length > 4) ||
+  if (!canSubmit.value || (mode !== 'video' && (used.value.length > 4 || imageBlock.value)) ||
     (mode !== 'image' && !videoConfigured.value) || (mode === 'video' && !currentImage.value)) return
   busy.value = true
   error.value = ''
@@ -279,10 +335,10 @@ async function submit(mode: 'sequence' | 'image' | 'video') {
         ...input, positive_node: positiveNode.value, negative_node: negativeNode.value,
         output_node: outputNode.value, workflow: await file.text(),
         expected_reference_hashes: used.value.filter(item => item.image_status !== 'missing').map(item => item.image_sha256),
-        reference_nodes: used.value.map(item => referenceNodes.value[item.asset_id]),
+        reference_nodes: used.value.map(item => referenceNodes.value[item.asset_id] || ''),
       }, !!props.asset)
     } else {
-      await createShotImageJob(props.bookId, props.shotId, input, !!props.asset)
+      await createShotImageJob(props.bookId, props.shotId, { ...input, use_saved_workflow: true }, !!props.asset)
     }
     delete requestIds[mode]
     ready.value = false
@@ -314,9 +370,42 @@ async function update(job: ShotImageJob, action: 'resume' | 'resolve-unknown') {
 </script>
 
 <template>
-  <section class="cloud">
-    <h3 v-if="!configurationOnly">{{ asset ? '参考图生成记录' : '云 GPU 生成' }}</h3>
-    <details v-if="!asset" :open="!ports.length">
+  <section class="cloud" :class="{ 'cloud-standalone': asset || configurationOnly }">
+    <h3 v-if="!configurationOnly"><Cloud :size="17" /> {{ asset ? '参考图生成记录' : '生成与预览' }}</h3>
+    <div v-if="!asset && !configurationOnly" class="media-results">
+      <div v-if="!currentImage && !currentVideo" class="media-empty">
+        <ClapperboardIcon :size="29" />
+        {{ !ready && !refreshError ? '正在读取生成结果…' : active ? '生成任务已排队，请查看任务记录' : '暂无归档图片或视频' }}
+      </div>
+      <div v-if="!asset && currentImage" class="job">
+        <strong class="media-label"><Image :size="16" /> 当前图片</strong>
+        <div class="previews">
+          <a v-for="image in currentImage.images" :key="image.filename"
+            :href="shotImageUrl(bookId, shotId, currentImage.id, image.filename, false)" target="_blank" rel="noopener">
+            <img :src="shotImageUrl(bookId, shotId, currentImage.id, image.filename, false)" alt="当前镜头图片" loading="lazy">
+            <small>{{ image.width }} × {{ image.height }}</small>
+          </a>
+        </div>
+      </div>
+      <div v-if="!asset && currentVideo" class="job">
+        <strong class="media-label"><Video :size="16" /> 当前视频</strong>
+        <p v-if="currentVideo.source_image_job_id !== currentImage?.id">此视频使用上一版图片。重新生成视频将使用当前图片。</p>
+        <div v-for="video in currentVideo.videos" :key="currentVideo.id + video.filename" class="previews">
+          <video :src="shotVideoUrl(bookId, shotId, currentVideo.id, video.filename)" controls playsinline preload="metadata"></video>
+          <a :href="shotVideoUrl(bookId, shotId, currentVideo.id, video.filename)" download>下载 MP4 · {{ video.width }} × {{ video.height }} · {{ (video.duration_ms / 1000).toFixed(1) }} 秒</a>
+        </div>
+      </div>
+    </div>
+    <label v-if="!asset && connections.length" class="connection-select">已保存的云端连接
+      <select :value="savedConnection ? port : 0" :disabled="checking || savingVideoWorkflow || busy"
+        @change="port = Number(($event.target as HTMLSelectElement).value)">
+        <option :value="0" disabled>选择连接</option>
+        <option v-for="connection in connections" :key="connection.port" :value="connection.port">
+          {{ connection.ssh_host || '本地转发' }} · {{ connection.port }}
+        </option>
+      </select>
+    </label>
+    <details v-if="!asset" class="cloud-disclosure" :open="!ports.length">
       <summary>SSH 隧道连接</summary>
       <form @submit.prevent="check">
         <label>隧道模式
@@ -358,9 +447,16 @@ async function update(job: ShotImageJob, action: 'resume' | 'resolve-unknown') {
       </form>
     </details>
 
-    <details v-if="!asset" @toggle="videoWorkflowOpen = ($event.target as HTMLDetailsElement).open">
-      <summary>图生视频工作流 · {{ savedConnection?.video_workflow_path || (videoConfigured ? '已配置' : '待配置') }}</summary>
+    <ShotImageWorkflowPicker v-if="!asset" :key="savedConnection?.port || 0" :connection="savedConnection"
+      :disabled="disabled || busy || checking" @saved="onImageWorkflowSaved" />
+    <details v-if="!asset" class="cloud-disclosure" @toggle="videoWorkflowOpen = ($event.target as HTMLDetailsElement).open">
+      <summary>图生视频工作流 · {{ videoConfigured ? '已配置' : '待配置' }}</summary>
+      <p v-if="savedVideoPath">当前使用 {{ savedVideoPath }}</p>
       <p>正式输出为横屏 MP4，分辨率以工作流实际输出为准。</p>
+      <p v-if="savedConnection?.video_output_node && !remotePreview">
+        已保存节点 · 输出 {{ savedConnection.video_output_node }} · 源图 {{ savedConnection.video_input_node }}
+        · 提示词 {{ savedConnection.video_positive_node }}
+      </p>
       <p v-if="savedConnection?.video_duration_node">按分镜时长生成 · 节点 {{ savedConnection.video_duration_node }}</p>
       <p v-if="!savedConnection">请先保存 SSH 隧道连接。</p>
       <template v-else>
@@ -373,20 +469,20 @@ async function update(job: ShotImageJob, action: 'resume' | 'resolve-unknown') {
           </label>
           <p v-if="!loadingWorkflows && !remoteWorkflows.length && !remoteError">ComfyUI 工作流目录中没有可选的 JSON 文件。</p>
           <p v-if="loadingPreview" role="status">正在识别工作流节点…</p>
-          <label v-if="remotePreview && remotePreview.outputs.length > 1">正式输出
+          <label v-if="remotePreview && (remotePreview.outputs.length > 1 || !remoteOutput)">正式输出
             <select v-model="remoteOutput" required @change="selectRemoteOutput">
               <option value="">请选择输出节点</option>
               <option v-for="node in remotePreview.outputs" :key="node.id" :value="node.id">{{ node.label }} · {{ node.id }}</option>
             </select>
           </label>
           <div v-if="remoteMapping" class="nodes">
-            <label v-if="remoteMapping.inputs.length > 1">源图
+            <label v-if="remoteMapping.inputs.length > 1 || !remoteInput">源图
               <select v-model="remoteInput" required>
                 <option value="">请选择源图节点</option>
                 <option v-for="node in remoteMapping.inputs" :key="node.id" :value="node.id">{{ node.label }} · {{ node.id }}</option>
               </select>
             </label>
-            <label v-if="remoteMapping.prompts.length > 1">视频提示词
+            <label v-if="remoteMapping.prompts.length > 1 || !remotePrompt">视频提示词
               <select v-model="remotePrompt" required>
                 <option value="">请选择提示词节点</option>
                 <option v-for="node in remoteMapping.prompts" :key="node.id" :value="node.id">{{ node.label }} · {{ node.id }}</option>
@@ -406,7 +502,7 @@ async function update(job: ShotImageJob, action: 'resume' | 'resolve-unknown') {
         </form>
       </template>
       <p v-if="remoteError" role="alert">{{ remoteError }}</p>
-      <details v-if="savedConnection">
+      <details v-if="savedConnection" :key="savedConnection.port">
         <summary>高级配置 · 导入 API JSON</summary>
         <form @submit.prevent="saveVideoWorkflow('file')">
           <label>视频 API 工作流 JSON
@@ -424,14 +520,13 @@ async function update(job: ShotImageJob, action: 'resume' | 'resolve-unknown') {
       </details>
     </details>
 
-    <form v-if="!asset && !configurationOnly" @submit.prevent="submit(currentImage ? 'image' : 'sequence')">
+    <form v-if="!asset && !configurationOnly" class="generate-form" @submit.prevent="submitImageForm">
       <label>图片 API 工作流
         <select v-model="workflowSource">
-          <option value="flux-klein">FLUX.3 Klein · 16:9 横屏（1280 × 720）</option>
-          <option value="custom">自定义 API 工作流</option>
+          <option value="saved">{{ savedConnection?.image_workflow_path || '使用从 ComfyUI 选择的工作流' }}</option>
+          <option value="custom">本次导入 API 工作流 JSON</option>
         </select>
       </label>
-      <p v-if="workflowSource === 'flux-klein'">新生成的图片为 1280 × 720。归档图片下方显示实际尺寸。</p>
       <template v-if="workflowSource === 'custom'">
         <label>API 工作流 JSON
           <input type="file" accept=".json,application/json" required @change="workflowFile = ($event.target as HTMLInputElement).files?.[0]">
@@ -443,7 +538,10 @@ async function update(job: ShotImageJob, action: 'resume' | 'resolve-unknown') {
         </div>
         <p>如需 16:9 横屏，请在自定义工作流中设置输出尺寸。</p>
       </template>
-      <p v-if="missing.length" role="status">排队后自动生成参考图：{{ missing.map(item => item.display_name + ' · ' + item.variant_key).join('、') }}</p>
+      <p v-if="missing.length" role="status">先用所选图片工作流生成参考图，归档后再用同一工作流生成镜头图片：{{ missing.map(item => item.display_name + ' · ' + item.variant_key).join('、') }}</p>
+      <p v-if="usesTextReferences && used.length <= 4" class="generation-status">
+        未绑定图片输入节点的参考资产，将通过文字描述加入镜头提示词。
+      </p>
       <template v-if="references?.length">
         <label v-for="item in references.filter(item => !item.required && item.image_status !== 'missing')" :key="item.asset_id" class="optional-ref">
           <input v-model="skipped" type="checkbox" :value="item.asset_id"> 跳过可选参考图 {{ item.display_name }} · {{ item.variant_key }}
@@ -451,15 +549,22 @@ async function update(job: ShotImageJob, action: 'resume' | 'resolve-unknown') {
         <ol v-if="used.length">
           <li v-for="item in used" :key="item.asset_id">
             {{ item.display_name }} · {{ item.variant_key }}
-            <label v-if="workflowSource === 'custom'">LoadImage 节点 ID<input v-model.trim="referenceNodes[item.asset_id]" required></label>
+            <label v-if="workflowSource === 'custom'">LoadImage 节点 ID（可选）<input v-model.trim="referenceNodes[item.asset_id]"></label>
           </li>
         </ol>
         <p v-if="used.length > 4" role="alert">最多使用 4 张参考图。请跳过本次不需要的可选参考图。</p>
       </template>
-      <p v-if="disabled">请先保存镜头修改或等待当前操作完成。</p>
+      <p v-if="disabled" class="generation-status">请先保存镜头修改，或等待当前操作完成。</p>
+      <p v-else-if="active" class="generation-status">有任务尚未结束，请查看下方记录。</p>
+      <p v-else-if="!savedConnection" class="generation-status">请先检查并保存 SSH 隧道连接。</p>
+      <p v-else-if="imageBlock" class="generation-status">{{ imageBlock }}</p>
+      <p v-else-if="!videoConfigured" class="generation-status">生成视频前，请先保存图生视频工作流。</p>
       <div class="actions">
-        <button class="shot-primary" :disabled="!canSubmit || used.length > 4 || (!currentImage && !videoConfigured)">
-          {{ currentImage ? '重新生成图片' : '生成图片和视频' }}
+        <button type="submit" value="image" class="shot-primary" :disabled="!canSubmit || !!imageBlock || used.length > 4">
+          {{ currentImage ? '重新生成图片' : '生成图片' }}
+        </button>
+        <button type="submit" value="sequence" :disabled="!canSubmit || !!imageBlock || used.length > 4 || !videoConfigured">
+          生成图片和视频
         </button>
         <button type="button" :disabled="!canSubmit || !currentImage || !videoConfigured" @click="submit('video')">
           {{ currentVideo ? '重新生成视频' : '生成视频' }}
@@ -468,68 +573,68 @@ async function update(job: ShotImageJob, action: 'resume' | 'resolve-unknown') {
     </form>
 
     <p v-if="error || refreshError" role="alert">{{ error || refreshError }}</p>
-    <div v-if="!asset && currentImage" class="job">
-      <strong>当前图片</strong>
-      <div class="previews">
-        <a v-for="image in currentImage.images" :key="image.filename"
-          :href="shotImageUrl(bookId, shotId, currentImage.id, image.filename, false)" target="_blank" rel="noopener">
-          <img :src="shotImageUrl(bookId, shotId, currentImage.id, image.filename, false)" alt="当前镜头图片" loading="lazy">
-          <small>{{ image.width }} × {{ image.height }}</small>
-        </a>
-      </div>
-    </div>
-    <div v-if="!asset && currentVideo" class="job">
-      <strong>当前视频</strong>
-      <p v-if="currentVideo.source_image_job_id !== currentImage?.id">此视频使用上一版图片。重新生成视频将使用当前图片。</p>
-      <div v-for="video in currentVideo.videos" :key="currentVideo.id + video.filename" class="previews">
-        <video :src="shotVideoUrl(bookId, shotId, currentVideo.id, video.filename)" controls playsinline preload="metadata"></video>
-        <a :href="shotVideoUrl(bookId, shotId, currentVideo.id, video.filename)" download>下载 MP4 · {{ video.width }} × {{ video.height }}</a>
-      </div>
-    </div>
     <p v-if="asset && ready && !jobs.length">暂无生成记录。</p>
-    <article v-for="job in jobs" :key="job.id" class="job">
-      <strong>{{ job.media_kind === 'video' ? '视频' : '图片' }} · {{ labels[job.status] || job.status }}</strong>
-      <small v-if="job.elapsed_ms != null"> · {{ (job.elapsed_ms / 1000).toFixed(1) }} 秒</small>
-      <small v-if="job.prompt_id">云端 ID {{ job.prompt_id }}</small>
-      <p v-if="job.error">{{ job.error }}</p>
-      <details v-if="job.references.length">
-        <summary>本次关联 {{ job.references.length }} 张参考图</summary>
-        <ol><li v-for="item in job.references" :key="item.asset_id">
-          {{ item.display_name }} · {{ item.variant_key }} ·
-          <code v-if="item.sha256" :title="item.sha256">{{ item.sha256.slice(0, 12) }}</code>
-          <span v-else>待归档</span>
-          <span v-if="item.usage_note"> · {{ item.usage_note }}</span>
-        </li></ol>
-      </details>
-      <button v-if="['waiting_remote', 'waiting_download'].includes(job.status)"
-        :disabled="busy" @click="update(job, 'resume')">{{ job.status === 'waiting_remote' ? '恢复查询' : '恢复下载' }}</button>
-      <button v-if="['submission_unknown', 'waiting_remote'].includes(job.status)"
-        :disabled="busy" @click="update(job, 'resolve-unknown')">核对后结束本地任务</button>
-      <div v-if="asset && job.images.length" class="previews">
-        <div v-for="image in job.images" :key="image.filename">
-          <a :href="shotImageUrl(bookId, shotId, job.id, image.filename, !!asset)" target="_blank" rel="noopener">
-            <img :src="shotImageUrl(bookId, shotId, job.id, image.filename, !!asset)" alt="生成图片" loading="lazy">
-            <small>{{ image.width }} × {{ image.height }}</small>
-          </a>
+    <details v-if="!configurationOnly && jobs.length" class="cloud-disclosure history" :open="asset || active || jobs[0]?.status === 'failed'">
+      <summary>任务记录（{{ jobs.length }}）<span v-if="!asset"> · {{ labels[jobs[0]?.status] || jobs[0]?.status }}</span></summary>
+      <article v-for="job in jobs" :key="job.id" class="job">
+        <strong>{{ job.media_kind === 'video' ? '视频' : '图片' }} · {{ labels[job.status] || job.status }}</strong>
+        <small v-if="job.elapsed_ms != null"> · {{ (job.elapsed_ms / 1000).toFixed(1) }} 秒</small>
+        <small v-if="job.prompt_id">云端 ID {{ job.prompt_id }}</small>
+        <p v-if="job.error">{{ job.error }}</p>
+        <details v-if="job.references.length">
+          <summary>本次关联 {{ job.references.length }} 张参考图</summary>
+          <ol><li v-for="item in job.references" :key="item.asset_id">
+            {{ item.display_name }} · {{ item.variant_key }} ·
+            <code v-if="item.sha256" :title="item.sha256">{{ item.sha256.slice(0, 12) }}</code>
+            <span v-else>待归档</span>
+            <span v-if="item.usage_note"> · {{ item.usage_note }}</span>
+          </li></ol>
+        </details>
+        <button v-if="['waiting_remote', 'waiting_download'].includes(job.status)"
+          :disabled="busy" @click="update(job, 'resume')">{{ job.status === 'waiting_remote' ? '恢复查询' : '恢复下载' }}</button>
+        <button v-if="['submission_unknown', 'waiting_remote'].includes(job.status)"
+          :disabled="busy" @click="update(job, 'resolve-unknown')">核对后结束本地任务</button>
+        <div v-if="asset && job.images.length" class="previews">
+          <div v-for="image in job.images" :key="image.filename">
+            <a :href="shotImageUrl(bookId, shotId, job.id, image.filename, !!asset)" target="_blank" rel="noopener">
+              <img :src="shotImageUrl(bookId, shotId, job.id, image.filename, !!asset)" alt="生成图片" loading="lazy">
+              <small>{{ image.width }} × {{ image.height }}</small>
+            </a>
+          </div>
         </div>
-      </div>
-    </article>
+      </article>
+    </details>
   </section>
 </template>
 
 <style scoped>
-.cloud,.job{border-top:1px solid #e1e6ed;padding-top:14px;margin-top:16px}
-.cloud h3{margin:0 0 12px}
-.cloud label{display:grid;gap:5px;margin:10px 0}
-.cloud input,.cloud select{width:100%;min-width:0;padding:8px;border:1px solid #cdd5e1;border-radius:6px}
-.cloud p{white-space:pre-wrap;overflow-wrap:anywhere}
-.cloud [role="alert"]{color:#a12129}
-.nodes,.previews{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:9px}
-.previews img,.previews video{display:block;width:100%;aspect-ratio:16 / 9;object-fit:contain;background:#f2f5f9;border-radius:6px}
-.previews video,.previews video+a{grid-column:1/-1}
-.actions{display:flex;gap:8px;flex-wrap:wrap}
-.job>small{display:block;overflow-wrap:anywhere}
-.job button{margin-right:8px}
-.cloud .optional-ref{display:flex;align-items:center}
-.optional-ref input{width:auto}
+.cloud { min-width: 0; padding: 13px; background: var(--surface-soft); border: 1px solid var(--line); border-radius: 10px; }
+.cloud-standalone { margin-top: 14px; }
+.cloud h3, .media-label { display: flex; gap: 7px; align-items: center; }
+.cloud h3 { margin: 0 0 12px; font-size: 15px; }
+.cloud h3 svg, .media-label svg { color: var(--primary); }
+.cloud label { display: grid; gap: 5px; margin: 10px 0; font-size: 13px; font-weight: 600; }
+.cloud input, .cloud select { width: 100%; min-width: 0; padding: 8px; background: var(--surface); color: var(--ink); border: 1px solid var(--line-strong); border-radius: 7px; }
+.cloud p, .job small { white-space: pre-wrap; overflow-wrap: anywhere; }
+.cloud [role="alert"] { color: #a12129; }
+.nodes, .previews { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 140px), 1fr)); gap: 9px; }
+.previews img, .previews video { display: block; width: 100%; aspect-ratio: 16 / 9; object-fit: contain; background: #131b2a; border-radius: 7px; }
+.previews video, .previews video + a { grid-column: 1 / -1; }
+.previews small { display: block; margin-top: 4px; }
+.media-label { margin: 0 0 8px; }
+.media-empty { display: grid; place-content: center; justify-items: center; gap: 7px; min-height: 115px; background: var(--surface); border: 1px dashed var(--line-strong); border-radius: 8px; color: var(--ink-soft); text-align: center; padding: 10px; }
+.media-results .job + .job { margin-top: 14px; }
+.cloud-disclosure { margin-top: 9px; padding: 9px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); }
+.cloud-disclosure summary { cursor: pointer; font-weight: 600; overflow-wrap: anywhere; }
+.generate-form { margin-top: 14px; }
+.generation-status { background: var(--primary-soft); border-radius: 7px; padding: 7px 9px; }
+.actions { display: flex; gap: 8px; flex-wrap: wrap; }
+.cloud button { cursor: pointer; padding: 7px 10px; border: 1px solid var(--line-strong); background: var(--surface); color: var(--ink); border-radius: 7px; }
+.cloud button.shot-primary { color: #fff; border-color: var(--primary); background: var(--primary); }
+.cloud button:disabled { opacity: .52; cursor: default; }
+.history .job { border-top: 1px solid var(--line); margin-top: 10px; padding-top: 10px; }
+.job > small { display: block; }
+.job button { margin: 6px 8px 0 0; }
+.cloud .optional-ref { display: flex; align-items: center; }
+.optional-ref input { width: auto; }
 </style>

@@ -116,6 +116,7 @@ interface ShotImageRequest {
   port: number
   request_id: string
   workflow?: string
+  use_saved_workflow?: boolean
   positive_node?: string
   negative_node?: string
   output_node?: string
@@ -152,10 +153,7 @@ export const retryMediaMerge = async (book: string, id: string) =>
   unwrap<MediaBatch>(await apiClient.post(`${mediaBatches(book)}/${encodeURIComponent(id)}/merge`))
 export const mediaBatchVideoUrl = (book: string, id: string) =>
   `${API_BASE_URL}${mediaBatches(book)}/${encodeURIComponent(id)}/video`
-export interface ShotImageConnection {
-  video_configured?: boolean
-  video_workflow_path?: string
-  video_duration_node?: string
+export interface ShotImageConnection extends Partial<SavedImageWorkflow & SavedVideoWorkflow> {
   port: number
   ssh_host: string
   ssh_user: string
@@ -166,8 +164,24 @@ export interface ShotImageConnection {
 export const listShotImageConnections = async () =>
   unwrap<ShotImageConnection[]>(await apiClient.get('/shot-image-connections'))
 type VideoNodeMapping = { input_node: string; positive_node: string; output_node: string; duration_node?: string }
-type SavedVideoWorkflow = { video_configured: boolean; video_workflow_path: string; video_duration_node: string }
+type SavedVideoWorkflow = {
+  video_configured: boolean; video_workflow_path: string; video_duration_node: string
+  video_input_node: string; video_positive_node: string; video_output_node: string
+}
 interface VideoNode { id: string; label: string }
+export type SavedImageWorkflow = {
+  image_workflow_path: string; image_reference_nodes: string[]
+  image_output_node: string; image_positive_node: string; image_negative_node: string
+}
+type ImageNodeMapping = { positive_node: string; negative_node: string; output_node: string; reference_nodes: string[] }
+export interface ImageWorkflowPreview {
+  sha256: string
+  outputs: (VideoNode & { inputs: VideoNode[]; prompts: VideoNode[]; suggested_prompt: string | null; suggested_negative: string | null })[]
+}
+export const previewComfyImageWorkflow = async (port: number, path: string) =>
+  unwrap<ImageWorkflowPreview>(await apiClient.get(`/shot-image-connections/${port}/image-workflow/preview`, { params: { path } }))
+export const selectComfyImageWorkflow = async (port: number, input: ImageNodeMapping & { path: string; sha256: string }) =>
+  unwrap<SavedImageWorkflow>(await apiClient.put(`/shot-image-connections/${port}/image-workflow/select`, input))
 export interface VideoWorkflowPreview {
   sha256: string
   outputs: (VideoNode & { inputs: VideoNode[]; prompts: VideoNode[]; durations: VideoNode[]; suggested_prompt: string | null })[]

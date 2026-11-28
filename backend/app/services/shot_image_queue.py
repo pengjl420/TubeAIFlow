@@ -108,6 +108,9 @@ def _image_record(path: Path, data: bytes, width: int, height: int) -> dict:
 
 def _upload_references(http: httpx.Client, job: ShotImageJob, workflow: dict) -> None:
     for index, reference in enumerate(json.loads(job.references_json)):
+        node = reference.get("node")
+        if not node:
+            continue
         sha256, extension = reference["sha256"], reference["extension"]
         path = reference_path(reference["workspace"], job.book_id, sha256, extension)
         try:
@@ -118,7 +121,7 @@ def _upload_references(http: httpx.Client, job: ShotImageJob, workflow: dict) ->
         if len(data) > comfyui.MAX_IMAGE_BYTES or hashlib.sha256(data).hexdigest() != sha256:
             raise comfyui.ComfyError(f"本地参考图内容已变化：{reference['display_name']}。")
         filename = f"tubeaifolw_{job.id}_{index + 1}.{extension}"
-        workflow[reference["node"]]["inputs"]["image"] = comfyui.upload_reference(http, filename, data)
+        workflow[node]["inputs"]["image"] = comfyui.upload_reference(http, filename, data)
 
 
 def bind_video_source(job: ShotImageJob, source: ShotImageJob) -> None:

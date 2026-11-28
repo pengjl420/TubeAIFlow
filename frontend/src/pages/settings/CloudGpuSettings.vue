@@ -34,7 +34,7 @@ onMounted(refresh)
 </script>
 <template>
 <div class="gpu-page">
-<header><h2>云 GPU 平台设置</h2><p class="muted">优云智算 · 配置用于 GPU 实例管理的 AccessKey。</p></header>
+<header class="settings-page-head cloud-settings-heading"><h2>云 GPU 平台设置</h2><p class="muted">优云智算 · 配置用于 GPU 实例管理的 AccessKey。</p></header>
 <p v-if="error" class="error-box" role="alert">{{ error }}</p>
 <p v-if="message" class="success-box" role="status">{{ message }}</p>
 <p v-if="busy" role="status">正在处理，请稍候…</p>
@@ -53,12 +53,16 @@ onMounted(refresh)
 <section class="gpu-card">
 <div class="section-heading"><h2>已保存连接</h2><button :disabled="busy" @click="refresh">刷新</button></div>
 <p class="muted">凭证由本地引擎加密保存，保存后不回显。已有连接可直接继续使用；新凭证请另存为新连接。</p>
-<p v-if="!connections.length" class="empty">尚未配置平台连接。</p>
+<p v-if="!connections.length && !busy && !error" class="empty">尚未配置平台连接。</p>
 <dl v-for="item in connections" :key="item.id"><dt>连接名称</dt><dd>{{ item.name }}</dd><dt>凭证</dt><dd>已配置 · 加密保存</dd><dt>查询范围</dt><dd>{{ item.region || '全部地域' }} / {{ item.zone || '全部可用区' }}</dd></dl>
 <RouterLink class="primary settings-link" to="/cloud-gpu">前往云 GPU 平台 →</RouterLink>
 <p class="muted">保存仅写入本地配置，不验证平台认证。</p>
 <a href="https://www.compshare.cn/docs/gpus/operationexample" target="_blank" rel="noopener noreferrer">官方接口与密钥说明 ↗</a>
 </section></div></div>
 </template>
-<style scoped src="../../cloud-gpu.css"></style>
+<style scoped src="../../cloud-gpu.css">
+.cloud-settings-heading { display: block; margin: 0; }
+.cloud-settings-heading p { display: block; margin: 0 0 10px; }
+@media (max-width: 680px) { .gpu-page { padding-inline: 0; } .gpu-card dd { overflow-wrap: anywhere; } }
+</style>
 <style scoped>.gpu-page{padding:16px 24px;gap:12px}.gpu-page>header h2{font-size:18px;margin:0 0 4px}.gpu-grid{gap:12px;align-items:start}.gpu-card{padding:16px}.query-options summary{cursor:pointer;font-size:13px;color:var(--ink-soft)}.query-options[open]{display:grid;gap:12px}.query-options .fields{margin:12px 0}.settings-link{display:inline-block;padding:12px;border-radius:8px;margin:12px 0}</style>

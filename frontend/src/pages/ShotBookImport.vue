@@ -15,13 +15,12 @@ const previewHeading = ref<HTMLElement>()
 
 function chooseFile(next?: File) {
   if (!next || action.value) return
-  preview.value = undefined
-  file.value = undefined
   if (!next.name.toLowerCase().endsWith('.xlsx') || next.size > 10 * 1024 * 1024 || !next.size) {
-    error.value = '请选择非空的 .xlsx 工作簿，文件大小不得超过 10 MB。'
+    error.value = '请选择非空的 .xlsx 工作簿，文件大小不得超过 10 MB。' + (file.value ? '当前工作簿未更换。' : '')
     return
   }
   error.value = ''
+  preview.value = undefined
   file.value = next
 }
 
@@ -58,8 +57,13 @@ async function submit(commit: boolean) {
 
 <template>
   <div class="shot-import">
-    <RouterLink class="back" :to="{ path: '/shot-books', query: route.query }"><ArrowLeft :size="16" /> 返回分镜管理</RouterLink>
-    <h1>导入分镜生产文档</h1>
+    <header class="taf-view-heading">
+      <div>
+        <RouterLink class="back" :to="{ path: '/shot-books', query: route.query }"><ArrowLeft :size="16" /> 返回分镜管理</RouterLink>
+        <h1>导入分镜</h1>
+        <p>校验工作簿后导入镜头、字幕和参考资产。</p>
+      </div>
+    </header>
     <ol class="steps" aria-label="导入步骤">
       <li :aria-current="!preview ? 'step' : undefined">
         <Check v-if="preview" :size="16" /><span v-else>1</span> 校验工作簿
@@ -96,8 +100,8 @@ async function submit(commit: boolean) {
 </template>
 
 <style scoped>
-.shot-import { max-width: 740px; margin: 0 auto; color: var(--ink); }
-.shot-import h1 { margin: 12px 0 16px; font-size: 27px; }
+.shot-import { color: var(--ink); }
+.import-card, .steps { max-width: 740px; }
 .back, .preview-heading span, .steps li { display: inline-flex; gap: 7px; align-items: center; }
 .back { text-decoration: none; color: var(--primary); }
 .steps { list-style: none; padding: 0; margin: 0 0 14px; display: flex; gap: 10px; flex-wrap: wrap; }

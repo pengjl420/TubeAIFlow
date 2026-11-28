@@ -47,6 +47,8 @@ def test_saved_plan_feeds_tts_queue_and_keeps_segment_results(tmp_path, monkeypa
         )
         saved = video_plans.save_plan(payload, session)["data"]
         assert saved["task_id"] is None
+        assert saved["voice_profile_name"] == "Narrator"
+        assert saved["output_filename"] == "narration.wav"
         plan_id = saved["id"]
         detail = video_plans.get_plan(plan_id, session)["data"]
         assert detail["original_transcript"] == transcript
@@ -65,7 +67,10 @@ def test_saved_plan_feeds_tts_queue_and_keeps_segment_results(tmp_path, monkeypa
             (str(tmp_path / "first.wav"), 2),
             (str(tmp_path / "second.wav"), 2.5),
         ]
-        assert video_plans.list_plans(session)["data"][0]["task_id"] == first_task["id"]
+        assert video_plans.list_plans(session)["data"][0] == {
+            **saved,
+            "task_id": first_task["id"],
+        }
 
         assert standard_prompts.list_prompts(session)["data"][0].key == TRANSCRIPT_PROMPT_KEY
         new_prompt = "保留原文，每行一句。"

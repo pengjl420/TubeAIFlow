@@ -7,6 +7,8 @@ export interface VideoPlanSummary {
   id: string
   title: string
   task_id: string | null
+  voice_profile_name?: string
+  output_filename?: string
 }
 
 export interface VideoPlanInput {

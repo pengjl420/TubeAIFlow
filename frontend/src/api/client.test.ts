@@ -32,4 +32,12 @@ describe('API error handling', () => {
       code: 'GPU_OUT_OF_MEMORY',
     }))
   })
+
+  it('shows a plain FastAPI detail message when subtitle alignment is busy', () => {
+    const detail = '已有字幕对齐正在运行，请完成后再试'
+    const error = toApiError({ message: 'Request failed with status code 409', response: { status: 409, data: { detail } } })
+
+    expect(error.message).toBe(detail)
+    expect(error.status).toBe(409)
+  })
 })

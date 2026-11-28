@@ -69,6 +69,7 @@ function hydrate(profile: VisualStyleProfile) {
 
 async function load() {
   loading.value = true
+  error.value = ''
   try {
     styles.value = await listVisualStyles()
     const profile = styles.value.find(item => item.id === selectedId.value) || styles.value[0]
@@ -270,8 +271,12 @@ onBeforeUnmount(() => { stopTestPolling(); window.removeEventListener('beforeunl
 
 <template>
   <section class="style-page">
-    <header class="style-title taf-sticky-heading"><div><h1>风格中心</h1><p>定义并验证贯穿整部视频的统一画面语言。</p></div><button class="primary" :disabled="saving" @click="createStyle"><Plus :size="16" />新建风格</button></header>
-    <div v-if="loading" class="style-loading"><Loader2 class="spin" />正在读取风格库…</div>
+    <header class="style-title taf-view-heading"><div><h1>风格中心</h1><p>定义并验证贯穿整部视频的统一画面语言。</p></div><button class="primary" :disabled="saving" @click="createStyle"><Plus :size="16" />新建风格</button></header>
+    <div v-if="loading" class="style-loading" role="status"><Loader2 class="spin" />正在读取风格库…</div>
+    <div v-else-if="!styles.length" class="taf-state">
+      <p :role="error ? 'alert' : 'status'">{{ error || '还没有风格，可新建风格以保存和测试画面规则。' }}</p>
+      <button v-if="error" type="button" @click="load">重新加载</button>
+    </div>
     <div v-else class="style-layout">
       <aside class="style-list">
         <button v-for="item in styles" :key="item.id" :class="{ active: item.id === selectedId }" @click="switchStyle(item)"><div><strong>{{ item.name }}</strong><small>{{ item.builtin_key ? '内置模板' : item.status === 'published' ? `已发布 v${item.current_revision?.version}` : '草稿' }}</small></div><span>{{ item.tags.slice(0, 2).join(' · ') }}</span></button>

@@ -6,6 +6,7 @@ import AppFeedback from './components/common/AppFeedback.vue'
 import { getEngineHealth } from './api/client'
 
 const route = useRoute()
+const mainContent = ref<HTMLElement>()
 const navigation = [
   { label: '独立工具', items: [
     { to: '/voice-generation', label: '配音生成', icon: Mic2 },
@@ -20,15 +21,20 @@ const navigation = [
     { to: '/settings/general', label: '系统设置', icon: Settings2 },
   ] },
 ]
-const engineOnline = ref(false)
+const engineState = ref<'checking' | 'online' | 'offline'>('checking')
+let checkingEngine = false
 let healthTimer: number | undefined
 
 async function checkEngine() {
+  if (checkingEngine) return
+  checkingEngine = true
   try {
     const health = await getEngineHealth()
-    engineOnline.value = health.status === 'ok' && health.product === 'TubeAiFolw'
+    engineState.value = health.status === 'ok' && health.product === 'TubeAiFolw' ? 'online' : 'offline'
   } catch {
-    engineOnline.value = false
+    engineState.value = 'offline'
+  } finally {
+    checkingEngine = false
   }
 }
 
@@ -43,6 +49,7 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="app-shell taf-shell">
+    <a class="taf-skip-link" href="#main-content" @click.prevent="mainContent?.focus()">跳到页面内容</a>
     <aside class="sidebar taf-sidebar">
       <RouterLink class="brand taf-brand" to="/voice-generation" aria-label="前往配音生成">
         <img class="brand-mark taf-brand-mark" src="/brand/tubeaifolw-logo.png" alt="" width="32" height="32" />
@@ -51,7 +58,7 @@ onBeforeUnmount(() => {
       <nav class="side-nav taf-side-nav" aria-label="主导航">
         <section v-for="group in navigation" :key="group.label" class="nav-group">
           <span class="nav-group-label">{{ group.label }}</span>
-          <RouterLink v-for="item in group.items" :key="item.to" :to="item.to" active-class="is-active" :class="{ 'is-active': item.to.startsWith('/settings') && route.path.startsWith('/settings') }" :title="item.label">
+          <RouterLink v-for="item in group.items" :key="item.to" :to="item.to" active-class="is-active" :class="{ 'is-active': (item.to === '/settings/general' && route.path.startsWith('/settings/')) || (item.to === '/shot-books' && route.path.startsWith('/shot-books/')) }" :title="item.label" :aria-label="item.label">
             <component :is="item.icon" :size="20" :stroke-width="1.9" />
             <span class="nav-label">{{ item.label }}</span>
           </RouterLink>
@@ -60,16 +67,17 @@ onBeforeUnmount(() => {
       <div class="sidebar-spacer" />
       <div class="taf-system-state">
         <div><span>控制端</span><strong>本地</strong></div>
-        <div :class="{ offline: !engineOnline }"><i /><span>{{ engineOnline ? '本地 Engine 运行中' : '本地 Engine 未连接' }}</span></div>
+        <div :class="engineState" role="status"><i /><span>{{ engineState === 'online' ? '本地引擎运行中' : engineState === 'checking' ? '正在检查本地引擎' : '本地引擎未连接' }}</span></div>
       </div>
     </aside>
     <div class="app-content taf-content">
-      <main class="taf-main"><RouterView /></main>
+      <main id="main-content" ref="mainContent" class="taf-main" tabindex="-1"><RouterView /></main>
     </div>
     <AppFeedback />
   </div>
 </template>
 
 <style scoped>
+.taf-system-state .checking i{background:var(--line-strong)}
 .taf-system-state .offline i{background:#e04b57}.taf-system-state .offline span{color:#c34a55}
 </style>

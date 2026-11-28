@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { onBeforeRouteLeave } from 'vue-router'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
   AlertTriangle,
   AudioLines,
@@ -50,7 +51,8 @@ const cosyvoiceSpeed = ref(1)
 const audioFile = ref<File | null>(null)
 const audioInput = ref<HTMLInputElement | null>(null)
 const batchInput = ref<HTMLInputElement | null>(null)
-const loading = ref(false)
+const loading = ref(true)
+const loadError = ref('')
 const saving = ref(false)
 const importing = ref(false)
 const error = ref('')
@@ -94,6 +96,11 @@ const recentCount = computed(() => {
   const threshold = Date.now() - 7 * 24 * 60 * 60 * 1000
   return voices.value.filter((voice) => new Date(voice.created_at).getTime() >= threshold).length
 })
+const savedDraft = ref('')
+const drawerHeading = ref<HTMLElement>()
+let drawerTrigger: HTMLElement | null = null
+const draftSnapshot = computed(() => JSON.stringify([name.value, ttsEngine.value, language.value, referenceAudioText.value, cosyvoiceSpeed.value, tags.value]))
+const dirty = computed(() => drawerOpen.value && (draftSnapshot.value !== savedDraft.value || Boolean(audioFile.value) || Boolean(newTag.value.trim())))
 const drawerTitle = computed(() => selectedVoice.value ? '音色编辑' : '新建音色')
 const previewUrl = computed(() => {
   if (audioFile.value) return URL.createObjectURL(audioFile.value)
@@ -104,11 +111,13 @@ function engineLabel(engine: VoiceTtsEngine) {
   return TTS_ENGINE_LABELS[engine]
 }
 
-watch(language, (value) => {
-  if (!selectedVoice.value || ttsEngine.value !== 'qwen3_tts') {
-    ttsEngine.value = DEFAULT_ENGINE_BY_LANGUAGE[value]
-  }
-})
+function updateEngineForLanguage() {
+  if (ttsEngine.value !== 'qwen3_tts') ttsEngine.value = DEFAULT_ENGINE_BY_LANGUAGE[language.value]
+}
+
+watch(previewUrl, (url, previous) => {
+  if (url !== previous && previous.startsWith('blob:')) URL.revokeObjectURL(previous)
+}, { flush: 'post' })
 
 function languageLabel(value: VoiceLanguage) {
   return value === 'en-US' ? '英文' : value === 'yue-HK' ? '粤语' : '中文'
@@ -128,20 +137,51 @@ function filenameWithoutExtension(filename: string) {
   return filename.replace(/\.[^.]+$/, '').replace(/[_-]+/g, ' ').trim() || '未命名音色'
 }
 
-async function load(selectFirst = false) {
+async function load() {
   loading.value = true
-  error.value = ''
+  loadError.value = ''
   try {
     voices.value = await listVoices()
-    if (selectFirst && voices.value.length && !selectedVoiceId.value) openEditor(voices.value[0])
   } catch (err) {
-    error.value = err instanceof Error ? err.message : '音色列表加载失败'
+    loadError.value = err instanceof Error ? err.message : '音色列表加载失败'
   } finally {
     loading.value = false
   }
 }
 
-function openEditor(voice: VoiceProfile) {
+async function canDiscard() {
+  if (saving.value) return false
+  return !dirty.value || await confirmAction({
+    title: '有未保存的音色修改',
+    description: '继续会丢弃当前音色草稿。',
+    confirmText: '放弃修改并继续',
+    tone: 'warning',
+  })
+}
+
+function beforeUnload(event: BeforeUnloadEvent) {
+  if (!dirty.value) return
+  event.preventDefault()
+  event.returnValue = ''
+}
+
+function showDrawer(trigger?: HTMLElement) {
+  if (trigger) drawerTrigger = trigger
+  savedDraft.value = draftSnapshot.value
+  drawerOpen.value = true
+  void nextTick(() => drawerHeading.value?.focus())
+}
+
+async function editVoice(voice: VoiceProfile, event: MouseEvent) {
+  const trigger = event.currentTarget as HTMLElement
+  if (drawerOpen.value && selectedVoiceId.value === voice.id) {
+    drawerHeading.value?.focus()
+    return
+  }
+  if (await canDiscard()) openEditor(voice, trigger)
+}
+
+function openEditor(voice: VoiceProfile, trigger?: HTMLElement) {
   selectedVoiceId.value = voice.id
   name.value = voice.name
   ttsEngine.value = voice.tts_engine
@@ -153,10 +193,16 @@ function openEditor(voice: VoiceProfile) {
   audioFile.value = null
   error.value = ''
   message.value = ''
-  drawerOpen.value = true
+  showDrawer(trigger)
 }
 
-function openCreate() {
+async function openCreate(event: MouseEvent) {
+  const trigger = event.currentTarget as HTMLElement
+  if (drawerOpen.value && !selectedVoiceId.value) {
+    drawerHeading.value?.focus()
+    return
+  }
+  if (!await canDiscard()) return
   selectedVoiceId.value = ''
   name.value = ''
   ttsEngine.value = 'index_tts'
@@ -168,12 +214,18 @@ function openCreate() {
   audioFile.value = null
   error.value = ''
   message.value = ''
-  drawerOpen.value = true
+  showDrawer(trigger)
+}
+
+async function requestClose() {
+  if (await canDiscard()) closeDrawer()
 }
 
 function closeDrawer() {
   drawerOpen.value = false
   audioFile.value = null
+  if (drawerTrigger?.isConnected) drawerTrigger.focus()
+  drawerTrigger = null
 }
 
 function selectAudio(event: Event) {
@@ -181,6 +233,7 @@ function selectAudio(event: Event) {
 }
 
 async function save() {
+  if (saving.value || !dirty.value) return
   if (!name.value.trim()) return void (error.value = '请输入音色名称')
   if (!selectedVoiceId.value && !audioFile.value) return void (error.value = '请选择参考音频文件')
   if (ttsEngine.value === 'cosyvoice' && !referenceAudioText.value.trim()) {
@@ -204,9 +257,10 @@ async function save() {
     const saved = selectedVoiceId.value
       ? await updateVoice(selectedVoiceId.value, input)
       : await createVoice(input)
-    selectedVoiceId.value = saved.id
-    message.value = '音色已保存'
-    await load()
+    voices.value = selectedVoiceId.value
+      ? voices.value.map(voice => voice.id === saved.id ? saved : voice)
+      : [saved, ...voices.value]
+    openEditor(saved)
     showToast({ title: '保存成功', description: `“${saved.name}”的音色配置已更新。`, tone: 'success' })
   } catch (err) {
     error.value = err instanceof Error ? err.message : '音色保存失败'
@@ -216,7 +270,7 @@ async function save() {
 }
 
 async function duplicateVoice(voice: VoiceProfile | null = selectedVoice.value) {
-  if (!voice) return
+  if (!voice || !await canDiscard()) return
   saving.value = true
   error.value = ''
   try {
@@ -246,6 +300,7 @@ function showRecent() {
 }
 
 async function remove(voice: VoiceProfile) {
+  if (saving.value) return
   const confirmed = await confirmAction({
     eyebrow: '删除参考音色',
     title: `删除音色“${voice.name}”？`,
@@ -255,6 +310,7 @@ async function remove(voice: VoiceProfile) {
     tone: 'danger',
   })
   if (!confirmed) return
+  saving.value = true
   try {
     await deleteVoice(voice.id)
     if (selectedVoiceId.value === voice.id) closeDrawer()
@@ -263,6 +319,8 @@ async function remove(voice: VoiceProfile) {
   } catch (err) {
     error.value = err instanceof Error ? err.message : '音色删除失败'
     showToast({ title: '删除失败', description: error.value, tone: 'danger' })
+  } finally {
+    saving.value = false
   }
 }
 
@@ -316,13 +374,20 @@ function removeTag(tag: string) {
   tags.value = tags.value.filter((item) => item !== tag)
 }
 
-onMounted(() => load())
-onBeforeUnmount(() => { if (previewUrl.value.startsWith('blob:')) URL.revokeObjectURL(previewUrl.value) })
+onBeforeRouteLeave(canDiscard)
+onMounted(() => {
+  window.addEventListener('beforeunload', beforeUnload)
+  void load()
+})
+onBeforeUnmount(() => {
+  window.removeEventListener('beforeunload', beforeUnload)
+  if (previewUrl.value.startsWith('blob:')) URL.revokeObjectURL(previewUrl.value)
+})
 </script>
 
 <template>
   <section class="voice-center" :class="{ 'has-drawer': drawerOpen }">
-    <header class="voice-page-header taf-sticky-heading">
+    <header class="voice-page-header taf-view-heading">
       <div>
         <h1>音色中心</h1>
         <p>统一管理配音音色、参考音频与引擎兼容状态</p>
@@ -339,7 +404,6 @@ onBeforeUnmount(() => { if (previewUrl.value.startsWith('blob:')) URL.revokeObje
 
     <div v-if="voices.length" class="voice-metrics">
       <article class="voice-metric metric-blue"><span><Mic2 /></span><div><small>总音色数</small><strong>{{ voices.length }}</strong><em>来自音色库</em></div><i></i></article>
-      <article class="voice-metric metric-green"><span><Check /></span><div><small>可用音色</small><strong>{{ voices.length }}</strong><em>占比 {{ voices.length ? 100 : 0 }}%</em></div><i></i></article>
       <article class="voice-metric metric-orange"><span><AlertTriangle /></span><div><small>待补全参考文本</small><strong>{{ exceptionCount }}</strong><em>{{ exceptionCount ? '建议尽快补全' : '状态正常' }}</em></div><i></i></article>
       <article class="voice-metric metric-purple"><span><FolderOpen /></span><div><small>有参考文本</small><strong>{{ textReadyCount }}</strong><em>占比 {{ voices.length ? Math.round(textReadyCount / voices.length * 100) : 0 }}%</em></div><i></i></article>
       <article class="voice-metric metric-cyan"><span><AudioLines /></span><div><small>近 7 日新增</small><strong>{{ recentCount }}</strong><em>实时统计</em></div><i></i></article>
@@ -351,15 +415,18 @@ onBeforeUnmount(() => { if (previewUrl.value.startsWith('blob:')) URL.revokeObje
       <select v-model="languageFilter" aria-label="语言筛选" @change="page = 1"><option value="">全部语言</option><option value="zh-CN">中文</option><option value="en-US">英文</option><option value="yue-HK">粤语</option></select>
       <select v-model="textFilter" aria-label="参考文本状态筛选" @change="page = 1"><option value="">参考文本状态</option><option value="ready">已上传参考文本</option><option value="missing">缺少参考文本</option></select>
       <label class="exception-toggle"><span>只看异常</span><input v-model="onlyExceptions" type="checkbox" aria-label="只看异常音色" @change="page = 1" /><i></i></label>
-      <button class="icon-button" title="刷新" type="button" @click="load()"><RefreshCw :size="16" /></button>
+      <button class="icon-button" title="刷新" type="button" :disabled="loading || saving" @click="load()"><RefreshCw :size="16" /></button>
       <button class="icon-button" title="重置筛选" type="button" @click="resetFilters"><Settings2 :size="16" /></button>
     </div>
 
-    <div class="voice-table-card">
-      <div v-if="voices.length" class="voice-table-head">
+    <div v-if="loadError" class="taf-state">
+      <p role="alert">{{ loadError }}</p><button type="button" :disabled="loading" @click="load">重新加载</button>
+    </div>
+    <div v-if="loading || voices.length || !loadError" class="voice-table-card">
+      <div v-if="pagedVoices.length" class="voice-table-head">
         <span>音色名称</span><span>配音引擎</span><span>原始文件</span><span>参考文本状态</span><span>可用性</span><span>使用项目数</span><span>试听</span><span>最近更新</span><span>操作</span>
       </div>
-      <div v-if="loading" class="voice-table-empty"><RefreshCw class="spin" :size="22" /> 正在加载音色…</div>
+      <div v-if="loading && !voices.length" class="voice-table-empty" role="status"><RefreshCw class="spin" :size="22" /> 正在加载音色…</div>
       <div v-else-if="!pagedVoices.length" class="voice-table-empty"><Mic2 :size="25" /><strong>{{ voices.length ? '没有匹配的音色' : '尚未创建音色' }}</strong><button v-if="voices.length" type="button" @click="resetFilters">清除筛选</button><button v-else type="button" @click="openCreate">新建第一个音色</button></div>
       <article v-for="(voice, index) in pagedVoices" v-else :key="voice.id" class="voice-table-row" :class="{ selected: voice.id === selectedVoiceId }">
         <span class="voice-name"><i :class="`avatar-${index % 5}`"><Mic2 :size="15" /></i><strong>{{ voice.name }}</strong></span>
@@ -367,11 +434,11 @@ onBeforeUnmount(() => { if (previewUrl.value.startsWith('blob:')) URL.revokeObje
         <span class="voice-file"><strong>{{ voice.original_filename }}</strong><small>音频文件</small></span>
         <span><b class="voice-badge" :class="voice.reference_audio_text.trim() ? 'green' : 'orange'">{{ voice.reference_audio_text.trim() ? '已上传参考文本' : '缺少参考文本' }}</b></span>
         <span><b class="voice-badge green">可用</b></span>
-        <span>{{ voice.usage_count || 0 }}</span>
+        <span class="voice-usage"><span class="voice-usage-label">使用项目数</span>{{ voice.usage_count || 0 }}</span>
         <span class="table-audio" @click.stop><AudioPlayer :src="audioUrl(voice)" /></span>
-        <span class="voice-date">{{ formatDate(voice.updated_at) }}</span>
+        <span class="voice-date"><span class="voice-usage-label">最近更新</span>{{ formatDate(voice.updated_at) }}</span>
         <span class="voice-row-actions">
-          <button type="button" title="编辑音色" aria-label="编辑音色" @click="openEditor(voice)"><Pencil :size="13" /></button>
+          <button type="button" title="编辑音色" aria-label="编辑音色" @click="editVoice(voice, $event)"><Pencil :size="13" /></button>
           <button type="button" title="复制音色" aria-label="复制音色" @click="duplicateVoice(voice)"><Copy :size="13" /></button>
           <button class="danger" type="button" title="删除音色" aria-label="删除音色" @click="remove(voice)"><Trash2 :size="13" /></button>
         </span>
@@ -384,12 +451,12 @@ onBeforeUnmount(() => { if (previewUrl.value.startsWith('blob:')) URL.revokeObje
     </div>
 
     <Transition name="drawer">
-      <aside v-if="drawerOpen" v-click-outside="closeDrawer" class="voice-drawer">
-        <header><div><strong>{{ drawerTitle }}</strong><b>可用</b></div><button type="button" aria-label="关闭" @click="closeDrawer"><X :size="18" /></button></header>
+      <aside v-if="drawerOpen" class="voice-drawer" aria-labelledby="voice-drawer-heading" :inert="saving" @keydown.esc.stop="requestClose">
+        <header><div><h2 id="voice-drawer-heading" ref="drawerHeading" tabindex="-1">{{ drawerTitle }}</h2></div><button type="button" aria-label="关闭音色编辑" @click="requestClose"><X :size="18" /></button></header>
         <div class="drawer-content">
           <section class="drawer-section"><h2><i>1</i>基本信息</h2>
             <label class="drawer-field wide"><span>音色名称</span><input v-model="name" maxlength="120" placeholder="例如：纪录片女声" /></label>
-            <div class="drawer-field-row"><label class="drawer-field"><span>配音引擎</span><select v-model="ttsEngine"><option :value="DEFAULT_ENGINE_BY_LANGUAGE[language]">{{ engineLabel(DEFAULT_ENGINE_BY_LANGUAGE[language]) }}（推荐）</option><option value="qwen3_tts">Qwen3-TTS（兼容）</option></select></label><label class="drawer-field"><span>语言</span><select v-model="language"><option value="zh-CN">中文</option><option value="en-US">英文</option><option value="yue-HK">粤语</option></select></label></div>
+            <div class="drawer-field-row"><label class="drawer-field"><span>配音引擎</span><select v-model="ttsEngine"><option :value="DEFAULT_ENGINE_BY_LANGUAGE[language]">{{ engineLabel(DEFAULT_ENGINE_BY_LANGUAGE[language]) }}（推荐）</option><option value="qwen3_tts">Qwen3-TTS（兼容）</option></select></label><label class="drawer-field"><span>语言</span><select v-model="language" @change="updateEngineForLanguage"><option value="zh-CN">中文</option><option value="en-US">英文</option><option value="yue-HK">粤语</option></select></label></div>
             <div class="tag-row"><span>标签</span><div><b v-for="tag in tags" :key="tag">{{ tag }} <button type="button" :aria-label="`删除标签 ${tag}`" @click="removeTag(tag)"><X :size="10" /></button></b><input v-model="newTag" maxlength="20" placeholder="添加标签" @keyup.enter="addTag" /><button type="button" aria-label="添加标签" :disabled="!newTag.trim() || tags.length >= 8" @click="addTag"><Plus :size="12" /></button></div></div>
           </section>
 
@@ -415,7 +482,7 @@ onBeforeUnmount(() => { if (previewUrl.value.startsWith('blob:')) URL.revokeObje
           <section class="drawer-section"><h2><i>{{ ttsEngine === 'cosyvoice' ? 6 : 5 }}</i>引擎兼容提示</h2><div class="compatibility"><p><span></span>当前引擎兼容：<strong>{{ engineLabel(ttsEngine) }}</strong></p><p><em></em>建议保留清晰、无背景音乐的参考音频。</p></div></section>
           <section v-if="selectedVoice" class="drawer-section"><h2><i>{{ ttsEngine === 'cosyvoice' ? 7 : 6 }}</i>关联项目</h2><div class="project-relation"><span>当前绑定项目：<strong>{{ selectedVoice.usage_count || 0 }}</strong></span><span>运行中项目：<strong>{{ selectedVoice.running_project_count || 0 }}</strong></span></div></section>
         </div>
-        <footer><button v-if="selectedVoice" class="delete" type="button" @click="remove(selectedVoice)"><Trash2 :size="15" /> 删除音色</button><span></span><button v-if="selectedVoice" class="copy" type="button" @click="duplicateVoice()"><Copy :size="15" /> 复制音色</button><button class="save" type="button" :disabled="saving" @click="save">{{ saving ? '保存中…' : '保存' }}</button></footer>
+        <footer><button v-if="selectedVoice" class="delete" type="button" @click="remove(selectedVoice)"><Trash2 :size="15" /> 删除音色</button><span></span><button v-if="selectedVoice" class="copy" type="button" @click="duplicateVoice()"><Copy :size="15" /> 复制音色</button><button class="save" type="button" :disabled="saving || !dirty" @click="save">{{ saving ? '保存中…' : '保存' }}</button></footer>
       </aside>
     </Transition>
   </section>
@@ -426,6 +493,40 @@ onBeforeUnmount(() => { if (previewUrl.value.startsWith('blob:')) URL.revokeObje
 .voice-table-row{cursor:default}.voice-language{color:#788397;display:block;font-size:8px;margin-top:2px}.voice-row-actions button{height:27px;justify-content:center;padding:0;width:27px}.voice-row-actions button:hover{background:#eef4ff}.voice-row-actions button.danger{border-color:#ffd1d5;color:#e94a56}.voice-row-actions button.danger:hover{background:#fff0f1}.voice-pagination .active{align-items:center;background:#075bf5;border:1px solid #075bf5;border-radius:5px;color:#fff;display:flex;height:26px;justify-content:center;min-width:26px}
 @media(max-width:1450px){.voice-center.has-drawer{padding-right:0}.voice-drawer{box-shadow:-18px 0 45px rgba(25,42,72,.14)}.voice-metrics{grid-template-columns:repeat(3,1fr)}.voice-toolbar{flex-wrap:wrap}.exception-toggle{margin-left:0}.voice-table-card{overflow-x:auto}.voice-table-head,.voice-table-row{min-width:1050px}}
 @media(max-width:900px){.voice-center.has-drawer{padding-right:0}.voice-drawer{top:58px;width:min(470px,100%)}.voice-page-header{align-items:flex-start;gap:12px}.voice-header-actions{flex-wrap:wrap;justify-content:flex-end}.voice-metrics{grid-template-columns:repeat(2,1fr)}.voice-bottom-cards{grid-template-columns:1fr}}
-@media(max-width:680px){.voice-page-header{display:block}.voice-header-actions{justify-content:flex-start;margin-top:12px}.voice-header-actions .voice-help{display:none}.voice-metrics{grid-template-columns:1fr 1fr}.voice-metric{min-height:90px;padding:11px}.voice-metric:nth-child(5){grid-column:1/-1}.voice-toolbar select{display:none}.voice-search{flex:1}.voice-drawer{bottom:64px}.quality-grid{grid-template-columns:1fr 1fr}.voice-drawer>footer .copy{display:none}}
+@media(max-width:680px){.voice-page-header{display:block}.voice-header-actions{justify-content:flex-start;margin-top:12px}.voice-header-actions .voice-help{display:none}.voice-metrics{grid-template-columns:1fr 1fr}.voice-metric{min-height:90px;padding:11px}.voice-metric:nth-child(5){grid-column:1/-1}.voice-toolbar select{flex:1 1 120px;min-width:0}.voice-search{flex:1}.voice-drawer{bottom:0;top:0}.quality-grid{grid-template-columns:1fr 1fr}.voice-drawer>footer .copy{display:none}}
 .voice-center .voice-drawer{top:0}
+
+.voice-drawer { top: 0; z-index: 20; }
+.voice-drawer > header h2 { margin: 0; font-size: 17px; }
+.voice-drawer .drawer-field input, .voice-drawer .drawer-field select, .drawer-section textarea { font-size: 13px; }
+.voice-drawer .drawer-field span, .drawer-section h2, .tag-row > span { font-size: 12px; }
+.drawer-field-row, .drawer-field-row .drawer-field { grid-template-columns: minmax(0, 1fr); gap: 4px; }
+.drawer-field-row { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.voice-search { min-width: 0; }
+.exception-toggle { position: relative; }
+.exception-toggle input { display: block; position: absolute; inset: 0 0 0 auto; margin: 0; width: 34px; opacity: 0; cursor: pointer; }
+.exception-toggle input:focus-visible + i { outline: 2px solid var(--primary); outline-offset: 3px; }
+.voice-table-row { cursor: default; }
+.voice-table-card { overflow-x: auto; }
+.voice-table-head, .voice-table-row { min-width: 1050px; }
+.voice-pagination { position: sticky; left: 0; flex-wrap: wrap; gap: 6px; padding-block: 6px; }
+.voice-usage-label { display: none; }
+@media (max-width: 1000px) {
+  .voice-table-head { display: none; }
+  .voice-table-row {
+    min-width: 0;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px;
+    padding: 14px;
+  }
+  .voice-table-row:first-child { border-top: 0; }
+  .voice-table-row .voice-name { grid-column: 1 / -1; }
+  .voice-table-row .table-audio { grid-column: 1 / -1; }
+  .voice-usage-label { display: block; color: var(--ink-soft); }
+}
+@media (max-width: 680px) {
+  .voice-header-actions .voice-help, .voice-drawer > footer .copy { display: inline-flex; }
+  .voice-drawer > footer { flex-wrap: wrap; }
+  .voice-drawer > footer .save { min-width: 80px; }
+}
 </style>

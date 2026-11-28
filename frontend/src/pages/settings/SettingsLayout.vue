@@ -13,7 +13,7 @@ const navigation = [
 
 <template>
   <section class="settings-center settings-design-shell">
-    <header class="settings-title taf-settings-sticky-heading">
+    <header class="settings-title taf-view-heading">
       <h1>系统设置</h1>
       <p>配音环境、云端服务与存储</p>
     </header>

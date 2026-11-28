@@ -60,20 +60,36 @@ def save_plan(payload: VideoPlanRequest, session: Session = Depends(get_session)
     ]
     session.add_all(segments)
     session.commit()
-    return {"success": True, "data": {"id": plan.id, "title": plan.title, "task_id": None}}
+    return {"success": True, "data": {
+        "id": plan.id,
+        "title": plan.title,
+        "task_id": None,
+        "voice_profile_name": plan.voice_profile_name,
+        "output_filename": plan.output_filename,
+    }}
 
 
 @router.get("")
 def list_plans(session: Session = Depends(get_session)) -> dict:
     rows = session.exec(
-        select(VideoPlan.id, VideoPlan.title, VoiceGenerationTask.id)
+        select(
+            VideoPlan.id, VideoPlan.title, VoiceGenerationTask.id,
+            VideoPlan.voice_profile_name, VideoPlan.output_filename,
+        )
         .outerjoin(VoiceGenerationTask, VoiceGenerationTask.plan_id == VideoPlan.id)
         .order_by(VideoPlan.created_at.desc(), VideoPlan.id)
     ).all()
     return {
         "success": True,
         "data": [
-            {"id": plan_id, "title": title, "task_id": task_id} for plan_id, title, task_id in rows
+            {
+                "id": plan_id,
+                "title": title,
+                "task_id": task_id,
+                "voice_profile_name": voice_profile_name,
+                "output_filename": output_filename,
+            }
+            for plan_id, title, task_id, voice_profile_name, output_filename in rows
         ],
     }
 

@@ -34,7 +34,7 @@ interface AxiosLikeError {
   response?: {
     status?: number
     data?: {
-      detail?: { error?: string, code?: string }
+      detail?: string | { error?: string, code?: string }
       error?: string
       code?: string
       [key: string]: unknown
@@ -44,12 +44,13 @@ interface AxiosLikeError {
 
 export function toApiError(error: AxiosLikeError): ApiError {
   const data = error.response?.data
-  const message = data?.detail?.error
+  const detail = typeof data?.detail === 'string' ? undefined : data?.detail
+  const message = (typeof data?.detail === 'string' ? data.detail : detail?.error)
     || data?.error
     || error.message
     || '请求失败'
   return new ApiError(message, {
-    code: data?.detail?.code || data?.code,
+    code: detail?.code || data?.code,
     status: error.response?.status,
     details: data,
   })

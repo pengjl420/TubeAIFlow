@@ -69,6 +69,7 @@ const validationErrors = computed(() => {
 
 async function load() {
   loading.value = true
+  error.value = ''
   try {
     settings.value = await getSystemSettings()
     savedSnapshot.value = JSON.stringify(settings.value)
@@ -93,7 +94,7 @@ async function refreshEnvironment() {
 
 
 async function save() {
-  if (!settings.value) return
+  if (!settings.value || saving.value) return
   if (typeof settings.value.cleanup_enabled !== 'boolean') {
     error.value = '当前后端尚未加载自动清理功能，请重启 TubeAiFolw 后重新设置。'
     return
@@ -101,10 +102,16 @@ async function save() {
   if (validationErrors.value.length) { error.value = validationErrors.value[0]; return }
   saving.value = true
   try {
-    settings.value = await saveSystemSettings(settings.value)
-    savedSnapshot.value = JSON.stringify(settings.value)
+    const submitted = { ...settings.value }
+    const saved = await saveSystemSettings(submitted)
+    const current = settings.value
+    const pendingChanges = Object.fromEntries(
+      Object.entries(current).filter(([key, value]) => value !== submitted[key as keyof SystemSettings]),
+    )
+    settings.value = { ...saved, ...pendingChanges }
+    savedSnapshot.value = JSON.stringify(saved)
     lastSavedAt.value = new Date()
-    rememberApiAddress(settings.value.app_host, settings.value.app_port)
+    rememberApiAddress(saved.app_host, saved.app_port)
     message.value = '设置已保存'
     await refreshCleanupStatus()
   } catch (err) { error.value = err instanceof Error ? err.message : '保存失败' }
@@ -117,30 +124,38 @@ async function chooseWorkspace() {
   if (selected) settings.value.workspace_dir = selected
 }
 
-async function clearDeepseekKey() {
+async function clearKey(provider: 'deepseek' | 'seedream') {
+  if (!settings.value || saving.value) return
+  const isDeepseek = provider === 'deepseek'
+  const label = isDeepseek ? 'DeepSeek' : 'Seedream'
   const confirmed = await confirmAction({
-    title: '清除 DeepSeek API Key？',
-    description: '清除后，风格优化将无法运行，直到重新配置密钥。',
+    title: `清除 ${label} API Key？`,
+    description: isDeepseek
+      ? '风格优化将暂停，直到重新配置密钥。'
+      : 'Seedream 图片生成将暂停，直到重新配置密钥。',
     confirmText: '清除密钥',
     tone: 'danger',
   })
-  if (!confirmed) return
-  settings.value = await clearSystemSecret('deepseek_api_key')
-  savedSnapshot.value = JSON.stringify(settings.value)
-  message.value = '密钥已清除'
-}
-
-async function clearSeedreamKey() {
-  const confirmed = await confirmAction({
-    title: '清除 Seedream API Key？',
-    description: '清除后，使用 Doubao Seedream 5.0 Flash 的图片生成任务将无法运行。',
-    confirmText: '清除密钥',
-    tone: 'danger',
-  })
-  if (!confirmed) return
-  settings.value = await clearSystemSecret('seedream_api_key')
-  savedSnapshot.value = JSON.stringify(settings.value)
-  message.value = 'Seedream 密钥已清除'
+  if (!confirmed || !settings.value || saving.value) return
+  const key = `${provider}_api_key` as const
+  const configured = `${provider}_api_key_configured` as const
+  const draftKey = settings.value[key]
+  saving.value = true
+  error.value = ''
+  try {
+    const updated = await clearSystemSecret(key)
+    const saved = JSON.parse(savedSnapshot.value) as SystemSettings
+    saved[key] = updated[key]
+    saved[configured] = updated[configured]
+    savedSnapshot.value = JSON.stringify(saved)
+    settings.value[configured] = updated[configured]
+    if (settings.value[key] === draftKey) settings.value[key] = updated[key]
+    message.value = `${label} 密钥已清除`
+  } catch (err) {
+    error.value = err instanceof Error ? err.message : '清除密钥失败'
+  } finally {
+    saving.value = false
+  }
 }
 
 async function reloadSettings() {
@@ -187,6 +202,7 @@ function handleBeforeUnload(event: BeforeUnloadEvent) {
 }
 
 async function canLeaveSettings() {
+  if (saving.value) return false
   if (!dirty.value) return true
   const confirmed = await confirmAction({
     title: '有未保存的设置',
@@ -248,7 +264,7 @@ onBeforeUnmount(() => { if (cleanupTimer) clearInterval(cleanupTimer) })
               <label><span>API Key</span><input v-model="settings.deepseek_api_key" type="password" :placeholder="settings.deepseek_api_key_configured ? '已安全保存；输入新密钥可替换' : '输入 DeepSeek API Key'" /></label>
               <label><span>超时（秒）</span><input v-model.number="settings.deepseek_timeout_seconds" type="number" /></label>
             </div>
-            <div v-if="settings.deepseek_api_key_configured" class="ai-danger-row"><span>密钥由系统安全存储，不会写入项目文件。</span><button type="button" @click="clearDeepseekKey">清除密钥</button></div>
+            <div v-if="settings.deepseek_api_key_configured" class="ai-danger-row"><span>密钥由系统安全存储，不会写入项目文件。</span><button type="button" :disabled="saving" @click="clearKey('deepseek')">清除密钥</button></div>
         </article>
       </div>
 
@@ -261,7 +277,7 @@ onBeforeUnmount(() => { if (cleanupTimer) clearInterval(cleanupTimer) })
 
 
       <div v-else-if="section === 'image-generation'" class="setting-stack">
-        <article class="setting-card"><h3>Doubao Seedream 5.0 <small>火山方舟 · BYOK</small></h3><div class="form-grid compact-form"><label><span>图片模型</span><select v-model="settings.image_generation_provider_id"><option value="image.seedream_5_flash">Seedream 5.0 Flash</option></select></label><label class="wide"><span>API Key</span><input v-model="settings.seedream_api_key" type="password" :placeholder="settings.seedream_api_key_configured ? '已由 Windows DPAPI 安全保存；输入新密钥可替换' : '输入火山方舟 API Key'" /></label><label class="wide"><span>全局排除内容</span><textarea v-model="settings.image_generation_negative_prompt"></textarea></label></div><p>使用火山方舟 API Key。输出固定为 16:9、2848×1600、PNG、无明水印和 Base64 本地持久化；请求串行执行，仅对连接未建立或明确拒绝的限流请求重试，结果不确定时不自动重发。</p><p>TubeAiFolw 已禁用本地图片模型，图片只能通过用户配置的云端 API 生成。</p><div v-if="settings.seedream_api_key_configured" class="ai-danger-row"><span>密钥不会写入项目文件、任务快照或日志。</span><button type="button" @click="clearSeedreamKey">清除密钥</button></div></article>
+        <article class="setting-card"><h3>Doubao Seedream 5.0 <small>火山方舟 · BYOK</small></h3><div class="form-grid compact-form"><label><span>图片模型</span><select v-model="settings.image_generation_provider_id"><option value="image.seedream_5_flash">Seedream 5.0 Flash</option></select></label><label class="wide"><span>API Key</span><input v-model="settings.seedream_api_key" type="password" :placeholder="settings.seedream_api_key_configured ? '已由 Windows DPAPI 安全保存；输入新密钥可替换' : '输入火山方舟 API Key'" /></label><label class="wide"><span>全局排除内容</span><textarea v-model="settings.image_generation_negative_prompt"></textarea></label></div><p>使用火山方舟 API Key。输出固定为 16:9、2848×1600、PNG、无明水印和 Base64 本地持久化；请求串行执行，仅对连接未建立或明确拒绝的限流请求重试，结果不确定时不自动重发。</p><p>TubeAiFolw 已禁用本地图片模型，图片只能通过用户配置的云端 API 生成。</p><div v-if="settings.seedream_api_key_configured" class="ai-danger-row"><span>密钥不会写入项目文件、任务快照或日志。</span><button type="button" :disabled="saving" @click="clearKey('seedream')">清除密钥</button></div></article>
       </div>
 
       <div v-else class="setting-stack diagnostics-stack">
@@ -281,13 +297,13 @@ onBeforeUnmount(() => { if (cleanupTimer) clearInterval(cleanupTimer) })
         </article>
       </div>
 
-      <footer class="settings-actions">
-        <div class="settings-save-state" :class="{ dirty }"><CheckCircle2 v-if="!dirty" :size="16" /><AlertTriangle v-else :size="16" /><span>{{ dirty ? '修改尚未保存' : lastSavedAt ? `${lastSavedAt.toLocaleTimeString()} 已保存` : '当前设置已同步' }}</span></div>
-        <button class="secondary-button" type="button" @click="reloadSettings"><RefreshCw />{{ section === 'diagnostics' ? '重新检测' : '重新加载' }}</button>
+      <footer class="settings-actions" :class="{ 'diagnostic-actions': section === 'diagnostics' }">
+        <div v-if="section !== 'diagnostics'" class="settings-save-state" :class="{ dirty }"><CheckCircle2 v-if="!dirty" :size="16" /><AlertTriangle v-else :size="16" /><span>{{ dirty ? '修改尚未保存' : lastSavedAt ? `${lastSavedAt.toLocaleTimeString()} 已保存` : '当前设置已同步' }}</span></div>
+        <button class="secondary-button" type="button" :disabled="saving || (section === 'diagnostics' && detecting)" @click="section === 'diagnostics' ? refreshEnvironment() : reloadSettings()"><RefreshCw />{{ section === 'diagnostics' ? '重新检测' : '重新加载' }}</button>
         <button v-if="section === 'diagnostics'" class="secondary-button" type="button" @click="exportDiagnostics"><Download />导出报告</button>
-        <button class="primary-button" type="button" :disabled="saving || !dirty || validationErrors.length > 0" @click="save"><Save />{{ saving ? '保存中...' : dirty ? '保存设置' : '已保存' }}</button>
+        <button v-if="section !== 'diagnostics'" class="primary-button" type="button" :disabled="saving || !dirty || validationErrors.length > 0" @click="save"><Save />{{ saving ? '保存中...' : dirty ? '保存设置' : '已保存' }}</button>
       </footer>
     </template>
-    <div v-else role="alert">设置加载失败。<button @click="load">重新加载</button></div>
+    <div v-else class="taf-state"><p role="alert">{{ error || "设置加载失败" }}</p><button type="button" @click="load">重新加载</button></div>
   </section>
 </template>

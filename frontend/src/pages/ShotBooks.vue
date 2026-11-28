@@ -1,9 +1,10 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { ArrowDownToLine, ChevronLeft, ChevronRight, Clapperboard, FileSpreadsheet, Images, ListChecks, Plus, Search, Workflow } from 'lucide-vue-next'
-import { onBeforeRouteLeave, useRoute, useRouter } from 'vue-router'
+import { onBeforeRouteLeave, onBeforeRouteUpdate, useRoute, useRouter } from 'vue-router'
 import ShotCloudTest from '../components/common/ShotCloudTest.vue'
 import { ApiError } from '../api/client'
+import { confirmAction } from '../services/feedback'
 import {
   createMediaBatch, deleteBook, deleteShot, getBook, getMediaBatch, getShot, listBookAssets, listBooks,
   listMediaBatches, listShotImageConnections, mediaBatchVideoUrl, referenceImageUrl, retryMediaMerge,
@@ -24,6 +25,14 @@ const route = useRoute()
 const router = useRouter()
 const books = ref<ShotBook[]>([])
 const book = ref<BookDetails>()
+const bookQuery = ref('')
+const pageHeading = ref<HTMLElement>()
+const bookId = computed(() => typeof route.query.book === 'string' ? route.query.book : '')
+const matchingBooks = computed(() => {
+  const term = bookQuery.value.trim().toLowerCase()
+  return books.value.filter(item => [item.project_title, item.workbook_name, item.source_name]
+    .some(value => value.toLowerCase().includes(term)))
+})
 const assets = ref<AssetWithDependencies[]>([])
 const assetId = ref('')
 const assetBusy = ref(false)
@@ -179,7 +188,28 @@ watch([page, selected], async () => {
   if (bounds.top < viewport.top) list.scrollTop += bounds.top - viewport.top
   else if (bounds.bottom > viewport.bottom) list.scrollTop += bounds.bottom - viewport.bottom
 })
-onBeforeRouteLeave(() => !saving.value && !batchBusy.value && !deleting.value && confirmDiscard())
+onBeforeRouteLeave(() => !saving.value && !assetBusy.value && !batchBusy.value && !deleting.value && confirmDiscard())
+onBeforeRouteUpdate((to, from) => to.query.book === from.query.book || (!deleteBlocked.value && confirmDiscard()))
+watch(bookId, async id => {
+  detailRequest++
+  inventoryRequest++
+  book.value = undefined
+  detail.value = undefined
+  draft.value = undefined
+  selected.value = ''
+  error.value = ''
+  if (id) {
+    deleteFeedback.value = ''
+    loading.value = true
+    try {
+      await openBook(id)
+    } finally {
+      loading.value = false
+    }
+  }
+  await nextTick()
+  if (!disposed && bookId.value === id) pageHeading.value?.focus()
+})
 onMounted(async () => {
   await refresh()
   if (!disposed) void pollBatches()
@@ -190,7 +220,12 @@ onBeforeUnmount(() => {
 })
 
 function confirmDiscard() {
-  return !dirty.value || window.confirm('当前镜头有未保存的更改，是否放弃？')
+  return !dirty.value || confirmAction({
+    title: '有未保存的镜头修改',
+    description: '继续会丢弃当前镜头的修改。',
+    confirmText: '放弃修改并继续',
+    tone: 'warning',
+  })
 }
 
 function time(ms: number) {
@@ -203,8 +238,7 @@ async function refresh() {
   error.value = ''
   try {
     books.value = await listBooks()
-    const id = books.value.find(item => item.id === route.query.book)?.id || books.value[0]?.id
-    if (id) await openBook(id)
+    if (!disposed && bookId.value) await openBook(bookId.value)
   } catch (reason) {
     error.value = (reason as Error).message
   } finally {
@@ -214,13 +248,13 @@ async function refresh() {
 
 async function openBook(id: string) {
   error.value = ''
+  if (!books.value.some(item => item.id === id)) {
+    error.value = '找不到此分镜文档。请返回列表选择文档。'
+    return
+  }
   try {
     const [data, inventory] = await Promise.all([getBook(id), listBookAssets(id)])
-    detailRequest++
-    detail.value = undefined
-    draft.value = undefined
-    selected.value = ''
-    fetchingShot.value = false
+    if (disposed) return
     book.value = data
     assets.value = inventory
     assetId.value = orderedAssets.value[0]?.asset_id || ''
@@ -240,24 +274,10 @@ async function openBook(id: string) {
     source.value = ''
     issueFilter.value = false
     page.value = 1
-    await router.replace({ query: { book: id } })
     await openShot(data.shots[0]?.shot_id || '', true)
   } catch (reason) {
     error.value = (reason as Error).message
   }
-}
-
-async function pickBook(event: Event) {
-  const control = event.target as HTMLSelectElement
-  const id = control.value
-  if (deleting.value || saving.value || assetBusy.value || batchBusy.value || !confirmDiscard()) {
-    control.value = book.value?.book.id || ''
-    return
-  }
-  loading.value = true
-  await openBook(id)
-  control.value = book.value?.book.id || ''
-  loading.value = false
 }
 
 async function setView(next: typeof view.value) {
@@ -421,7 +441,10 @@ async function openShot(id: string, discard = false) {
     revealShotHeading()
     return
   }
-  if (!book.value || !id || saving.value || assetBusy.value || (!discard && (deleting.value || !confirmDiscard()))) return
+  const currentBook = book.value
+  if (!currentBook || !id || saving.value || assetBusy.value || (!discard && deleting.value)) return
+  if (!discard && !await confirmDiscard()) return
+  if (currentBook !== book.value) return
   if (!discard) view.value = 'shots'
   if (!filtered.value.some(shot => shot.shot_id === id)) resetFilters()
   const index = filtered.value.findIndex(shot => shot.shot_id === id)
@@ -496,11 +519,19 @@ async function remove(shotId?: string) {
     ? `删除镜头“${shotId}”及其生成记录？其余镜头保留原时间。`
     : `删除分镜文档“${current.book.project_title}”及其镜头、参考资产和生成记录？`
   const unsaved = dirty.value ? '未保存的修改也将丢失。' : ''
-  if (!window.confirm(`${message}\n\n删除后无法撤销。本地文件会保留。${unsaved}`)) return
+  const confirmed = await confirmAction({
+    title: shotId ? '删除镜头' : '删除分镜文档',
+    description: message,
+    detail: `删除后无法撤销。本地文件会保留。${unsaved}`,
+    confirmText: shotId ? '删除镜头' : '删除分镜文档',
+    tone: 'danger',
+  })
+  if (!confirmed || current !== book.value || deleteBlocked.value) return
 
   deleting.value = true
   deleteFeedback.value = ''
   error.value = ''
+  let removedBook = false
   try {
     const id = current.book.id
     const removeContent = (terminateTasks = false) => shotId
@@ -512,7 +543,14 @@ async function remove(shotId?: string) {
     } catch (reason) {
       if (!(reason instanceof ApiError) || reason.code !== 'SHOT_DELETE_REQUIRES_TERMINATION') throw reason
       const batchNotice = shotId ? '包含此镜头的批次也会终止。' : ''
-      if (!window.confirm(`要终止关联任务并继续删除吗？${batchNotice}\n\n如果无法确认云端任务已停止，删除仍会完成，并提示你在 ComfyUI 中核对。`)) return
+      const terminate = await confirmAction({
+        title: '终止关联任务并删除',
+        description: '该内容仍有关联的生成任务。' + batchNotice,
+        detail: '如果无法确认云端任务已停止，页面会提示你在 ComfyUI 中核对。',
+        confirmText: '终止任务并删除',
+        tone: 'danger',
+      })
+      if (!terminate) return
       result = await removeContent(true)
     }
     if (shotId) {
@@ -534,9 +572,7 @@ async function remove(shotId?: string) {
       detail.value = undefined
       draft.value = undefined
       selected.value = ''
-      view.value = 'shots'
-      await router.replace({ query: {} })
-      if (books.value.length) await openBook(books.value[0].id)
+      removedBook = true
     }
     deleteFeedback.value = shotId ? `已删除镜头 ${shotId}` : '已删除分镜文档'
     if (result.unconfirmed_remote) {
@@ -547,46 +583,69 @@ async function remove(shotId?: string) {
   } finally {
     deleting.value = false
   }
+  if (removedBook) await router.replace({ query: {} })
 }
 </script>
 
 <template>
   <div class="shot-workspace">
-    <header class="heading page-heading">
-      <div><h1>分镜管理</h1><p>编辑镜头提示词、管理参考图并跟踪云端生成。</p></div>
-      <RouterLink class="shot-primary" :to="{ path: '/shot-books/import', query: route.query }">
+    <RouterLink v-if="bookId" class="book-back" :to="{ path: '/shot-books' }">
+      <ChevronLeft :size="17" /> 返回分镜文档列表
+    </RouterLink>
+    <header class="heading page-heading taf-view-heading">
+      <div>
+        <h1 ref="pageHeading" tabindex="-1">{{ book?.book.project_title || (bookId ? '分镜文档' : '分镜管理') }}</h1>
+        <p v-if="!bookId">导入分镜工作簿，逐镜编辑提示词并生成素材。</p>
+        <p v-if="book" class="book-meta">
+          <span>{{ book.book.workbook_name }}</span>
+          <span v-if="book.book.source_name">{{ book.book.source_name }}</span>
+          <span v-if="book.book.aspect_ratio">{{ book.book.aspect_ratio }}</span>
+          <span>{{ book.shots.length }} 镜</span>
+        </p>
+      </div>
+      <RouterLink v-if="!bookId" class="shot-primary" :to="{ path: '/shot-books/import' }">
         <Plus :size="17" /> 导入分镜
       </RouterLink>
+      <details v-if="book" class="document-actions">
+        <summary>文档操作</summary>
+        <button type="button" class="shot-danger" :disabled="deleteBlocked" @click="remove()">删除分镜文档</button>
+      </details>
     </header>
     <p v-if="loading" class="notice" role="status">正在读取分镜…</p>
     <p v-if="deleting || deleteFeedback" class="notice" role="status">{{ deleting ? '正在删除…' : deleteFeedback }}</p>
     <p v-if="error" role="alert" class="shot-error">{{ error }}</p>
     <button v-if="error && !book && !loading" @click="refresh">重新读取</button>
-    <section v-if="!loading && !error && !books.length" class="panel empty-library">
+    <section v-if="!bookId && !loading && !error && !books.length" class="panel empty-library">
       <FileSpreadsheet :size="32" />
       <h2>还没有分镜文档</h2>
       <p>导入 Excel 工作簿后，即可逐镜编辑提示词和生成素材。</p>
-      <RouterLink class="shot-primary" to="/shot-books/import"><Plus :size="17" /> 导入 Excel 分镜</RouterLink>
     </section>
 
-    <section v-if="books.length" class="panel book-header" aria-label="分镜文档">
+    <section v-if="!bookId && books.length" class="panel book-library" aria-labelledby="book-library-title">
       <div class="heading">
-        <label class="book-switch"><span>分镜文档</span>
-          <select :value="book?.book.id || ''" :disabled="deleting || loading || saving || assetBusy || batchBusy" @change="pickBook">
-            <option v-if="!book" value="" disabled>选择分镜文档</option>
-            <option v-for="item in books" :key="item.id" :value="item.id">{{ item.project_title }} · {{ item.workbook_name }}</option>
-          </select>
+        <h2 id="book-library-title">分镜文档 <small>{{ matchingBooks.length }} / {{ books.length }}</small></h2>
+        <label class="book-search">
+          <Search :size="16" aria-hidden="true" />
+          <input v-model="bookQuery" type="search" aria-label="搜索分镜文档" placeholder="搜索标题、文件名或来源">
         </label>
-        <details v-if="book" class="document-actions">
-          <summary>文档操作</summary>
-          <button type="button" class="shot-danger" :disabled="deleteBlocked" @click="remove()">删除分镜文档</button>
-        </details>
       </div>
-      <div v-if="book" class="book-meta">
-        <span v-if="book.book.source_name">{{ book.book.source_name }}</span>
-        <span v-if="book.book.aspect_ratio">{{ book.book.aspect_ratio }}</span>
-        <span>{{ book.shots.length }} 镜</span>
-      </div>
+      <ul v-if="matchingBooks.length" class="book-list">
+        <li v-for="item in matchingBooks" :key="item.id">
+          <RouterLink class="book-row" :to="{ path: '/shot-books', query: { book: item.id } }">
+            <FileSpreadsheet class="book-icon" :size="20" aria-hidden="true" />
+            <span class="book-row-text">
+              <strong>{{ item.project_title }}</strong>
+              <small class="book-meta">
+                <span>{{ item.workbook_name }}</span>
+                <span v-if="item.source_name">{{ item.source_name }}</span>
+                <span v-if="item.aspect_ratio">{{ item.aspect_ratio }}</span>
+              </small>
+            </span>
+            <ChevronRight class="book-chevron" :size="18" aria-hidden="true" />
+          </RouterLink>
+        </li>
+      </ul>
+      <p v-else class="empty" role="status">没有匹配的分镜文档。</p>
     </section>
 
     <nav v-if="book" class="workspace-nav" aria-label="分镜工作区">
@@ -896,6 +955,7 @@ async function remove(shotId?: string) {
 .heading, .links, .book-meta, .save-bar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .heading { justify-content: space-between; }
 .page-heading { margin-bottom: 18px; }
+.page-heading > div { flex: 1 1 260px; min-width: 0; overflow-wrap: anywhere; }
 .page-heading h1 { margin: 0 0 5px; font-size: 28px; }
 h2 { margin: 0; font-size: 18px; }
 h3 { font-size: 14px; }
@@ -903,11 +963,21 @@ p { line-height: 1.6; }
 .page-heading p, .muted, small, .book-meta { color: var(--ink-soft); }
 .page-heading p { margin: 0; }
 .panel { min-width: 0; padding: 18px; background: var(--surface); border: 1px solid var(--line); border-radius: 13px; box-shadow: var(--shadow-card); }
-.book-header { margin-bottom: 12px; padding-top: 12px; padding-bottom: 12px; }
-.book-switch { display: grid; gap: 5px; min-width: 0; flex: 1 1 240px; max-width: 640px; }
-.book-switch span, .editor, .batch-controls label, .batch-history { font-weight: 600; }
-.book-meta { margin-top: 9px; font-size: 12px; }
-.book-meta > span + span::before { content: '·'; margin-right: 10px; color: var(--ink-soft); }
+.editor, .batch-controls label, .batch-history { font-weight: 600; }
+.book-back { display: inline-flex; align-items: center; gap: 4px; margin-bottom: 12px; color: var(--primary); text-decoration: none; }
+.book-back:hover { text-decoration: underline; }
+.book-meta { gap: 4px 12px; font-size: 12px; }
+.book-library h2 small { margin-left: 5px; font-weight: 400; }
+.book-search { display: flex; position: relative; align-items: center; flex: 0 1 280px; }
+.book-search svg { position: absolute; left: 10px; color: var(--ink-soft); pointer-events: none; }
+.book-search input[type=search] { padding-left: 33px; }
+.book-list { list-style: none; padding: 0; margin: 12px 0 0; }
+.book-list li { border-top: 1px solid var(--line); }
+.book-row { display: flex; align-items: center; gap: 12px; padding: 12px 8px; border-radius: 8px; color: var(--ink); text-decoration: none; }
+.book-row:hover { background: var(--surface-soft); }
+.book-row-text { display: grid; gap: 4px; flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.book-icon, .book-chevron { flex: none; color: var(--ink-soft); }
+.book-icon { color: var(--primary); }
 button, .shot-primary, summary { cursor: pointer; }
 button, .shot-primary { display: inline-flex; justify-content: center; align-items: center; gap: 6px; min-height: 36px; padding: 6px 11px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); color: inherit; }
 button:hover:not(:disabled) { background: var(--surface-soft); border-color: var(--line-strong); }

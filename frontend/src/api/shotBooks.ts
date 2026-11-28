@@ -1,4 +1,4 @@
-import { apiClient, unwrap } from './client'
+import { API_BASE_URL, apiClient, unwrap } from './client'
 
 export interface ShotBook {
   id: string
@@ -68,3 +68,46 @@ export const getBook = async (id: string) => unwrap<BookDetails>(await apiClient
 export const getShot = async (id: string, shot: string) => unwrap<ShotDetails>(await apiClient.get(shotPath(id, shot)))
 export const saveShot = async (id: string, shot: string, fields: ShotFields) =>
   unwrap<Shot>(await apiClient.put(shotPath(id, shot), fields))
+
+export interface ShotImageJob {
+  id: string
+  port: number
+  status: string
+  error: string
+  prompt_id: string
+  created_at: string
+  images: { filename: string; width: number; height: number; sha256: string }[]
+}
+
+interface ShotImageRequest {
+  port: number
+  request_id: string
+  workflow?: string
+  positive_node?: string
+  negative_node?: string
+  output_node?: string
+}
+
+const imageJobs = (book: string, shot: string) => `${shotPath(book, shot)}/image-jobs`
+export interface ShotImageConnection {
+  port: number
+  ssh_host: string
+  ssh_user: string
+  ssh_port: number
+  remote_port: number
+  ssh_auth: 'key' | 'password'
+}
+export const listShotImageConnections = async () =>
+  unwrap<ShotImageConnection[]>(await apiClient.get('/shot-image-connections'))
+export const checkShotImageConnection = async (connection: ShotImageConnection, token: string, password: string) =>
+  unwrap<{ devices: string[] }>(await apiClient.post('/shot-image-connections/check', {
+    ...connection, token: token || undefined, ssh_password: password || undefined,
+  }, { timeout: 60000 }))
+export const listShotImageJobs = async (book: string, shot: string) =>
+  unwrap<ShotImageJob[]>(await apiClient.get(imageJobs(book, shot)))
+export const createShotImageJob = async (book: string, shot: string, input: ShotImageRequest) =>
+  unwrap<ShotImageJob>(await apiClient.post(imageJobs(book, shot), input))
+export const updateShotImageJob = async (book: string, shot: string, id: string, action: 'resume' | 'resolve-unknown') =>
+  unwrap<ShotImageJob>(await apiClient.post(`${imageJobs(book, shot)}/${encodeURIComponent(id)}/${action}`))
+export const shotImageUrl = (book: string, shot: string, id: string, filename: string) =>
+  `${API_BASE_URL}${imageJobs(book, shot)}/${encodeURIComponent(id)}/images/${encodeURIComponent(filename)}`

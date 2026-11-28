@@ -1,15 +1,15 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, ref, watch } from 'vue'
 import { onBeforeRouteLeave, useRoute, useRouter } from 'vue-router'
 import ShotCloudTest from '../components/common/ShotCloudTest.vue'
 import { getBook, getShot, listBooks, saveShot, type BookDetails, type ShotBook, type ShotDetails, type ShotFields } from '../api/shotBooks'
 
 const sources = { generate_image: '生成图片', source_asset: '外部素材', reuse_shot: '复用镜头' }
-const fields: { key: keyof ShotFields; label: string; rows: number }[] = [
+const fields: { key: keyof ShotFields; label: string; rows: number; empty?: string }[] = [
+  { key: 'image_prompt', label: '图片生成提示词', rows: 5, empty: '此镜头未填写图片生成提示词' },
+  { key: 'motion_prompt', label: '视频生成提示词', rows: 5, empty: '此镜头未填写视频生成提示词' },
+  { key: 'negative_prompt', label: '图片负向提示词', rows: 2, empty: '此镜头未填写图片负向提示词' },
   { key: 'visual_description', label: '画面描述', rows: 3 },
-  { key: 'image_prompt', label: '正向提示词', rows: 4 },
-  { key: 'negative_prompt', label: '负向提示词', rows: 2 },
-  { key: 'motion_prompt', label: '运动提示词', rows: 2 },
   { key: 'review_note', label: '审核备注', rows: 3 },
 ]
 const route = useRoute()
@@ -18,6 +18,7 @@ const books = ref<ShotBook[]>([])
 const book = ref<BookDetails>()
 const detail = ref<ShotDetails>()
 const draft = ref<ShotFields>()
+const shotHeading = ref<HTMLElement>()
 const query = ref('')
 const source = ref('')
 const selected = ref('')
@@ -112,6 +113,15 @@ async function openShot(id: string, discard = false) {
     if (request !== detailRequest) return
     detail.value = data
     draft.value = { ...data.shot }
+    if (!discard) {
+      await nextTick()
+      if (request !== detailRequest) return
+      const heading = shotHeading.value
+      const bounds = heading?.getBoundingClientRect()
+      if (bounds && (bounds.top < 0 || bounds.bottom > window.innerHeight)) {
+        heading?.scrollIntoView({ block: 'start' })
+      }
+    }
   } catch (reason) {
     if (request === detailRequest) error.value = (reason as Error).message
   } finally {
@@ -194,11 +204,20 @@ async function save() {
         <p v-if="fetchingShot" role="status">正在读取镜头…</p>
         <template v-if="detail && draft">
           <div class="heading">
-            <h2>{{ detail.shot.shot_id }}</h2>
+            <h2 ref="shotHeading">{{ detail.shot.shot_id }}</h2>
             <span>{{ sources[detail.shot.visual_source] }}</span>
           </div>
           <p>{{ time(detail.shot.start_ms) }} – {{ time(detail.shot.end_ms) }} · {{ detail.shot.duration_ms / 1000 }} 秒</p>
           <button v-if="detail.shot.reuse_shot_id" :disabled="saving || loading" @click="openShot(detail.shot.reuse_shot_id)">打开复用镜头 {{ detail.shot.reuse_shot_id }}</button>
+          <form @submit.prevent="save">
+            <label v-for="field in fields" :key="field.key" class="editor">
+              {{ field.label }}
+              <textarea v-model="draft[field.key]" :rows="field.rows" :placeholder="field.empty"
+                maxlength="32767" :disabled="saving" />
+            </label>
+            <button class="shot-primary" :disabled="!dirty || saving || loading">{{ saving ? '保存中…' : '保存更改' }}</button>
+            <span v-if="feedback && !dirty" class="feedback" role="status">{{ feedback }}</span>
+          </form>
           <details>
             <summary>关联字幕（{{ detail.cues.length }}）</summary>
             <ul class="issue-list"><li v-for="cue in detail.cues" :key="cue.cue_id">{{ time(cue.start_ms) }} · {{ cue.text_original }}</li></ul>
@@ -214,18 +233,10 @@ async function save() {
             <summary>审核提醒（{{ shotIssues.length }}）</summary>
             <ul><li v-for="issue in shotIssues" :key="issue.issue_order">{{ issue.detail }}</li></ul>
           </details>
-          <form @submit.prevent="save">
-            <label v-for="field in fields" :key="field.key" class="editor">
-              {{ field.label }}
-              <textarea v-model="draft[field.key]" :rows="field.rows" maxlength="32767" :disabled="saving" />
-            </label>
-            <button class="shot-primary" :disabled="!dirty || saving || loading">{{ saving ? '保存中…' : '保存更改' }}</button>
-            <span v-if="feedback && !dirty" class="feedback" role="status">{{ feedback }}</span>
-          </form>
         </template>
-        <ShotCloudTest v-show="detail?.shot.visual_source === 'generate_image'"
-          :book="book.book" :shot-id="selected" :prompt="draft?.image_prompt || ''"
-          :negative="draft?.negative_prompt || ''" :reference-count="detail?.references.length || 0" />
+        <ShotCloudTest v-if="detail?.shot.shot_id === selected && detail.shot.visual_source === 'generate_image'"
+          :key="`${book.book.id}/${selected}`" :book-id="book.book.id" :shot-id="selected"
+          :disabled="dirty || saving || loading" :reference-count="detail.references.length" />
       </section>
     </div>
   </div>
@@ -235,6 +246,7 @@ async function save() {
 .shot-workspace{padding:28px;max-width:1500px;margin:auto}
 .heading,.pagination,.shot-row>span:first-child{display:flex;justify-content:space-between;align-items:center;gap:12px}
 .heading h1{margin:0 0 14px}.heading h2{margin:0;font-size:22px}
+.details-panel h2{scroll-margin-top:16px}
 .panel{background:#fff;border:1px solid #e1e6ed;border-radius:12px;padding:16px;min-width:0}
 .book-header{margin:12px 0}.book-header label{display:flex;align-items:center;gap:10px}
 .book-header select{max-width:90%}.book-header p{margin:10px 0;color:#526078}
@@ -246,10 +258,12 @@ select,.filters input,textarea{color:inherit;border:1px solid #cdd5e1;border-rad
 .shot-row small{color:#526078}.shot-row span{overflow-wrap:anywhere}
 .pagination{margin-top:12px}.pagination button,.details-panel button:not(.shot-primary){cursor:pointer}
 .editor{display:grid;gap:5px;margin-top:12px}.editor textarea{width:100%;box-sizing:border-box;resize:vertical}
+.editor textarea[placeholder]{field-sizing:content;min-height:4.5em}
 .details-panel{overflow-wrap:anywhere}.details-panel details{margin:8px 0}.issue-list{max-height:240px;overflow:auto}
 summary{cursor:pointer}.details-panel form>.shot-primary{margin-top:12px}
 .shot-primary,:deep(.shot-primary){display:inline-block;background:#2448ba;color:#fff;border:0;border-radius:7px;padding:9px 15px;text-decoration:none;cursor:pointer}
 .shot-primary:disabled,:deep(.shot-primary:disabled){opacity:.5;cursor:default}
 .shot-error,:deep(.shot-error){color:#a42335}.feedback{margin-left:10px;color:#21643c}.empty{padding:12px}
 @media(max-width:920px){.workspace-grid{grid-template-columns:1fr}.shot-workspace{padding:16px}}
+@media(min-width:921px){.shot-list{position:sticky;top:16px;max-height:calc(100vh - 32px);overflow:auto}}
 </style>

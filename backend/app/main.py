@@ -13,6 +13,7 @@ from app.api import (
     providers,
     settings,
     shot_books,
+    shot_images,
     standard_prompts,
     video_plans,
     voices,
@@ -20,8 +21,9 @@ from app.api import (
     visual_styles,
 )
 from app.database import create_db_and_tables, engine
+from app.integrations.ssh_tunnel import tunnels
 from app.integrations.image_generation.seedream import bind_builtin_provider_runtimes
-from app.services import compute_power_scheduler
+from app.services import compute_power_scheduler, shot_image_queue
 from app.services.narration import voice_generation_queue, voice_profile_service
 from app.services.settings import system_settings_service
 from app.services.settings import cleanup_service
@@ -43,12 +45,15 @@ async def lifespan(_app: FastAPI):
     style_test_queue.recover_and_start_worker()
     cleanup_stop, cleanup_thread = cleanup_service.start_worker()
     compute_stop, compute_thread = compute_power_scheduler.start_worker(compute.execute_schedule)
+    image_stop, image_thread = shot_image_queue.start_worker()
     try:
         yield
     finally:
         cleanup_stop.set()
         compute_stop.set()
-        await asyncio.gather(asyncio.to_thread(cleanup_thread.join), asyncio.to_thread(compute_thread.join))
+        image_stop.set()
+        await asyncio.gather(*(asyncio.to_thread(thread.join) for thread in (cleanup_thread, compute_thread, image_thread)))
+        await asyncio.to_thread(tunnels.stop)
 
 
 app = FastAPI(title="TubeAiFolw Engine", version="0.2.0", lifespan=lifespan)
@@ -125,5 +130,6 @@ app.include_router(voices.router, prefix="/api")
 app.include_router(voice_generation.router, prefix="/api")
 app.include_router(video_plans.router, prefix="/api")
 app.include_router(shot_books.router, prefix="/api")
+app.include_router(shot_images.router, prefix="/api")
 app.include_router(standard_prompts.router, prefix="/api")
 app.include_router(visual_styles.router, prefix="/api")

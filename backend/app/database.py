@@ -12,7 +12,7 @@ from sqlmodel import Session, SQLModel, create_engine
 from app.config import DATABASE_PATH
 
 
-LATEST_SCHEMA_VERSION = 31
+LATEST_SCHEMA_VERSION = 33
 logger = logging.getLogger(__name__)
 
 
@@ -759,6 +759,8 @@ def _apply_migrations() -> None:
         """,
     ]
     migrations[31] = []
+    migrations[32] = []
+    migrations[33] = []
     with engine.begin() as connection:
         connection.exec_driver_sql(
             "CREATE TABLE IF NOT EXISTS schema_migrations "
@@ -788,6 +790,18 @@ def _apply_migrations() -> None:
 
                 for model in BOOK_TABLES:
                     model.__table__.create(connection, checkfirst=True)
+            if version == 32:
+                from app.models.shot_image import ShotImageConnection, ShotImageJob
+
+                for model in (ShotImageConnection, ShotImageJob):
+                    model.__table__.create(connection, checkfirst=True)
+            if version == 33:
+                columns = connection.exec_driver_sql("PRAGMA table_info(shot_image_connections)").fetchall()
+                if not any(column[1] == "ssh_password_credential_id" for column in columns):
+                    connection.exec_driver_sql(
+                        "ALTER TABLE shot_image_connections ADD COLUMN "
+                        "ssh_password_credential_id VARCHAR NOT NULL DEFAULT ''"
+                    )
             connection.exec_driver_sql(
                 "INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)",
                 (version, utc_now_iso()),

@@ -12,8 +12,9 @@ from time import monotonic
 
 import httpx
 from PIL import Image
-from sqlalchemy import update
+from sqlalchemy import func, update
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import aliased
 from sqlmodel import Session, select
 
 from app.database import engine
@@ -29,6 +30,13 @@ from app.shared.time import utc_now_iso
 
 logger = logging.getLogger(__name__)
 REMOTE_DEADLINE = 30 * 60
+IMAGE_POLL_SECONDS = 0.5
+VIDEO_POLL_SECONDS = 1.5
+REMOTE_RETRY_SECONDS = 8
+MAX_BATCH_REMOTE = 2
+MAX_BATCH_INFLIGHT = 3
+REMOTE_STATUSES = ("submitting", "remote", "waiting_remote", "submission_unknown")
+ARCHIVE_STATUSES = ("downloading", "waiting_download")
 FORMATS = {"PNG": "png", "JPEG": "jpg", "WEBP": "webp"}
 
 
@@ -149,6 +157,34 @@ def _upload_video_source(session: Session, http: httpx.Client, job: ShotImageJob
     workflow[spec["input_node"]]["inputs"]["image"] = comfyui.upload_reference(http, filename, data)
 
 
+def _can_start_job():
+    return ShotImageJob.batch_id.is_(None) | select(ShotMediaBatch.id).where(
+        ShotMediaBatch.id == ShotImageJob.batch_id,
+        ShotMediaBatch.status.in_(("images", "videos")),
+        ShotMediaBatch.paused.is_(False),
+    ).exists()
+
+
+def _has_dispatch_capacity():
+    active = aliased(ShotImageJob)
+    on_port = active.port == ShotImageJob.port
+    remote = select(func.count()).select_from(active).where(
+        on_port, active.status.in_(REMOTE_STATUSES),
+    ).scalar_subquery()
+    inflight = select(func.count()).select_from(active).where(
+        on_port, active.status.in_(REMOTE_STATUSES + ARCHIVE_STATUSES),
+        active.batch_id == ShotImageJob.batch_id,
+    ).scalar_subquery()
+    blocked = select(active.id).where(on_port, (
+        active.status.in_(("waiting_remote", "submission_unknown", "submitting"))
+        | (active.status == "remote") & active.batch_id.is_distinct_from(ShotImageJob.batch_id)
+        | (active.status == "waiting_download") & (active.batch_id == ShotImageJob.batch_id)
+    )).exists()
+    return ((ShotImageJob.batch_id.is_(None) & (remote == 0))
+            | (ShotImageJob.batch_id.is_not(None) & (remote < MAX_BATCH_REMOTE)
+               & (inflight < MAX_BATCH_INFLIGHT) & ~blocked))
+
+
 def _dispatch(session: Session, job: ShotImageJob) -> None:
     job_id, port = job.id, job.port
     started_at = job.started_at or time.time()
@@ -165,6 +201,7 @@ def _dispatch(session: Session, job: ShotImageJob) -> None:
             try:
                 claim = session.exec(update(ShotImageJob).where(
                     ShotImageJob.id == job.id, ShotImageJob.status == "pending",
+                    _can_start_job(), _has_dispatch_capacity(),
                 ).values(status="submitting", started_at=started_at))
                 session.commit()
             except IntegrityError:
@@ -188,9 +225,12 @@ def _dispatch(session: Session, job: ShotImageJob) -> None:
         status, error = "failed", "无法通过 SSH 隧道访问 ComfyUI，请检查转发与服务状态。"
     else:
         return
-    session.exec(update(ShotImageJob).where(
-        ShotImageJob.id == job_id, ShotImageJob.status == prior_status,
-    ).values(status=status, error=error, started_at=started_at, finished_at=time.time() if status == "failed" else 0))
+    failure = update(ShotImageJob).where(ShotImageJob.id == job_id, ShotImageJob.status == prior_status)
+    if prior_status == "pending":
+        failure = failure.where(_can_start_job(), _has_dispatch_capacity())
+    session.exec(failure.values(
+        status=status, error=error, started_at=started_at, finished_at=time.time() if status == "failed" else 0,
+    ))
     session.commit()
 
 
@@ -236,7 +276,8 @@ def _poll(session: Session, job: ShotImageJob) -> None:
         job.status = "waiting_remote"
         job.error = "云端结果暂未确认。恢复后会继续查询原任务。"
     else:
-        job.next_check = time.time() + (8 if job.error else 3)
+        interval = VIDEO_POLL_SECONDS if job.media_kind == "video" else IMAGE_POLL_SECONDS
+        job.next_check = time.time() + (REMOTE_RETRY_SECONDS if job.error else interval)
 
 
 def _download(session: Session, job: ShotImageJob) -> bool:
@@ -371,6 +412,8 @@ def _advance_batches(session: Session) -> tuple[set[int], set[str]]:
     batches = session.exec(select(ShotMediaBatch).where(ShotMediaBatch.status.in_(("images", "videos")))).all()
     for batch in batches:
         reserved_ports.add(batch.port)
+        if batch.paused:
+            continue
         items = json.loads(batch.items_json)
         key = "image_id" if batch.status == "images" else "video_id"
         jobs = session.exec(select(ShotImageJob.id, ShotImageJob.status, ShotImageJob.asset_id)
@@ -378,20 +421,23 @@ def _advance_batches(session: Session) -> tuple[set[int], set[str]]:
                             .order_by(ShotImageJob.created_at, ShotImageJob.id)).all()
         if batch.status == "images":
             # Reference jobs share the built-in model even when the shot workflow is custom.
-            reference = next((row for row in jobs if row.asset_id is not None and row.status != "succeeded"), None)
-            if reference:
-                job = session.get(ShotImageJob, reference.id)
-                label = f"参考资产 {reference.asset_id}"
-                if job.status in ("failed", "closed"):
-                    _fail_batch(session, batch, label, job.error)
-                else:
-                    batch.error = f"{label}：{job.error}" if job.error else ""
-                    runnable_ids.add(job.id)
+            references = [row for row in jobs if row.asset_id is not None and row.status != "succeeded"]
+            if references:
+                failed = next((row for row in references if row.status in ("failed", "closed")), None)
+                if failed:
+                    _fail_batch(session, batch, f"参考资产 {failed.asset_id}",
+                                session.get(ShotImageJob, failed.id).error)
+                    continue
+                first = session.get(ShotImageJob, references[0].id)
+                batch.error = f"参考资产 {first.asset_id}：{first.error}" if first.error else ""
+                pending = next((row for row in references if row.status == "pending"), None)
+                if pending:
+                    runnable_ids.add(pending.id)
                 continue
             batch.error = ""
         statuses = {row.id: row.status for row in jobs}
-        current = next((item for item in items if statuses.get(item[key]) != "succeeded"), None)
-        if current is None:
+        unfinished = [item for item in items if statuses.get(item[key]) != "succeeded"]
+        if not unfinished:
             if batch.status == "images":
                 for item in items:
                     image = session.get(ShotImageJob, item["image_id"])
@@ -404,57 +450,73 @@ def _advance_batches(session: Session) -> tuple[set[int], set[str]]:
             else:
                 batch.status = "merge_pending"
             continue
-        job = session.get(ShotImageJob, current[key])
-        if job is None or job.status in ("failed", "closed"):
+        failed = next((item for item in unfinished if statuses.get(item[key]) in (None, "failed", "closed")), None)
+        if failed:
             phase = "图片" if key == "image_id" else "视频"
-            _fail_batch(session, batch, f"{current['shot_id']} · {phase}生成", job.error if job else "")
+            job = session.get(ShotImageJob, failed[key])
+            _fail_batch(session, batch, f"{failed['shot_id']} · {phase}生成", job.error if job else "")
             continue
-        runnable_ids.add(job.id)
+        pending = next((item for item in unfinished if statuses[item[key]] in ("pending", "waiting_references")), None)
+        if pending:
+            runnable_ids.add(pending[key])
     session.commit()
     return reserved_ports, runnable_ids
 
 
-def process_next(session: Session) -> bool:
+def process_next(session: Session, archive_ready: Event | None = None) -> bool:
     now = time.time()
     job = session.exec(select(ShotImageJob).where(
-        ShotImageJob.status.in_(("remote", "downloading")), ShotImageJob.next_check <= now,
+        ShotImageJob.status == "remote", ShotImageJob.next_check <= now,
     ).order_by(ShotImageJob.next_check, ShotImageJob.created_at)).first()
     if job is None:
         reserved_ports, runnable_ids = _advance_batches(session)
-        allowed = (ShotImageJob.port.not_in(reserved_ports)) | ShotImageJob.id.in_(runnable_ids)
+        allowed = (
+            ShotImageJob.batch_id.is_(None) & ShotImageJob.port.not_in(reserved_ports)
+        ) | ShotImageJob.id.in_(runnable_ids)
         job = session.exec(select(ShotImageJob).where(
             ShotImageJob.status == "waiting_references", ShotImageJob.next_check <= now, allowed,
         ).order_by(ShotImageJob.next_check, ShotImageJob.created_at)).first()
     if job is None:
-        busy_ports = select(ShotImageJob.port).where(
-            ShotImageJob.status.in_(("submitting", "remote", "waiting_remote", "submission_unknown")),
-        )
         job = session.exec(select(ShotImageJob).where(
-            ShotImageJob.status == "pending", ShotImageJob.port.not_in(busy_ports), allowed,
+            ShotImageJob.status == "pending", allowed, _has_dispatch_capacity(),
         ).order_by(ShotImageJob.created_at)).first()
     if job is None:
         return False
     if job.status == "pending":
         _dispatch(session, job)
         return True
-    job_id, status = job.id, job.status
-    if status == "downloading":
-        try:
-            locked = _download(session, job)
-        except process_runner.TaskCancelledError:
-            session.rollback()
-            return True
-    else:
-        locked = False
-        (_poll if status == "remote" else _prepare_references)(session, job)
-    if not locked and not _job_is_current(session, job_id, status):
+    status = job.status
+    (_poll if status == "remote" else _prepare_references)(session, job)
+    ready = job.status == "downloading"
+    _finish_iteration(session, job, status)
+    if ready and archive_ready is not None:
+        archive_ready.set()
+    return True
+
+
+def process_archive(session: Session) -> bool:
+    job = session.exec(select(ShotImageJob).where(
+        ShotImageJob.status == "downloading",
+    ).order_by(ShotImageJob.started_at, ShotImageJob.created_at, ShotImageJob.id)).first()
+    if job is None:
+        return False
+    try:
+        locked = _download(session, job)
+    except process_runner.TaskCancelledError:
         session.rollback()
         return True
+    _finish_iteration(session, job, "downloading", locked=locked)
+    return True
+
+
+def _finish_iteration(session: Session, job: ShotImageJob, status: str, *, locked: bool = False) -> None:
+    if not locked and not _job_is_current(session, job.id, status):
+        session.rollback()
+        return
     if job.status in ("succeeded", "failed"):
         job.finished_at = time.time()
     session.add(job)
     session.commit()
-    return True
 
 
 def batch_video_path(batch: ShotMediaBatch) -> Path:
@@ -501,8 +563,9 @@ def merge_process_id(batch_id: str) -> str:
 
 def _process_merge(session: Session) -> bool:
     session.connection().exec_driver_sql("BEGIN IMMEDIATE")
-    batch = session.exec(select(ShotMediaBatch).where(ShotMediaBatch.status.in_(("merge_pending", "merging")))
-                         .order_by(ShotMediaBatch.created_at)).first()
+    batch = session.exec(select(ShotMediaBatch).where(
+        ShotMediaBatch.status.in_(("merge_pending", "merging")), ShotMediaBatch.paused.is_(False),
+    ).order_by(ShotMediaBatch.created_at)).first()
     if batch is None:
         session.rollback()
         return False
@@ -558,21 +621,48 @@ def start_merge_worker() -> tuple[Event, Thread]:
 
 def start_worker() -> tuple[Event, Thread]:
     stop = Event()
+    archive_ready = Event()
+    scheduler_ready = Event()
     with Session(engine) as session:
         session.exec(update(ShotImageJob).where(ShotImageJob.status == "submitting").values(
             status="submission_unknown", error="应用在提交期间退出，请先核对云端队列。",
         ))
         session.commit()
 
-    def run() -> None:
+    def archive() -> None:
         while not stop.is_set():
+            archive_ready.clear()
             try:
                 with Session(engine) as session:
-                    if process_next(session):
+                    if process_archive(session):
+                        scheduler_ready.set()
                         continue
             except Exception:
-                logger.exception("Shot image worker iteration failed")
-            stop.wait(1)
+                logger.exception("Shot media archive iteration failed")
+            archive_ready.wait(1)
+
+    def run() -> None:
+        archive_worker = Thread(target=archive, name="shot-media-archive", daemon=True)
+        archive_worker.start()
+        try:
+            while not stop.is_set():
+                scheduler_ready.clear()
+                delay = 1.0
+                try:
+                    with Session(engine) as session:
+                        if process_next(session, archive_ready):
+                            continue
+                        next_poll = session.exec(select(func.min(ShotImageJob.next_check)).where(
+                            ShotImageJob.status == "remote",
+                        )).one()
+                        if next_poll is not None:
+                            delay = min(delay, max(0, next_poll - time.time()))
+                except Exception:
+                    logger.exception("Shot media scheduler iteration failed")
+                scheduler_ready.wait(delay)
+        finally:
+            archive_ready.set()
+            archive_worker.join()
 
     worker = Thread(target=run, name="shot-image-queue", daemon=True)
     worker.start()

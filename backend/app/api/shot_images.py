@@ -748,6 +748,7 @@ def enqueue(book_id: str, scope: Scope, subject_id: str, payload: ImageRequest, 
 
 def _batch_summary(batch: ShotMediaBatch) -> dict:
     return {"id": batch.id, "port": batch.port, "status": batch.status, "error": batch.error,
+            "paused": batch.paused,
             "created_at": batch.created_at, "elapsed_ms": shot_image_queue.elapsed_ms(
                 batch.created_at, batch.finished_at),
             "merge_elapsed_ms": shot_image_queue.elapsed_ms(batch.merge_started_at, batch.finished_at),
@@ -838,6 +839,28 @@ def get_media_batch(book_id: str, batch_id: str, session: Session = Depends(get_
             }
         items.append(shot)
     return {"success": True, "data": {**_batch_summary(batch), "items": items}}
+
+
+@router.post(BATCHES + "/{batch_id}/pause")
+def pause_media_batch(book_id: str, batch_id: str, session: Session = Depends(get_session)):
+    return _set_media_batch_paused(book_id, batch_id, True, session)
+
+
+@router.post(BATCHES + "/{batch_id}/resume")
+def resume_media_batch(book_id: str, batch_id: str, session: Session = Depends(get_session)):
+    return _set_media_batch_paused(book_id, batch_id, False, session)
+
+
+def _set_media_batch_paused(book_id: str, batch_id: str, paused: bool, session: Session):
+    batch = _require_batch(session, book_id, batch_id)
+    result = session.exec(update(ShotMediaBatch).where(
+        ShotMediaBatch.id == batch.id, ShotMediaBatch.status.in_(("images", "videos", "merge_pending")),
+    ).values(paused=paused))
+    if not result.rowcount:
+        session.rollback()
+        raise HTTPException(409, "当前阶段无法暂停或继续。")
+    session.commit()
+    return {"success": True, "data": _batch_summary(batch)}
 
 
 @router.post(BATCHES + "/{batch_id}/merge")

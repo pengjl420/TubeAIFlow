@@ -3,7 +3,7 @@ import io
 import json
 import re
 import socket
-from threading import Thread
+from threading import Event, Thread
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -221,7 +221,89 @@ def check(api, **extra):
 
 def process(engine):
     with Session(engine) as session:
-        return queue.process_next(session)
+        return queue.process_archive(session) or queue.process_next(session)
+
+
+def test_batch_keeps_remote_queue_filled_while_archive_is_blocked(setup, monkeypatch, tmp_path):
+    _, engine = setup
+    job_ids = [f"job-{index}" for index in range(1, 5)]
+    with Session(engine) as session:
+        session.add(ShotImageConnection(port=8189, credential_id="test"))
+        session.add(ShotMediaBatch(
+            id="batch", book_id="book", port=8189, workspace=str(tmp_path), created_at=queue.time.time(),
+            items_json=json.dumps([{"image_id": job_id, "shot_id": job_id} for job_id in job_ids]),
+        ))
+        for index, job_id in enumerate(job_ids, start=2):
+            session.add(BookShot(book_id="book", shot_id=job_id, shot_order=index, start_ms=0,
+                                 end_ms=1000, duration_ms=1000, visual_source="generate_image",
+                                 visual_description="Test shot"))
+            session.add(ShotImageJob(id=job_id, shot_id=job_id, book_id="book", port=8189,
+                                     request_id=job_id, batch_id="batch", workspace=str(tmp_path),
+                                     workflow_json="{}", workflow_sha256="test", output_node="1"))
+        session.commit()
+
+    submitted = []
+    completed = set()
+
+    def remote(request):
+        if request.url.path == "/system_stats":
+            return httpx.Response(200, json={"devices": []})
+        if request.url.path == "/prompt":
+            job_id = json.loads(request.content)["client_id"]
+            submitted.append(job_id)
+            return httpx.Response(200, json={"prompt_id": job_id})
+        job_id = request.url.path.removeprefix("/history/")
+        history = {job_id: {"status": {"completed": True}, "outputs": {"1": {"images": [
+            {"filename": job_id + ".png", "subfolder": "", "type": "output"},
+        ]}}}} if job_id in completed else {}
+        return httpx.Response(200, json=history)
+
+    def schedule():
+        with Session(engine) as session:
+            return queue.process_next(session)
+
+    def complete(job_id):
+        completed.add(job_id)
+        with Session(engine) as session:
+            session.get(ShotImageJob, job_id).next_check = 0
+            session.commit()
+        assert schedule()
+
+    mock_http(monkeypatch, remote)
+    monkeypatch.setattr(queue.credential_store, "load_secret", lambda _: TOKEN)
+    monkeypatch.setattr(queue, "IMAGE_POLL_SECONDS", 60)
+    archive_started, release_archive = Event(), Event()
+
+    def download(_session, job):
+        archive_started.set()
+        if release_archive.wait(10):
+            job.status = "succeeded"
+
+    def archive():
+        with Session(engine) as session:
+            queue.process_archive(session)
+
+    monkeypatch.setattr(queue, "_download", download)
+    assert schedule() and schedule() and schedule() and schedule()
+    assert not schedule()
+    assert submitted == job_ids[:2]
+    complete(job_ids[0])
+    worker = Thread(target=archive)
+    worker.start()
+    try:
+        assert archive_started.wait(5)
+        assert schedule()  # Submit the third job while the first download is still blocked.
+        assert schedule()  # Poll the third job once.
+        assert submitted == job_ids[:3]
+        complete(job_ids[1])
+        complete(job_ids[2])
+        assert not schedule()  # Three outstanding archives apply backpressure.
+    finally:
+        release_archive.set()
+        worker.join(5)
+    assert not worker.is_alive()
+    assert schedule()
+    assert submitted == job_ids
 
 
 def image_workflow_spec(reference_count=0):
@@ -728,6 +810,7 @@ def test_media_batch_waits_for_every_image_and_preserves_order_through_merge(set
                                         image_workflow_json=image.model_dump_json()))
         session.commit()
     monkeypatch.setattr(queue.credential_store, "load_secret", lambda _: TOKEN)
+    dispatch_to_comfyui = queue._dispatch
     calls = []
     archived_videos = []
 
@@ -766,11 +849,32 @@ def test_media_batch_waits_for_every_image_and_preserves_order_through_merge(set
     response = api.post(url, json=request)
     assert response.status_code == 202, response.text
     batch_id = response.json()["data"]["id"]
+    batch_url = f"{url}/{batch_id}"
     assert api.post(url, json=request).json()["data"]["id"] == batch_id
     assert api.post(JOBS, json={**request, "request_id": str(uuid4())}).status_code == 409
-    assert process(engine) and process(engine)
+
+    def pause_during_health_check(request):
+        assert request.url.path == "/system_stats"
+        assert api.post(f"{batch_url}/pause").json()["data"]["paused"] is True
+        return httpx.Response(200, json={"devices": []})
+
+    with monkeypatch.context() as patch:
+        mock_http(patch, pause_during_health_check)
+        patch.setattr(queue, "_dispatch", dispatch_to_comfyui)
+        assert process(engine)
+    assert api.get(batch_url).json()["data"]["paused"] is True
+    assert not process(engine)
+    assert api.post(JOBS, json={**request, "request_id": str(uuid4())}).status_code == 409
+    assert api.post(f"{batch_url}/resume").json()["data"]["paused"] is False
+
+    assert process(engine)
+    assert api.post(f"{batch_url}/pause").status_code == 200
+    assert process(engine)  # Archive the reference that was already in flight.
+    assert not process(engine)
     assert calls == [("ref", "reference")]
+    assert api.post(f"{batch_url}/resume").status_code == 200
     assert process(engine) and process(engine)
+    assert process(engine)  # Prepare the next shot's references while the previous download is paused.
     assert not process(engine)
     details = api.get(f"{url}/{batch_id}").json()["data"]
     assert [item["shot_id"] for item in details["items"]] == ["s2", "s1"]
@@ -782,6 +886,10 @@ def test_media_batch_waits_for_every_image_and_preserves_order_through_merge(set
     for _ in range(20):
         process(engine)
     assert calls == [("ref", "reference"), ("s2", "image"), ("s1", "image"), ("s2", "video"), ("s1", "video")]
+    assert api.post(f"{batch_url}/pause").json()["data"]["status"] == "merge_pending"
+    with Session(engine) as session:
+        assert not queue._process_merge(session)
+    assert api.post(f"{batch_url}/resume").status_code == 200
 
     def failed_merge(_paths, _output, _process_id):
         raise RuntimeError("test merge error")
@@ -803,6 +911,7 @@ def test_media_batch_waits_for_every_image_and_preserves_order_through_merge(set
         assert queue._process_merge(session)
     details = api.get(f"{url}/{batch_id}").json()["data"]
     assert details["status"] == "succeeded" and details["duration_ms"] == 2000
+    assert api.post(f"{batch_url}/pause").status_code == 409
     assert details["elapsed_ms"] >= details["merge_elapsed_ms"] >= 0
     assert all(item[kind]["elapsed_ms"] >= 0 for item in details["items"] for kind in ("image", "video"))
     assert api.get(f"{url}/{batch_id}/video").content == b"merged mp4"

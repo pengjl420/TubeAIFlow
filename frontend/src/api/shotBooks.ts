@@ -133,6 +133,7 @@ export interface MediaBatch {
   id: string
   port: number
   status: string
+  paused: boolean
   error: string
   created_at: number
   elapsed_ms: number
@@ -149,8 +150,8 @@ export const listMediaBatches = async (book: string) =>
   unwrap<MediaBatch[]>(await apiClient.get(mediaBatches(book)))
 export const getMediaBatch = async (book: string, id: string) =>
   unwrap<MediaBatchDetails>(await apiClient.get(`${mediaBatches(book)}/${encodeURIComponent(id)}`))
-export const retryMediaMerge = async (book: string, id: string) =>
-  unwrap<MediaBatch>(await apiClient.post(`${mediaBatches(book)}/${encodeURIComponent(id)}/merge`))
+export const updateMediaBatch = async (book: string, id: string, action: 'pause' | 'resume' | 'merge') =>
+  unwrap<MediaBatch>(await apiClient.post(`${mediaBatches(book)}/${encodeURIComponent(id)}/${action}`))
 export const mediaBatchVideoUrl = (book: string, id: string) =>
   `${API_BASE_URL}${mediaBatches(book)}/${encodeURIComponent(id)}/video`
 export interface ShotImageConnection extends Partial<SavedImageWorkflow & SavedVideoWorkflow> {

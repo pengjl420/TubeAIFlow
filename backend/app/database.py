@@ -12,7 +12,7 @@ from sqlmodel import Session, SQLModel, create_engine
 from app.config import DATABASE_PATH
 
 
-LATEST_SCHEMA_VERSION = 38
+LATEST_SCHEMA_VERSION = 40
 logger = logging.getLogger(__name__)
 
 
@@ -766,6 +766,8 @@ def _apply_migrations() -> None:
     migrations[36] = []
     migrations[37] = []
     migrations[38] = []
+    migrations[39] = []
+    migrations[40] = []
     with engine.begin() as connection:
         connection.exec_driver_sql(
             "CREATE TABLE IF NOT EXISTS schema_migrations "
@@ -835,6 +837,12 @@ def _apply_migrations() -> None:
                     connection.exec_driver_sql(
                         "ALTER TABLE shot_image_connections ADD COLUMN image_workflow_json VARCHAR NOT NULL DEFAULT ''"
                     )
+            if version == 39:
+                columns = connection.exec_driver_sql("PRAGMA table_info(shot_media_batches)")
+                if not any(column[1] == "paused" for column in columns):
+                    connection.exec_driver_sql(
+                        "ALTER TABLE shot_media_batches ADD COLUMN paused BOOLEAN NOT NULL DEFAULT 0"
+                    )
             if version == 37:
                 from app.models.shot_image import ShotMediaBatch
 
@@ -852,6 +860,14 @@ def _apply_migrations() -> None:
                 connection.exec_driver_sql(
                     "CREATE INDEX IF NOT EXISTS ix_shot_image_jobs_batch_id ON shot_image_jobs (batch_id)"
                 )
+            if version == 40:
+                from app.models.shot_image import ShotImageJob
+
+                with connection.begin_nested():
+                    connection.exec_driver_sql("DROP INDEX IF EXISTS ix_shot_image_job_remote_port")
+                    index = next(index for index in ShotImageJob.__table__.indexes
+                                 if index.name == "ix_shot_image_job_inflight_port")
+                    index.create(connection, checkfirst=True)
             connection.exec_driver_sql(
                 "INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)",
                 (version, utc_now_iso()),

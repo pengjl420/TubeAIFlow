@@ -128,7 +128,7 @@ def _delete_book_content(session: Session, book_id: str, shot_id: str | None = N
     if shot_id is not None and batch_ids:
         now = time.time()
         session.exec(update(ShotMediaBatch).where(ShotMediaBatch.id.in_(batch_ids)).values(
-            status="cancelled", finished_at=now, error="用户终止批次并删除了其中的镜头。",
+            status="cancelled", paused=False, finished_at=now, error="用户终止批次并删除了其中的镜头。",
         ))
         session.exec(update(ShotImageJob).where(
             ShotImageJob.batch_id.in_(batch_ids),

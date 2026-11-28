@@ -7,8 +7,8 @@ import { ApiError } from '../api/client'
 import { confirmAction } from '../services/feedback'
 import {
   createMediaBatch, deleteBook, deleteShot, getBook, getMediaBatch, getShot, listBookAssets, listBooks,
-  listMediaBatches, listShotImageConnections, mediaBatchVideoUrl, referenceImageUrl, retryMediaMerge,
-  saveShot, setReferenceRequirement, uploadReference, type AssetWithDependencies, type BookAsset,
+  listMediaBatches, listShotImageConnections, mediaBatchVideoUrl, referenceImageUrl,
+  saveShot, setReferenceRequirement, updateMediaBatch, uploadReference, type AssetWithDependencies, type BookAsset,
   type BookDetails, type MediaBatch, type MediaBatchDetails, type Reference, type ShotBook,
   type ShotDetails, type ShotFields, type ShotImageConnection,
 } from '../api/shotBooks'
@@ -84,6 +84,7 @@ const batchRefreshError = ref('')
 const batchResult = ref('')
 const activeBatch = computed(() => batchHistory.value.find(item =>
   ['images', 'videos', 'merge_pending', 'merging'].includes(item.status)))
+const canPauseBatch = computed(() => ['images', 'videos', 'merge_pending'].includes(batchDetails.value?.status || ''))
 const batchCount = computed(() => batchScope.value === 'all' ? book.value?.shots.length || 0 : batchShots.value.length)
 const batchCompleted = computed(() => (batchDetails.value?.items || []).reduce((counts, item) => ({
   images: counts.images + Number(item.image?.status === 'succeeded'),
@@ -95,6 +96,9 @@ const batchLabels: Record<string, string> = {
   pending: '排队中', waiting_references: '准备参考图', submitting: '提交中', remote: '云端生成中',
   downloading: '归档中', waiting_remote: '等待恢复查询', waiting_download: '等待恢复下载',
   submission_unknown: '提交状态未知', closed: '已人工结束',
+}
+function batchStatus(batch: MediaBatch) {
+  return batch.paused ? '已暂停' : batchLabels[batch.status]
 }
 let batchRequestId = ''
 let batchTimer: number | undefined
@@ -128,7 +132,9 @@ const issueCounts = computed(() => {
 const issueFilter = ref(false)
 const shotIds = computed(() => new Set(book.value?.shots.map(shot => shot.shot_id)))
 const batchBlock = computed(() => {
-  if (activeBatch.value) return '已有批次正在运行，请在生成记录中查看进度。'
+  if (activeBatch.value) return activeBatch.value.paused
+    ? '已有暂停的批次，可在生成记录中继续。'
+    : '已有批次正在运行，请在生成记录中查看进度。'
   if (dirty.value) return '请先回到镜头工作台保存修改。'
   if (!batchConnection.value) return '请先配置云端连接和图生视频工作流。'
   if (batchImage.value === 'saved' && !batchConnection.value.image_workflow_path) return '请先为此连接选择 ComfyUI 图片生成工作流。'
@@ -367,12 +373,14 @@ async function submitBatch() {
   }
 }
 
-async function retryBatchMerge() {
+async function changeBatch(action: 'pause' | 'resume' | 'merge') {
   if (!book.value || !batchDetails.value || batchBusy.value || deleting.value) return
   batchBusy.value = true
   batchResult.value = ''
   try {
-    await retryMediaMerge(book.value.book.id, batchDetails.value.id)
+    const updated = await updateMediaBatch(book.value.book.id, batchDetails.value.id, action)
+    batchHistory.value = batchHistory.value.map(item => item.id === updated.id ? updated : item)
+    if (batchDetails.value?.id === updated.id) batchDetails.value = { ...batchDetails.value, ...updated }
     await refreshBatches()
   } catch (reason) {
     batchResult.value = (reason as Error).message
@@ -651,7 +659,7 @@ async function remove(shotId?: string) {
     <nav v-if="book" class="workspace-nav" aria-label="分镜工作区">
       <button :aria-pressed="view === 'shots'" @click="setView('shots')"><Clapperboard :size="17" /> 镜头工作台</button>
       <button :aria-pressed="view === 'assets'" @click="setView('assets')"><Images :size="17" /> 参考资产 <small>{{ availableCount }}/{{ assets.length }}</small></button>
-      <button :aria-pressed="view === 'batch'" @click="setView('batch')"><Workflow :size="17" /> 批量生成 <small v-if="activeBatch">运行中</small></button>
+      <button :aria-pressed="view === 'batch'" @click="setView('batch')"><Workflow :size="17" /> 批量生成 <small v-if="activeBatch">{{ activeBatch.paused ? '已暂停' : '运行中' }}</small></button>
       <button :aria-pressed="view === 'issues'" @click="setView('issues')"><ListChecks :size="17" /> 审核提醒 <small>{{ book.issues.length }}</small></button>
     </nav>
 
@@ -783,13 +791,13 @@ async function remove(shotId?: string) {
         <label v-if="batchHistory.length" class="batch-history">批量生成记录
           <select v-model="batchId" @change="batchDetails = undefined; refreshBatches()">
             <option v-for="run in batchHistory" :key="run.id" :value="run.id">
-              {{ new Date(run.created_at * 1000).toLocaleString('zh-CN') }} · {{ batchLabels[run.status] }}
+              {{ new Date(run.created_at * 1000).toLocaleString('zh-CN') }} · {{ batchStatus(run) }}
             </option>
           </select>
         </label>
         <template v-if="batchDetails">
           <div class="batch-overview">
-            <div class="heading"><strong role="status">{{ batchLabels[batchDetails.status] }}</strong>
+            <div class="heading"><strong role="status">{{ batchStatus(batchDetails) }}</strong>
               <small>总用时 {{ batchTime(batchDetails.elapsed_ms) }}
                 <span v-if="batchDetails.merge_elapsed_ms != null"> · 合并 {{ batchTime(batchDetails.merge_elapsed_ms) }}</span>
               </small>
@@ -803,9 +811,14 @@ async function remove(shotId?: string) {
               </label>
             </div>
           </div>
+          <button v-if="canPauseBatch" type="button" :disabled="batchBusy || deleting"
+            @click="changeBatch(batchDetails.paused ? 'resume' : 'pause')">
+            {{ batchDetails.paused ? '继续生成' : '暂停生成' }}
+          </button>
+          <p v-if="batchDetails.paused" class="notice">已开始提交或在云端运行的任务会继续处理并归档，剩余任务将在继续后执行。</p>
           <p v-if="batchDetails.error" role="alert">{{ batchDetails.error }}</p>
           <button v-if="batchDetails.status === 'merge_failed'" type="button" :disabled="batchBusy || !!activeBatch"
-            @click="retryBatchMerge">重试合并</button>
+            @click="changeBatch('merge')">重试合并</button>
           <a v-if="batchDetails.status === 'succeeded'" class="shot-primary" :href="mediaBatchVideoUrl(book.book.id, batchDetails.id)" download>
             <ArrowDownToLine :size="16" /> 下载合并 MP4 · 片长 {{ batchTime(batchDetails.duration_ms) }}
           </a>

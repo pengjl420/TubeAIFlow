@@ -39,8 +39,8 @@ class ShotImageJob(SQLModel, table=True):
             "status IN ('pending','submitting','remote','downloading','waiting_remote',"
             "'waiting_download','submission_unknown','waiting_references')"
         )),
-        Index("ix_shot_image_job_remote_port", "port", unique=True, sqlite_where=text(
-            "status IN ('submitting','remote','waiting_remote','submission_unknown')"
+        Index("ix_shot_image_job_inflight_port", "port", sqlite_where=text(
+            "status IN ('submitting','remote','waiting_remote','submission_unknown','downloading','waiting_download')"
         )),
     )
 
@@ -87,6 +87,7 @@ class ShotMediaBatch(SQLModel, table=True):
     port: int = Field(foreign_key="shot_image_connections.port")
     workspace: str
     status: str = "images"
+    paused: bool = Field(default=False, sa_column_kwargs={"server_default": "0"})
     items_json: str = "[]"
     error: str = ""
     created_at: float

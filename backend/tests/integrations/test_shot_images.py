@@ -3,6 +3,7 @@ import io
 import json
 import re
 import socket
+from pathlib import Path
 from threading import Event, Thread
 from types import SimpleNamespace
 from uuid import uuid4
@@ -775,6 +776,38 @@ def test_select_remote_image_workflow_and_snapshot_for_new_jobs(setup, monkeypat
         assert compiled["1"]["inputs"]["text"] == "film grain\n\nweathered lighthouse"
         assert compiled["2"]["inputs"]["text"] == "blur\n\nrain"
         assert compiled["3"]["inputs"]["unet_name"] == "z_image_turbo_fp8.safetensors"
+
+
+@pytest.mark.parametrize("count", [0, 1, 2, 3, 4])
+def test_flux3_template_submits_only_mapped_reference_inputs(count):
+    path = Path(__file__).resolve().parents[3] / "examples" / "image_flux3_klein_base_1280x720_api.json"
+    raw = path.read_text(encoding="utf-8")
+    output, = shot_images._workflow_node_choices(json.loads(raw), image=True)
+    assert (output["id"], output["suggested_prompt"], output["suggested_negative"]) == ("9", "18:17", "18:5")
+    nodes = [str(index) for index in range(101, 105)]
+    assert [item["id"] for item in output["inputs"]] == nodes
+    references = [
+        {"display_name": f"Asset {index}", "variant_key": "main", "usage_note": "Match the subject"}
+        for index in range(count)
+    ]
+    request = shot_images.ImageRequest(
+        port=8189, request_id=uuid4(), workflow=raw, positive_node="18:17", negative_node="18:5",
+        output_node="9", reference_nodes=nodes, use_saved_workflow=True,
+    )
+    compiled, _, _ = shot_images.compile_workflow(
+        request, SimpleNamespace(style_prompt="", style_negative_prompt=""),
+        shot_images.ShotFields(visual_description="Shot", image_prompt="Lighthouse", negative_prompt="Blur"),
+        "job", references,
+    )
+    workflow = json.loads(compiled)
+    assert workflow["18:17"]["inputs"]["value"].startswith("Lighthouse")
+    assert workflow["18:5"]["inputs"]["text"] == "Blur"
+    assert workflow["18:6"]["inputs"] == {"width": 1280, "height": 720, "batch_size": 1}
+    assert [reference["node"] for reference in references] == nodes[:count]
+    assert [node for node in nodes if node in workflow] == nodes[:count]
+    for consumer, start in (("105", 0), ("18:11", 1)):
+        links = {key: value for key, value in workflow[consumer]["inputs"].items() if key.startswith("images.")}
+        assert links == {f"images.image{index}": [node, 0] for index, node in enumerate(nodes[:count], start)}
 
 
 def test_media_batch_waits_for_every_image_and_preserves_order_through_merge(setup, monkeypatch):

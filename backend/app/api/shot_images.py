@@ -372,6 +372,9 @@ def _workflow_node_choices(workflow: dict, *, image: bool) -> list[dict]:
             for field, branch in (("positive", positive), ("negative", negative)):
                 link = values.get(field)
                 if isinstance(link, list) and len(link) == 2 and isinstance(link[0], str) and link[0] in workflow:
+                    # This node carries both branches. Its own inputs are scanned separately.
+                    if image and workflow[link[0]]["class_type"] == "ReferenceMultiLatent":
+                        continue
                     branch.add(link[0])
         if prompts and (image or inputs):
             positive_only = _output_dependencies(workflow, *positive) - _output_dependencies(workflow, *negative)
@@ -486,6 +489,29 @@ def _new_video_job(connection: ShotImageConnection, shot: BookShot, request_id: 
     )
 
 
+def _remove_unused_optional_references(workflow: dict, mapped: set[str]) -> None:
+    unused = {
+        node_id for node_id, node in workflow.items()
+        if node["class_type"] == "LoadImage" and node_id not in mapped
+        and isinstance(node.get("_meta"), dict)
+        and node["_meta"].get("tubeaifolw_optional_reference") is True
+    }
+    if not unused:
+        return
+    for node in workflow.values():
+        inputs = node["inputs"]
+        for field, value in list(inputs.items()):
+            if (not isinstance(value, list) or len(value) != 2
+                    or not isinstance(value[0], str) or value[0] not in unused):
+                continue
+            if (node["class_type"] not in {"ReferenceMultiLatent", "TextGenerateV2"}
+                    or not re.fullmatch(r"images\.image[0-9]+", field) or value[1] != 0):
+                raise ValueError(f"可选参考图节点 {value[0]} 必须连接到受支持的可选图片输入。")
+            del inputs[field]
+    for node_id in unused:
+        del workflow[node_id]
+
+
 def compile_workflow(payload: ImageRequest, book: ShotBook, fields: ShotFields, job_id: str,
                      references: list[dict], *, vary_seed: bool = False) -> tuple[str, str, str]:
     raw = payload.workflow
@@ -499,12 +525,12 @@ def compile_workflow(payload: ImageRequest, book: ShotBook, fields: ShotFields, 
     negative_text = "\n\n".join(filter(None, (book.style_negative_prompt, fields.negative_prompt)))
     if vary_seed:
         _vary_seeds(workflow)
+    nodes = payload.reference_nodes[:len(references)]
+    mapped = {node for node in nodes if node}
     if references:
-        nodes = payload.reference_nodes[:len(references)]
-        mapped = [node for node in nodes if node]
-        if len(set(mapped)) != len(mapped):
+        if len(mapped) != sum(bool(node) for node in nodes):
             raise ValueError("请为每张参考图填写不同的 LoadImage 节点 ID。")
-        if mapped and not set(mapped).issubset(_output_dependencies(workflow, output)):
+        if mapped and not mapped.issubset(_output_dependencies(workflow, output)):
             raise ValueError("参考图 LoadImage 节点必须接入正式输出工作流。")
         for index, reference in enumerate(references):
             node = nodes[index] if index < len(nodes) else ""
@@ -521,6 +547,7 @@ def compile_workflow(payload: ImageRequest, book: ShotBook, fields: ShotFields, 
     _inject(workflow, positive, positive_text)
     if negative:
         _inject(workflow, negative, negative_text)
+    _remove_unused_optional_references(workflow, mapped)
     output_inputs = workflow[output]["inputs"]
     if isinstance(output_inputs.get("filename_prefix"), str):
         output_inputs["filename_prefix"] = f"TubeAiFolw/{job_id}"

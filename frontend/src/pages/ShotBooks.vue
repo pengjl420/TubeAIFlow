@@ -6,8 +6,8 @@ import ShotCloudTest from '../components/common/ShotCloudTest.vue'
 import { ApiError } from '../api/client'
 import { confirmAction } from '../services/feedback'
 import {
-  createMediaBatch, deleteBook, deleteShot, getBook, getMediaBatch, getShot, listBookAssets, listBooks,
-  listMediaBatches, listShotImageConnections, mediaBatchVideoUrl, referenceImageUrl,
+  createMediaBatch, deleteBook, deleteShot, getBook, getDefaultShotConnection, getMediaBatch, getShot, listBookAssets, listBooks,
+  listMediaBatches, mediaBatchVideoUrl, referenceImageUrl,
   saveShot, setReferenceRequirement, updateMediaBatch, uploadReference, type AssetWithDependencies, type BookAsset,
   type BookDetails, type MediaBatch, type MediaBatchDetails, type Reference, type ShotBook,
   type ShotDetails, type ShotFields, type ShotImageConnection,
@@ -66,17 +66,12 @@ function toggleBatchMatches() {
   }
 }
 const batchBusy = ref(false)
-const batchPort = ref(0)
-const batchConnections = ref<ShotImageConnection[]>([])
-const batchConnection = computed(() => batchConnections.value.find(item => item.port === batchPort.value))
+const batchConnection = ref<ShotImageConnection | null>(null)
+const batchConfigLoading = ref(false)
+const batchConfigError = ref('')
+let batchConfigRequest = 0
 const batchScope = ref<'all' | 'selected'>('all')
 const batchShots = ref<string[]>([])
-const batchImage = ref<'saved' | 'custom'>('saved')
-const batchImageFile = ref<File>()
-const batchPositive = ref('')
-const batchNegative = ref('')
-const batchOutput = ref('')
-const batchReferences = ref('')
 const batchHistory = ref<MediaBatch[]>([])
 const batchId = ref('')
 const batchDetails = ref<MediaBatchDetails>()
@@ -136,8 +131,10 @@ const batchBlock = computed(() => {
     ? '已有暂停的批次，可在生成记录中继续。'
     : '已有批次正在运行，请在生成记录中查看进度。'
   if (dirty.value) return '请先回到镜头工作台保存修改。'
-  if (!batchConnection.value) return '请先配置云端连接和图生视频工作流。'
-  if (batchImage.value === 'saved' && !batchConnection.value.image_workflow_path) return '请先为此连接选择 ComfyUI 图片生成工作流。'
+  if (batchConfigLoading.value) return '正在读取云端生成配置…'
+  if (batchConfigError.value) return '无法读取云端生成配置。'
+  if (!batchConnection.value?.image_workflow_path || !batchConnection.value.video_configured)
+    return '批量生成需要默认连接及其图片和视频工作流。'
   if (!batchCount.value) return '请选择要生成的镜头。'
   return ''
 })
@@ -288,7 +285,7 @@ async function openBook(id: string) {
 
 async function setView(next: typeof view.value) {
   view.value = next
-  if (next === 'batch') await Promise.all([refreshBatchConnections(), refreshBatches()])
+  if (next === 'batch') await Promise.all([refreshBatchConfig(), refreshBatches()])
 }
 
 function resetFilters() {
@@ -302,17 +299,17 @@ function moveShot(offset: number) {
   if (shot) void openShot(shot.shot_id)
 }
 
-async function refreshBatchConnections(port?: number) {
-  if (!batchMode.value) return
-  const bookId = book.value?.book.id
+async function refreshBatchConfig() {
+  const request = ++batchConfigRequest
+  batchConfigLoading.value = true
+  batchConfigError.value = ''
   try {
-    const connections = await listShotImageConnections()
-    if (disposed || book.value?.book.id !== bookId) return
-    batchConnections.value = connections.filter(item => item.video_configured)
-    if (port && batchConnections.value.some(item => item.port === port)) batchPort.value = port
-    else if (!batchConnection.value) batchPort.value = batchConnections.value[0]?.port || 0
+    const connection = await getDefaultShotConnection()
+    if (!disposed && request === batchConfigRequest) batchConnection.value = connection
   } catch (reason) {
-    batchResult.value = (reason as Error).message
+    if (!disposed && request === batchConfigRequest) batchConfigError.value = (reason as Error).message
+  } finally {
+    if (request === batchConfigRequest) batchConfigLoading.value = false
   }
 }
 
@@ -349,17 +346,9 @@ async function submitBatch() {
   batchBusy.value = true
   batchResult.value = ''
   try {
-    const file = batchImageFile.value
-    if (batchImage.value === 'custom' && (!file || file.size > 2 * 1024 * 1024)) {
-      throw new Error('请选择不超过 2 MB 的图片 API 工作流 JSON。')
-    }
-    const image = batchImage.value === 'custom' && file ? {
-      workflow: await file.text(), positive_node: batchPositive.value, negative_node: batchNegative.value,
-      output_node: batchOutput.value, reference_nodes: batchReferences.value.split(/[\s,，]+/).filter(Boolean),
-    } : { use_saved_workflow: true }
     batchRequestId ||= crypto.randomUUID()
     const batch = await createMediaBatch(bookId, {
-      ...image, port: batchPort.value, request_id: batchRequestId,
+      request_id: batchRequestId,
       shot_ids: batchScope.value === 'selected' ? batchShots.value : undefined,
     })
     batchRequestId = ''
@@ -725,34 +714,6 @@ async function remove(shotId?: string) {
                 <option value="selected">选择镜头（{{ batchShots.length }} 镜）</option>
               </select>
             </label>
-            <label>图片工作流
-              <select v-model="batchImage">
-                <option value="saved">{{ batchConnection?.image_workflow_path || '使用从 ComfyUI 选择的工作流' }}</option>
-                <option value="custom">本次导入 API 工作流 JSON</option>
-              </select>
-            </label>
-            <template v-if="batchImage === 'custom'">
-              <label>图片 API 工作流 JSON
-                <input type="file" accept=".json,application/json" :required="!batchImageFile"
-                  @change="batchImageFile = ($event.target as HTMLInputElement).files?.[0]">
-                <small v-if="batchImageFile">{{ batchImageFile.name }}</small>
-              </label>
-              <label>图片正向提示词节点<input v-model.trim="batchPositive"></label>
-              <label>图片负向提示词节点（可选）<input v-model.trim="batchNegative"></label>
-              <label>图片正式输出节点<input v-model.trim="batchOutput"></label>
-              <p>FLUX 3 Klein 生产版自动匹配节点。其他工作流请填写正向提示词和正式输出节点 ID。</p>
-              <label>参考图 LoadImage 节点（可选）
-                <input v-model.trim="batchReferences" placeholder="按参考图顺序填写，以逗号分隔">
-              </label>
-            </template>
-            <label>云端连接及图生视频工作流
-              <select v-model="batchPort">
-                <option :value="0" disabled>选择已配置的连接</option>
-                <option v-for="item in batchConnections" :key="item.port" :value="item.port">
-                  {{ item.port }} · {{ item.video_workflow_path || '已保存的 API JSON' }}
-                </option>
-              </select>
-            </label>
           </fieldset>
           <div v-if="batchScope === 'selected'" class="batch-picker">
             <div class="filters">
@@ -772,17 +733,17 @@ async function remove(shotId?: string) {
           </div>
           <p v-if="batchConnection?.video_duration_node">视频时长按分镜向上取整至整秒。</p>
           <p>按镜头顺序生成图片。全部图片归档后按同一顺序生成视频，再合并成 MP4。</p>
-          <p v-if="batchBlock" class="notice">{{ batchBlock }}</p>
+          <p v-if="batchBlock" class="notice">
+            {{ batchConfigError || batchBlock }}
+            <button v-if="batchConfigError" type="button" @click="refreshBatchConfig">重试</button>
+            <RouterLink v-else-if="!batchConfigLoading && (!batchConnection?.image_workflow_path || !batchConnection?.video_configured)"
+              to="/cloud-gpu#comfyui">前往云 GPU 平台</RouterLink>
+          </p>
           <button type="submit" class="shot-primary"
             :disabled="batchBusy || assetBusy || deleting || !batchHasLoaded || !!batchRefreshError || !!batchBlock">
             开始生成 {{ batchCount }} 镜
           </button>
         </form>
-        <details class="disclosure">
-          <summary>配置云端连接、图片和视频工作流</summary>
-          <ShotCloudTest :book-id="book.book.id" shot-id="" :disabled="batchBusy" configuration-only
-            :configured-port="batchPort" @workflow-configured="refreshBatchConnections" />
-        </details>
         <p v-if="batchResult || batchRefreshError" role="alert" class="batch-result">{{ batchResult || batchRefreshError }}</p>
       </section>
       <section class="panel batch-monitor" aria-label="批量生成记录">
@@ -957,7 +918,7 @@ async function remove(shotId?: string) {
 
             <ShotCloudTest :key="`${book.book.id}/${selected}`" :book-id="book.book.id" :shot-id="selected"
               :disabled="dirty || saving || loading || assetBusy || batchBusy || deleting" :references="detail.references" :visible="view === 'shots'"
-              @references-changed="refreshReferences" @workflow-configured="refreshBatchConnections" />
+              @references-changed="refreshReferences" />
           </div>
         </template>
       </section>

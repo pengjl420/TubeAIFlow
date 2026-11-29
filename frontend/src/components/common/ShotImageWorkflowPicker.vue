@@ -1,12 +1,46 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref } from 'vue'
 import {
-  listComfyWorkflows, previewComfyImageWorkflow, selectComfyImageWorkflow,
+  listComfyWorkflows, previewComfyImageWorkflow, saveShotImageWorkflow, selectComfyImageWorkflow,
   type ImageWorkflowPreview, type SavedImageWorkflow, type ShotImageConnection,
 } from '../../api/shotBooks'
 
 const props = defineProps<{ connection?: ShotImageConnection; disabled: boolean }>()
 const emit = defineEmits<{ saved: [port: number, workflow: SavedImageWorkflow] }>()
+const presetFile = ref<File>()
+const localPositive = ref('')
+const localNegative = ref('')
+const localOutput = ref('')
+const localReferences = ref('')
+const localError = ref('')
+const localSaved = ref(false)
+
+async function saveLocal() {
+  if (!props.connection || props.disabled || saving.value) return
+  const port = props.connection.port
+  const file = presetFile.value
+  localError.value = ''
+  localSaved.value = false
+  saving.value = true
+  try {
+    if (!file || file.size > 2 * 1024 * 1024) throw new Error('请选择不超过 2 MB 的 API 工作流 JSON。')
+    const saved = await saveShotImageWorkflow(port, {
+      filename: file.name, workflow: await file.text(), positive_node: localPositive.value,
+      negative_node: localNegative.value, output_node: localOutput.value,
+      reference_nodes: localReferences.value.split(/[\s,，]+/).filter(Boolean),
+    })
+    if (!disposed) {
+      preview.value = undefined
+      path.value = ''
+      emit('saved', port, saved)
+      localSaved.value = true
+    }
+  } catch (reason) {
+    if (!disposed) localError.value = (reason as Error).message
+  } finally {
+    saving.value = false
+  }
+}
 const paths = ref<string[]>([])
 const savedPath = computed(() => props.connection?.image_workflow_path || '')
 const path = ref('')
@@ -82,6 +116,7 @@ async function loadPreview() {
 }
 
 async function save() {
+  localSaved.value = false
   if (!props.connection || !preview.value || !mapping.value || !positive.value ||
     positive.value === negative.value || props.disabled || loading.value || saving.value) return
   const port = props.connection.port
@@ -103,48 +138,52 @@ async function save() {
 
 <template>
   <details class="cloud-disclosure" @toggle="($event.target as HTMLDetailsElement).open && refresh()">
-    <summary>图片生成工作流</summary>
-    <p v-if="connection?.image_workflow_path">当前使用 {{ connection.image_workflow_path }}</p>
+    <summary>图片生成工作流 <span class="config-state" :class="{ configured: connection?.image_output_node }">{{ connection?.image_output_node ? '已配置' : '待配置' }}</span></summary>
+    <p v-if="savedPath">已保存 <strong>{{ savedPath }}</strong></p>
     <p v-if="connection?.image_output_node && !preview">
       已保存节点 · 输出 {{ connection.image_output_node }} · 正向 {{ connection.image_positive_node }}
       <template v-if="connection.image_negative_node"> · 负向 {{ connection.image_negative_node }}</template>
       <template v-if="connection.image_reference_nodes?.length"> · 参考图 {{ connection.image_reference_nodes.join('、') }}</template>
       <template v-if="connection.image_dynamic_reference_capacity"> · 自动绑定最多 {{ connection.image_dynamic_reference_capacity }} 张参考图</template>
     </p>
-    <p v-if="!connection">请先保存云端连接。</p>
-    <form v-else class="image-workflow-form" @submit.prevent="save">
+    <p v-if="!connection">请先验证并保存 SSH 隧道。</p>
+    <form v-else @submit.prevent="save">
       <fieldset :disabled="disabled || loading || saving">
-        <label>ComfyUI API 工作流
+        <label class="workflow-field">云端 API 工作流
           <select v-model="path" @change="loadPreview">
             <option value="">{{ loading ? '正在读取…' : '请选择图片工作流' }}</option>
             <option v-for="item in paths" :key="item" :value="item">{{ item }}</option>
           </select>
         </label>
-        <label v-if="preview">图片保存节点
-          <select v-model="output" @change="updateMapping">
-            <option value="">请选择</option>
-            <option v-for="item in preview.outputs" :key="item.id" :value="item.id">{{ item.label }} · {{ item.id }}</option>
-          </select>
-        </label>
-        <template v-if="mapping">
-          <label>正向提示词节点
-            <select v-model="positive" required :disabled="!!mapping.dynamic_reference_capacity">
+        <div v-if="preview" class="field-row">
+          <label>图片输出节点
+            <select v-model="output" @change="updateMapping">
               <option value="">请选择</option>
-              <option v-for="item in mapping.prompts" :key="item.id" :value="item.id">{{ item.label }} · {{ item.id }}</option>
+              <option v-for="item in preview.outputs" :key="item.id" :value="item.id">{{ item.label }} · {{ item.id }}</option>
             </select>
           </label>
-          <label>负向提示词节点（可选）
-            <select v-model="negative" :disabled="!!mapping.dynamic_reference_capacity">
-              <option value="">使用工作流原值</option>
-              <option v-for="item in mapping.prompts" :key="item.id" :value="item.id" :disabled="item.id === positive">
-                {{ item.label }} · {{ item.id }}
-              </option>
-            </select>
-          </label>
-          <ol v-if="references.length">
+          <template v-if="mapping">
+            <label>正向提示词节点
+              <select v-model="positive" required :disabled="!!mapping.dynamic_reference_capacity">
+                <option value="">请选择</option>
+                <option v-for="item in mapping.prompts" :key="item.id" :value="item.id">{{ item.label }} · {{ item.id }}</option>
+              </select>
+            </label>
+            <label>负向提示词节点（可选）
+              <select v-model="negative" :disabled="!!mapping.dynamic_reference_capacity">
+                <option value="">使用工作流原值</option>
+                <option v-for="item in mapping.prompts" :key="item.id" :value="item.id" :disabled="item.id === positive">
+                  {{ item.label }} · {{ item.id }}
+                </option>
+              </select>
+            </label>
+          </template>
+        </div>
+        <template v-if="mapping">
+          <ol v-if="references.length" class="reference-nodes">
             <li v-for="id in references" :key="id">
               {{ mapping.inputs.find(item => item.id === id)?.label }} · {{ id }}
-              <button type="button" @click="references = references.filter(item => item !== id)">移除</button>
+              <button type="button" class="secondary-button" @click="references = references.filter(item => item !== id)">移除</button>
             </li>
           </ol>
           <p v-if="mapping.dynamic_reference_capacity">按镜头关联顺序自动绑定最多 {{ mapping.dynamic_reference_capacity }} 张参考图。</p>
@@ -156,19 +195,31 @@ async function save() {
           </label>
         </template>
         <div class="actions">
-          <button type="button" @click="refresh">刷新列表</button>
-          <button :disabled="!mapping || !positive || positive === negative">使用此工作流</button>
+          <button :disabled="!mapping || !positive || positive === negative" class="primary-button">{{ saving ? '保存中…' : '保存工作流' }}</button>
+          <button type="button" class="secondary-button" @click="refresh">刷新列表</button>
         </div>
       </fieldset>
-      <p v-if="!loading && !paths.length && !error">ComfyUI 工作流目录中没有可选的 JSON 文件。</p>
+      <p v-if="!loading && !paths.length && !error">云端工作流目录中没有 JSON 文件。</p>
       <p v-if="error" role="alert">{{ error }}</p>
     </form>
+    <details v-if="connection" class="advanced-config">
+      <summary>导入本地 API JSON</summary>
+      <form @submit.prevent="saveLocal">
+        <fieldset :disabled="disabled || loading || saving">
+          <label class="workflow-field">图片工作流文件
+            <input type="file" accept=".json,application/json" required @change="presetFile = ($event.target as HTMLInputElement).files?.[0]; localSaved = false">
+          </label>
+          <div class="field-row">
+            <label class="compact-field">正向节点 ID<input v-model.trim="localPositive" placeholder="FLUX 3 Klein 生产版可留空"></label>
+            <label class="compact-field">负向节点 ID（可选）<input v-model.trim="localNegative"></label>
+            <label class="compact-field">输出节点 ID<input v-model.trim="localOutput" placeholder="FLUX 3 Klein 生产版可留空"></label>
+          </div>
+          <label>参考图节点 ID（可选）<input v-model.trim="localReferences" placeholder="按使用顺序填写，以逗号分隔"></label>
+          <div class="actions"><button class="primary-button">保存图片工作流</button></div>
+        </fieldset>
+        <p v-if="localError" role="alert">{{ localError }}</p>
+        <p v-if="localSaved" role="status">已保存图片工作流。</p>
+      </form>
+    </details>
   </details>
 </template>
-
-<style scoped>
-.image-workflow-form fieldset { border: 0; padding: 0; margin: 0; display: grid; gap: .6rem; min-width: 0; }
-.image-workflow-form label { display: grid; gap: .25rem; }
-.image-workflow-form select { width: 100%; min-width: 0; }
-.actions { display: flex; flex-wrap: wrap; gap: .5rem; }
-</style>

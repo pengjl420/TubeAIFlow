@@ -113,16 +113,8 @@ export interface ShotImageJob {
 
 interface ShotImageRequest {
   generate_video?: boolean
-  port: number
   request_id: string
-  workflow?: string
-  use_saved_workflow?: boolean
-  positive_node?: string
-  negative_node?: string
-  output_node?: string
-  reference_nodes?: string[]
   skip_optional_assets?: string[]
-  expected_reference_hashes?: string[]
 }
 
 const imageJobs = (book: string, subject: string, asset: boolean) =>
@@ -176,6 +168,12 @@ export type SavedImageWorkflow = {
   image_output_node: string; image_positive_node: string; image_negative_node: string
 }
 type ImageNodeMapping = { positive_node: string; negative_node: string; output_node: string; reference_nodes: string[] }
+export const getDefaultShotConnection = async () =>
+  unwrap<ShotImageConnection | null>(await apiClient.get('/shot-image-connections/default'))
+export const saveDefaultShotConnection = async (port: number) =>
+  unwrap<ShotImageConnection>(await apiClient.put('/shot-image-connections/default', { port }))
+export const saveShotImageWorkflow = async (port: number, input: ImageNodeMapping & { workflow: string; filename: string }) =>
+  unwrap<SavedImageWorkflow>(await apiClient.put(`/shot-image-connections/${port}/image-workflow`, input))
 export interface ImageWorkflowPreview {
   sha256: string
   outputs: (VideoNode & { inputs: VideoNode[]; prompts: VideoNode[]; suggested_prompt: string | null; suggested_negative: string | null; dynamic_reference_capacity?: number })[]
@@ -196,7 +194,7 @@ export const selectComfyVideoWorkflow = async (port: number, input: VideoNodeMap
   unwrap<SavedVideoWorkflow>(await apiClient.put(`/shot-image-connections/${port}/video-workflow/select`, input))
 export const saveShotVideoWorkflow = async (port: number, input: VideoNodeMapping & { workflow: string }) =>
   unwrap<SavedVideoWorkflow>(await apiClient.put(`/shot-image-connections/${port}/video-workflow`, input))
-export const createShotVideoJob = async (book: string, shot: string, input: { port: number; request_id: string }) =>
+export const createShotVideoJob = async (book: string, shot: string, input: { request_id: string }) =>
   unwrap<ShotImageJob>(await apiClient.post(`${imageJobs(book, shot, false)}/video`, input))
 export const shotVideoUrl = (book: string, shot: string, id: string, filename: string) =>
   `${API_BASE_URL}${imageJobs(book, shot, false)}/${encodeURIComponent(id)}/videos/${encodeURIComponent(filename)}`

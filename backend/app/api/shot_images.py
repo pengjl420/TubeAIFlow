@@ -20,7 +20,9 @@ from app.database import get_session
 from app.infrastructure import credential_store
 from app.integrations import comfyui, ssh_tunnel
 from app.models.shot_book import BookAsset, BookAssetImage, BookShot, ShotBook, ShotFields
-from app.models.shot_image import ACTIVE_ASSET_STATUSES, ShotImageConnection, ShotImageJob, ShotMediaBatch
+from app.models.shot_image import (
+    ACTIVE_ASSET_STATUSES, ShotGenerationDefaults, ShotImageConnection, ShotImageJob, ShotMediaBatch,
+)
 from app.services import shot_image_queue
 from app.services.shot_references import MAX_REFERENCES, image_status, load_references
 
@@ -45,7 +47,7 @@ class TunnelSettings(BaseModel):
 
 
 class ImageRequest(BaseModel):
-    port: int = Field(ge=1024, le=65535)
+    port: int | None = Field(default=None, ge=1024, le=65535)
     request_id: UUID
     workflow: str | None = Field(default=None, max_length=2 * 1024 * 1024)
     positive_node: str = Field(default="", max_length=128)
@@ -68,6 +70,15 @@ class ImageNodeMapping(BaseModel):
 class SavedImageWorkflow(ImageNodeMapping):
     workflow: str = Field(min_length=1, max_length=2 * 1024 * 1024)
     remote_path: str = Field(min_length=1, max_length=512)
+
+
+class ImportedImageWorkflow(BaseModel):
+    workflow: str = Field(min_length=1, max_length=2 * 1024 * 1024)
+    filename: str = Field(min_length=1, max_length=512)
+    positive_node: str = Field(default="", max_length=128)
+    negative_node: str = Field(default="", max_length=128)
+    output_node: str = Field(default="", max_length=128)
+    reference_nodes: list[str] = Field(default_factory=list, max_length=MAX_REFERENCES)
 
 
 class RemoteImageWorkflow(ImageNodeMapping):
@@ -94,8 +105,12 @@ class RemoteVideoWorkflow(BaseModel):
 
 
 class VideoRequest(BaseModel):
-    port: int = Field(ge=1024, le=65535)
+    port: int | None = Field(default=None, ge=1024, le=65535)
     request_id: UUID
+
+
+class DefaultConnectionRequest(BaseModel):
+    port: int = Field(ge=1024, le=65535)
 
 
 class MediaBatchRequest(ImageRequest):
@@ -122,13 +137,46 @@ def list_connections(session: Session = Depends(get_session)):
     rows = session.exec(select(ShotImageConnection).order_by(
         ShotImageConnection.port,
     )).all()
-    return {"success": True, "data": [{
+    return {"success": True, "data": [_public_connection(row) for row in rows]}
+
+
+def _public_connection(row: ShotImageConnection) -> dict:
+    return {
         **row.model_dump(exclude={"credential_id", "ssh_password_credential_id",
                                   "video_workflow_json", "image_workflow_json"}),
         **_public_image_workflow(row),
         "ssh_auth": "password" if row.ssh_password_credential_id else "key",
         **_public_video_workflow(row),
-    } for row in rows]}
+    }
+
+
+def _default_connection(session: Session) -> ShotImageConnection | None:
+    defaults = session.get(ShotGenerationDefaults, 1)
+    return session.get(ShotImageConnection, defaults.port) if defaults else None
+
+
+@router.get(CONNECTIONS + "/default")
+def get_default_connection(session: Session = Depends(get_session)):
+    connection = _default_connection(session)
+    return {"success": True, "data": _public_connection(connection) if connection else None}
+
+
+@router.put(CONNECTIONS + "/default")
+def save_default_connection(payload: DefaultConnectionRequest, session: Session = Depends(get_session)):
+    connection = session.get(ShotImageConnection, payload.port)
+    if connection is None:
+        raise HTTPException(404, "请先保存 SSH 隧道连接。")
+    session.execute(insert(ShotGenerationDefaults).values(id=1, port=connection.port)
+                    .on_conflict_do_update(index_elements=["id"], set_={"port": connection.port}))
+    session.commit()
+    return {"success": True, "data": _public_connection(connection)}
+
+
+def _generation_connection(session: Session, port: int | None) -> ShotImageConnection:
+    connection = session.get(ShotImageConnection, port) if port is not None else _default_connection(session)
+    if connection is None:
+        raise HTTPException(422, "请在云 GPU 平台保存默认 ComfyUI 连接。")
+    return connection
 
 
 @router.post(CONNECTIONS + "/check")
@@ -187,6 +235,7 @@ def _redact(value: str, token: str, password: str | None) -> str:
 
 def _save_credentials(session: Session, row: ShotImageConnection | None, payload: TunnelSettings,
                       token: str, password: str) -> None:
+    is_new = row is None
     if row is None:
         row = ShotImageConnection(port=payload.port, credential_id="", ssh_host=payload.ssh_host,
                                   ssh_user=payload.ssh_user, ssh_port=payload.ssh_port,
@@ -201,6 +250,13 @@ def _save_credentials(session: Session, row: ShotImageConnection | None, payload
                 replaced.append(getattr(row, field))
                 setattr(row, field, credential_id)
         session.add(row)
+        if is_new:
+            session.flush()
+            another_port = session.exec(select(ShotImageConnection.port).where(
+                ShotImageConnection.port != row.port,
+            ).limit(1)).first()
+            if another_port is None:
+                session.add(ShotGenerationDefaults(port=row.port))
         session.commit()
     except Exception as exc:
         for credential_id in created:
@@ -512,6 +568,15 @@ def select_remote_image_workflow(port: int, payload: RemoteImageWorkflow, sessio
     raw = _fetch_remote_workflow(session, port, payload.path)
     if hashlib.sha256(raw.encode()).hexdigest() != payload.sha256:
         raise HTTPException(409, {"error": "云端工作流已修改，请重新选择并核对节点。"})
+    return _save_image_workflow(port, raw, payload.path, ImageNodeMapping(**payload.model_dump()), session)
+
+
+@router.put(CONNECTIONS + "/{port}/image-workflow")
+def save_image_workflow(port: int, payload: ImportedImageWorkflow, session: Session = Depends(get_session)):
+    return _save_image_workflow(port, payload.workflow, payload.filename, payload, session)
+
+
+def _save_image_workflow(port: int, raw: str, path: str, payload: ImageNodeMapping | ImportedImageWorkflow, session: Session):
     connection = session.get(ShotImageConnection, port)
     if connection is None:
         raise HTTPException(404, "请先保存 SSH 隧道连接。")
@@ -519,23 +584,27 @@ def select_remote_image_workflow(port: int, payload: RemoteImageWorkflow, sessio
         token = shot_image_queue.connection_token(connection)
         if len(token) >= 8 and token in raw:
             raise ValueError("请先将 Token 从工作流中移除。")
-        outputs = _workflow_node_choices(_parse_workflow(raw), image=True)
-        output = next((item for item in outputs if item["id"] == payload.output_node), None)
+        workflow = _parse_workflow(raw)
+        mapping = payload.model_dump(include=set(ImageNodeMapping.model_fields))
+        if isinstance(payload, ImportedImageWorkflow) and _is_flux_klein_production(workflow, payload.output_node or "9"):
+            mapping["positive_node"] = payload.positive_node or "4"
+            mapping["output_node"] = payload.output_node or "9"
+        outputs = _workflow_node_choices(workflow, image=True)
+        output = next((item for item in outputs if item["id"] == mapping["output_node"]), None)
         if output is None:
             raise ValueError("请选择有效的图片保存节点。")
         prompts = {item["id"] for item in output["prompts"]}
         inputs = {item["id"] for item in output["inputs"]}
-        if (payload.positive_node not in prompts or payload.positive_node == payload.negative_node
+        if (mapping["positive_node"] not in prompts or mapping["positive_node"] == payload.negative_node
                 or (payload.negative_node and payload.negative_node not in prompts)):
             raise ValueError("请选择不同且已接入图片输出的提示词节点。")
         if len(set(payload.reference_nodes)) != len(payload.reference_nodes) or not set(payload.reference_nodes) <= inputs:
             raise ValueError("请选择不同且已接入图片输出的 LoadImage 节点。")
-        mapping = payload.model_dump(exclude={"path", "sha256"})
         if output.get("dynamic_reference_capacity"):
-            if payload.positive_node != "4" or payload.negative_node not in {"", "5"}:
-                raise ValueError("FLUX 3 Klein 生产工作流的正向节点为 4，负向节点为 5。")
+            if mapping["positive_node"] != "4" or payload.negative_node not in {"", "5"} or payload.reference_nodes:
+                raise ValueError("FLUX 3 Klein 生产工作流自动绑定参考图，正向节点为 4，负向节点为 5。")
             mapping["negative_node"] = "5"
-        spec = SavedImageWorkflow(workflow=raw, remote_path=payload.path, **mapping)
+        spec = SavedImageWorkflow(workflow=raw, remote_path=path, **mapping)
     except (ValueError, RecursionError, comfyui.ComfyError) as exc:
         raise HTTPException(422, {"error": str(exc)}) from exc
     connection.image_workflow_json = spec.model_dump_json()
@@ -670,10 +739,8 @@ def enqueue_video(book_id: str, shot_id: str, payload: VideoRequest, session: Se
     existing = _existing_request(session, request_id, book_id, shot_id, None, "video")
     if existing:
         return {"success": True, "data": _public(existing)}
-    connection = session.get(ShotImageConnection, payload.port)
-    if connection is None:
-        raise HTTPException(422, "请先检查并保存 SSH 隧道连接。")
-    _reserve_generation(session, book_id, payload.port)
+    connection = _generation_connection(session, payload.port)
+    _reserve_generation(session, book_id, connection.port)
     try:
         job = _new_video_job(connection, shot, request_id, str(get_settings().workspace_dir.resolve()))
     except (ValueError, RecursionError) as exc:
@@ -794,9 +861,8 @@ def enqueue(book_id: str, scope: Scope, subject_id: str, payload: ImageRequest, 
         if subject.reference_mode != "generate" or not subject.reference_prompt.strip():
             raise HTTPException(422, "该资产需要人工提供参考图。")
         fields = ShotFields(visual_description=subject.display_name, image_prompt=subject.reference_prompt)
-    connection = session.get(ShotImageConnection, payload.port)
-    if connection is None:
-        raise HTTPException(422, "请先检查并保存 SSH 隧道连接。")
+    connection = _generation_connection(session, payload.port)
+    payload = payload.model_copy(update={"port": connection.port})
     if batch is None:
         _reserve_generation(session, book_id, payload.port)
     job_id = uuid4().hex
@@ -879,8 +945,8 @@ def create_media_batch(book_id: str, payload: MediaBatchRequest, session: Sessio
         return {"success": True, "data": _batch_summary(_require_batch(session, book_id, batch_id))}
     if session.get(ShotBook, book_id) is None:
         raise HTTPException(404, "视频不存在。")
-    connection = session.get(ShotImageConnection, payload.port)
-    if connection is None or not connection.video_workflow_json:
+    connection = _generation_connection(session, payload.port)
+    if not connection.video_workflow_json:
         raise HTTPException(422, "请先为云端连接保存图生视频工作流。")
     query = select(BookShot).where(BookShot.book_id == book_id).order_by(BookShot.shot_order)
     wanted = set(payload.shot_ids or [])
@@ -891,7 +957,7 @@ def create_media_batch(book_id: str, payload: MediaBatchRequest, session: Sessio
     if missing:
         raise HTTPException(422, "请先补齐图片和视频提示词：" + "、".join(missing[:10])
                             + (f" 等 {len(missing)} 镜" if len(missing) > 10 else ""))
-    batch = ShotMediaBatch(id=batch_id, book_id=book_id, port=payload.port,
+    batch = ShotMediaBatch(id=batch_id, book_id=book_id, port=connection.port,
                            workspace=str(get_settings().workspace_dir.resolve()), created_at=time.time())
     try:
         session.add(batch)
@@ -903,7 +969,9 @@ def create_media_batch(book_id: str, payload: MediaBatchRequest, session: Sessio
             raise HTTPException(409, "请先完成或处理此视频和云端连接上的现有生成任务。")
         items = []
         for shot in shots:
-            image_payload = payload.model_copy(update={"generate_video": True, "request_id": uuid4()})
+            image_payload = payload.model_copy(update={
+                "port": connection.port, "generate_video": True, "request_id": uuid4(),
+            })
             try:
                 image_id = enqueue(book_id, "shots", shot.shot_id, image_payload, session, batch=batch)["data"]["id"]
             except HTTPException as exc:

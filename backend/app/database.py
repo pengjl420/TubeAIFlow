@@ -12,7 +12,7 @@ from sqlmodel import Session, SQLModel, create_engine
 from app.config import DATABASE_PATH
 
 
-LATEST_SCHEMA_VERSION = 40
+LATEST_SCHEMA_VERSION = 41
 logger = logging.getLogger(__name__)
 
 
@@ -768,6 +768,7 @@ def _apply_migrations() -> None:
     migrations[38] = []
     migrations[39] = []
     migrations[40] = []
+    migrations[41] = []
     with engine.begin() as connection:
         connection.exec_driver_sql(
             "CREATE TABLE IF NOT EXISTS schema_migrations "
@@ -868,6 +869,14 @@ def _apply_migrations() -> None:
                     index = next(index for index in ShotImageJob.__table__.indexes
                                  if index.name == "ix_shot_image_job_inflight_port")
                     index.create(connection, checkfirst=True)
+            if version == 41:
+                from app.models.shot_image import ShotGenerationDefaults
+
+                ShotGenerationDefaults.__table__.create(connection, checkfirst=True)
+                connection.exec_driver_sql(
+                    "INSERT OR IGNORE INTO shot_generation_defaults (id, port) "
+                    "SELECT 1, MIN(port) FROM shot_image_connections HAVING COUNT(*) = 1"
+                )
             connection.exec_driver_sql(
                 "INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)",
                 (version, utc_now_iso()),

@@ -24,7 +24,7 @@ from app.main import app
 from app.models.shot_book import (
     BOOK_TABLES, BookAsset, BookAssetImage, BookCue, BookIssue, BookShot, BookShotAsset, BookShotCue, ShotBook,
 )
-from app.models.shot_image import ShotImageConnection, ShotImageJob, ShotMediaBatch
+from app.models.shot_image import ShotGenerationDefaults, ShotImageConnection, ShotImageJob, ShotMediaBatch
 from app.services import shot_image_queue as queue
 
 
@@ -32,7 +32,7 @@ from app.services import shot_image_queue as queue
 def setup(tmp_path, monkeypatch):
     engine = create_engine(f"sqlite:///{tmp_path / 'db.sqlite'}")
     for model in (ShotBook, BookShot, BookAsset, BookAssetImage, BookShotAsset, BookCue, BookShotCue, BookIssue,
-                  ShotImageConnection, ShotImageJob, ShotMediaBatch):
+                  ShotImageConnection, ShotGenerationDefaults, ShotImageJob, ShotMediaBatch):
         model.__table__.create(engine)
     with Session(engine) as session:
         session.add(ShotBook(id="book", workbook_name="shots.xlsx", project_title="Example", schema_version="1",
@@ -123,9 +123,9 @@ def test_delete_shot_and_book_respect_dependencies_and_keep_local_files(setup, t
     assert archive.read_bytes() == b"archive"
 
 
-def mock_http(monkeypatch, callback):
+def mock_http(monkeypatch, callback, *, ports=(8189,)):
     def client(port, token):
-        assert port == 8189
+        assert port in ports
         return httpx.Client(base_url="http://127.0.0.1:8189", transport=httpx.MockTransport(callback),
                             headers={"Authorization": f"Bearer {token}"})
 
@@ -675,7 +675,7 @@ def test_video_waits_for_archived_image_and_regeneration_uses_latest_image(setup
     assert "video_workflow_json" not in public
 
     def enqueue(path=JOBS, **extra):
-        response = api.post(path, json={"port": 8189, "request_id": str(uuid4()), **extra})
+        response = api.post(path, json={"request_id": str(uuid4()), **extra})
         assert response.status_code == 202, response.text
         return response.json()["data"]["id"]
 
@@ -719,6 +719,41 @@ def test_video_waits_for_archived_image_and_regeneration_uses_latest_image(setup
     assert process(engine) and process(engine) and process(engine)
     assert submitted[-1]["6"]["inputs"]["value"] == 5
     assert next(job for job in api.get(JOBS).json()["data"] if job["videos"])["id"] == second_video
+
+
+def test_global_default_can_switch_connections_and_use_an_imported_image_workflow(setup, monkeypatch):
+    api, engine = setup
+    default_url = "/api/shot-image-connections/default"
+    request = {"request_id": str(uuid4())}
+    assert api.get(default_url).json()["data"] is None
+    assert api.post(JOBS, json=request).status_code == 422
+    assert api.put(default_url, json={"port": 8190}).status_code == 404
+
+    mock_http(monkeypatch, lambda _: httpx.Response(200, json={"devices": []}), ports=(8189, 8190))
+    assert check(api).status_code == 200
+    assert check(api, port=8190).status_code == 200
+    assert api.get(default_url).json()["data"]["port"] == 8189
+    assert api.put(default_url, json={"port": 8190}).status_code == 200
+
+    path = Path(__file__).resolve().parents[3] / "examples" / "flux3_klein_production_api.json"
+    response = api.put("/api/shot-image-connections/8190/image-workflow", json={
+        "filename": path.name, "workflow": path.read_text(encoding="utf-8"),
+    })
+    assert response.status_code == 200, response.text
+    state = api.get(default_url).json()["data"]
+    assert state["image_workflow_path"] == path.name
+    assert state["image_output_node"] == "9"
+    assert "credential_id" not in state and "image_workflow_json" not in state
+
+    response = api.post(JOBS, json=request)
+    assert response.status_code == 202, response.text
+    job = response.json()["data"]
+    assert job["port"] == 8190
+
+    assert api.put(default_url, json={"port": 8189}).status_code == 200
+    assert api.post(JOBS, json=request).json()["data"]["id"] == job["id"]
+    with Session(engine) as session:
+        assert session.get(ShotImageJob, job["id"]).port == 8190
 
 
 def test_select_remote_image_workflow_and_snapshot_for_new_jobs(setup, monkeypatch):
@@ -978,7 +1013,9 @@ def test_media_batch_waits_for_every_image_and_preserves_order_through_merge(set
     monkeypatch.setattr(queue, "_dispatch", dispatch)
     monkeypatch.setattr(queue, "_download", download)
     url = "/api/shot-books/book/media-batches"
-    request = {"port": 8189, "request_id": str(uuid4()), "use_saved_workflow": True}
+    default_url = "/api/shot-image-connections/default"
+    assert api.put(default_url, json={"port": 8189}).status_code == 200
+    request = {"request_id": str(uuid4())}
     response = api.post(url, json=request)
     assert response.status_code == 202, response.text
     batch_id = response.json()["data"]["id"]
@@ -1157,6 +1194,7 @@ def test_v32_connection_migrates_without_replacing_saved_token(tmp_path, monkeyp
             row = session.get(ShotImageConnection, 8189)
             assert row.credential_id == "saved-token"
             assert row.ssh_password_credential_id == ""
+            assert session.get(ShotGenerationDefaults, 1).port == 8189
             job = session.get(ShotImageJob, "old")
             assert (job.shot_id, job.asset_id, job.prompt_id, job.references_json) == ("s1", None, "remote-1", "[]")
     finally:

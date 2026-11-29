@@ -8,7 +8,7 @@ const VisualStyles = () => import('./pages/VisualStyles.vue')
 
 const router = createRouter({
   history: createWebHistory(),
-  scrollBehavior: () => ({ top: 0 }),
+  scrollBehavior: to => to.path === '/cloud-gpu' && to.hash === '#comfyui' ? { el: to.hash } : { top: 0 },
   routes: [
     { path: '/', redirect: '/voice-generation' },
     { path: '/styles', component: VisualStyles, meta: { title: '风格中心' } },

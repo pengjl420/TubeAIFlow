@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue'
 import { RefreshCw, Power, Square, Settings2, X, ScrollText, Clock } from 'lucide-vue-next'
+import CloudGenerationSettings from '../components/common/CloudGenerationSettings.vue'
 import ComputePowerSchedules from '../components/ComputePowerSchedules.vue'
 import { confirmAction } from '../services/feedback'
 import { ApiError } from '../api/client'
@@ -97,7 +98,7 @@ onUnmounted(() => { disposed = true; if (timer) clearInterval(timer) })
 
 <template>
   <div class="gpu-page">
-    <header class="gpu-header compact-header taf-view-heading"><div><h1>云 GPU 平台</h1><p>查看实例状态，手动或定时开关机。</p></div><div class="header-actions"><span class="refresh-label">每 5 秒自动刷新</span><button :disabled="refreshing" @click="refresh"><RefreshCw :size="15" />{{ refreshing ? '刷新中…' : '刷新' }}</button><RouterLink class="mode" to="/settings/cloud-gpu"><Settings2 :size="15" />连接设置</RouterLink></div></header>
+    <header class="gpu-header compact-header taf-view-heading"><div><h1>云 GPU 平台</h1><p>查看实例状态，手动或定时开关机。</p></div><div class="header-actions"><RouterLink class="mode" to="/cloud-gpu#comfyui">ComfyUI 生成配置</RouterLink><span class="refresh-label">每 5 秒自动刷新</span><button :disabled="refreshing" @click="refresh"><RefreshCw :size="15" />{{ refreshing ? '刷新中…' : '刷新' }}</button><RouterLink class="mode" to="/settings/cloud-gpu"><Settings2 :size="15" />连接设置</RouterLink></div></header>
     <p v-if="error" class="error-box" role="alert">{{ error }}</p>
     <div class="connection-strip">
       <span class="connection-count">{{ connections.length }} 个连接</span>
@@ -127,6 +128,7 @@ onUnmounted(() => { disposed = true; if (timer) clearInterval(timer) })
         <tr v-if="!resources.length"><td colspan="6" class="empty">{{ refreshing ? '正在读取实例…' : '暂无实例，请检查连接配置和查询范围。' }}</td></tr>
       </tbody></table></div>
     </section>
+    <CloudGenerationSettings />
     <dialog v-if="logTarget" ref="logDialog" class="log-drawer" aria-labelledby="gpu-log-title" @close="logTarget = null"><div class="section-heading"><h2 id="gpu-log-title">操作日志</h2><button autofocus aria-label="关闭操作日志" @click="logDialog?.close()"><X :size="18" /></button></div><p>{{ logTarget.connection.name }} · {{ logTarget.name || logTarget.instance_id }}</p><p class="muted">{{ logTarget.instance_id }} · 本次页面会话全部操作记录</p><p v-if="!logs.length" class="empty">此实例暂无操作记录。</p><ol class="log-list"><li v-for="(entry, index) in logs" :key="index"><time>{{ entry.time }}</time><strong>{{ entry.operation }}</strong><p>{{ entry.result }}</p></li></ol></dialog>
     <ComputePowerSchedules v-if="scheduleTarget" :instance="scheduleTarget" :connection-id="scheduleTarget.connection.id"
       :connection-name="scheduleTarget.connection.name" @close="scheduleTarget = null" />

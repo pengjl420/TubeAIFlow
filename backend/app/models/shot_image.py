@@ -24,6 +24,13 @@ class ShotImageConnection(SQLModel, table=True):
     image_workflow_json: str = Field(default="", sa_column_kwargs={"server_default": ""})
 
 
+class ShotGenerationDefaults(SQLModel, table=True):
+    __tablename__ = "shot_generation_defaults"
+
+    id: int = Field(default=1, primary_key=True)
+    port: int = Field(foreign_key="shot_image_connections.port")
+
+
 class ShotImageJob(SQLModel, table=True):
     __tablename__ = "shot_image_jobs"
     __table_args__ = (

@@ -810,6 +810,106 @@ def test_flux3_template_submits_only_mapped_reference_inputs(count):
         assert links == {f"images.image{index}": [node, 0] for index, node in enumerate(nodes[:count], start)}
 
 
+FLUX_PRODUCTION_PATH = Path(__file__).resolve().parents[3] / "examples" / "flux3_klein_production_api.json"
+
+
+@pytest.mark.parametrize("count", range(6))
+def test_flux_production_compiles_reference_slots_and_sampling_defaults(count, monkeypatch):
+    def seed(bits):
+        assert bits == 63
+        return 2**62
+
+    monkeypatch.setattr(shot_images.secrets, "randbits", seed)
+    raw = FLUX_PRODUCTION_PATH.read_text(encoding="utf-8")
+    payload = shot_images.ImageRequest(port=8189, request_id=uuid4(), workflow=raw)
+    references = [
+        {"display_name": f"Asset {index}", "variant_key": "main", "usage_note": "Match subject"}
+        for index in range(count)
+    ]
+    compiled, output, template_hash = shot_images.compile_workflow(
+        payload, SimpleNamespace(style_prompt="Film grain", style_negative_prompt=""),
+        shot_images.ShotFields(visual_description="Shot", image_prompt="Lighthouse",
+                               negative_prompt="Blur" if count else ""),
+        "job", references, vary_seed=True,
+    )
+    graph = json.loads(compiled)
+    sampler = graph["7"]["inputs"]
+    assert output == "9"
+    assert template_hash == hashlib.sha256(raw.encode()).hexdigest()
+    assert graph["6"]["inputs"] == {"width": 1280, "height": 720, "batch_size": 1}
+    assert (sampler["steps"], sampler["cfg"], sampler["seed"]) == (16, 1.5 if count else 1, 2**62)
+    assert graph["4"]["inputs"]["text"].startswith("Film grain\n\nLighthouse")
+    assert graph["5"]["inputs"]["text"] == ("Blur" if count else "")
+    nodes = [str(31 + index) for index in range(count)]
+    assert [key for key, node in graph.items() if node["class_type"] == "LoadImage"] == nodes
+    assert [item["node"] for item in references] == nodes
+    if count:
+        assert (sampler["positive"], sampler["negative"]) == (["17", 0], ["17", 1])
+        assert graph["17"] == {"class_type": "ReferenceMultiLatent", "inputs": {
+            "positive": ["4", 0], "negative": ["5", 0], "vae": ["3", 0],
+            "resolution": "resize", "resolution.megapixels": 1.0,
+            **{f"images.image{index}": [node, 0] for index, node in enumerate(nodes)},
+        }}
+    else:
+        assert "17" not in graph
+        assert (sampler["positive"], sampler["negative"]) == (["4", 0], ["5", 0])
+
+
+def test_flux_production_remote_selection_uploads_five_references(setup, monkeypatch):
+    api, engine = setup
+    graph = json.loads(FLUX_PRODUCTION_PATH.read_text(encoding="utf-8"))
+    uploaded = []
+
+    def remote(request):
+        if request.url.path == "/system_stats":
+            return httpx.Response(200, json={"devices": []})
+        if request.url.path == "/userdata/workflows/flux3_klein_production_api.json":
+            return httpx.Response(200, json=graph)
+        if request.url.path == "/upload/image":
+            name = re.search(rb'filename="([^"]+)"', request.content)[1].decode()
+            uploaded.append(name)
+            return httpx.Response(200, json={"name": name, "subfolder": "", "type": "input"})
+        assert request.url.path == "/prompt"
+        prompt = json.loads(request.content)["prompt"]
+        assert [prompt[str(node)]["inputs"]["image"] for node in range(31, 36)] == uploaded
+        assert "参考图 5 Asset 4" in prompt["4"]["inputs"]["text"]
+        assert prompt["5"]["inputs"]["text"] == "blur\n\nrain"
+        return httpx.Response(200, json={"prompt_id": "flux-production-5"})
+
+    mock_http(monkeypatch, remote)
+    assert check(api).status_code == 200
+    path = "flux3_klein_production_api.json"
+    url = "/api/shot-image-connections/8189/image-workflow"
+    preview = api.get(f"{url}/preview", params={"path": path}).json()["data"]
+    output, = preview["outputs"]
+    assert (output["id"], output["suggested_prompt"], output["suggested_negative"]) == ("9", "4", "5")
+    assert output["dynamic_reference_capacity"] == 5 and output["inputs"] == []
+    response = api.put(f"{url}/select", json={
+        "path": path, "sha256": preview["sha256"], "output_node": "9", "positive_node": "4",
+    })
+    assert response.status_code == 200, response.text
+    assert response.json()["data"]["image_dynamic_reference_capacity"] == 5
+    with Session(engine) as session:
+        for index in range(5):
+            asset_id = f"ref-{index}"
+            session.add(BookAsset(book_id="book", asset_id=asset_id, asset_type="person", entity_id=asset_id,
+                                  variant_key="main", display_name=f"Asset {index}", reference_mode="manual"))
+            session.add(BookShotAsset(book_id="book", shot_id="s1", asset_id=asset_id, ref_order=index,
+                                      usage_note="Match subject"))
+        session.commit()
+    buffer = io.BytesIO()
+    Image.new("RGB", (8, 4), "red").save(buffer, "PNG")
+    for index in range(5):
+        response = api.put(f"/api/shot-books/book/assets/ref-{index}/image",
+                           files={"file": ("ref.png", buffer.getvalue(), "image/png")})
+        assert response.status_code == 200, response.text
+    response = api.post(JOBS, json={"port": 8189, "request_id": str(uuid4()), "use_saved_workflow": True})
+    assert response.status_code == 202, response.text
+    assert process(engine)
+    assert len(uploaded) == 5
+    assert api.get(JOBS).json()["data"][0]["prompt_id"] == "flux-production-5"
+
+
 def test_media_batch_waits_for_every_image_and_preserves_order_through_merge(setup, monkeypatch):
     api, engine = setup
     workflow = {

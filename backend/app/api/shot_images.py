@@ -264,6 +264,59 @@ def _vary_seeds(workflow: dict) -> None:
                 node["inputs"][key] = secrets.randbits(32)
 
 
+def _is_flux_klein_production(workflow: dict, output: str) -> bool:
+    if output != "9" or any(node in workflow for node in ("17", "31", "32", "33", "34", "35")):
+        return False
+    classes = ("UNETLoader", "CLIPLoader", "VAELoader", "CLIPTextEncode", "CLIPTextEncode",
+               "EmptyFlux2LatentImage", "KSampler", "VAEDecode", "SaveImage")
+    if any(workflow.get(str(index), {}).get("class_type") != name
+           for index, name in enumerate(classes, 1)):
+        return False
+    sampler = workflow["7"]["inputs"]
+    decoder = workflow["8"]["inputs"]
+    return (
+        workflow["1"]["inputs"].get("unet_name") == "flux3-image-klein-int8-convrot.safetensors"
+        and workflow["2"]["inputs"].get("type") == "flux3"
+        and sampler.get("model") == ["1", 0]
+        and sampler.get("positive") == ["4", 0]
+        and sampler.get("negative") == ["5", 0]
+        and sampler.get("latent_image") == ["6", 0]
+        and decoder.get("samples") == ["7", 0]
+        and decoder.get("vae") == ["3", 0]
+        and workflow["9"]["inputs"].get("images") == ["8", 0]
+    )
+
+
+def _prepare_flux_klein(workflow: dict, count: int, *, vary_seed: bool) -> list[str]:
+    size = workflow["6"]["inputs"]
+    if any(type(value) is not int or value < 16 or value % 16
+           for value in (size.get("width"), size.get("height"))):
+        raise ValueError("FLUX 3 Klein 的宽和高必须为 16 的正整数倍。")
+    sampler = workflow["7"]["inputs"]
+    steps = sampler.setdefault("steps", 16)
+    if type(steps) is not int or not 1 <= steps <= 10000:
+        raise ValueError("FLUX 3 Klein 的采样步数必须为 1 至 10000 的整数。")
+    cfg = sampler.setdefault("cfg", 1)
+    if type(cfg) not in (int, float) or not 0 <= cfg <= 100:
+        raise ValueError("FLUX 3 Klein 的 CFG 必须为 0 至 100 的数值。")
+    if vary_seed or "seed" not in sampler:
+        sampler["seed"] = secrets.randbits(63)
+    elif type(sampler["seed"]) is not int or not 0 <= sampler["seed"] < 2**64:
+        raise ValueError("FLUX 3 Klein 的种子必须为无符号 64 位整数。")
+
+    nodes = [str(31 + index) for index in range(count)]
+    if nodes:
+        inputs = {"positive": ["4", 0], "negative": ["5", 0], "vae": ["3", 0],
+                  "resolution": "resize", "resolution.megapixels": 1.0}
+        for index, node_id in enumerate(nodes):
+            # The queue replaces this value with the uploaded filename before submission.
+            workflow[node_id] = {"class_type": "LoadImage", "inputs": {"image": ""}}
+            inputs[f"images.image{index}"] = [node_id, 0]
+        workflow["17"] = {"class_type": "ReferenceMultiLatent", "inputs": inputs}
+        sampler.update(positive=["17", 0], negative=["17", 1])
+    return nodes
+
+
 def _compile_video(payload: VideoWorkflow, prompt: str, job_id: str, duration_ms: int | None = None) -> str:
     workflow = _parse_workflow(payload.workflow)
     if payload.output_node not in workflow:
@@ -382,9 +435,12 @@ def _workflow_node_choices(workflow: dict, *, image: bool) -> list[dict]:
             if image:
                 negative_only = _output_dependencies(workflow, *negative) - _output_dependencies(workflow, *positive)
                 exclusions = [item["id"] for item in prompts if item["id"] in negative_only]
-                outputs.append({**choice(output_id), "inputs": inputs, "prompts": prompts,
+                image_output = {**choice(output_id), "inputs": inputs, "prompts": prompts,
                                 "suggested_prompt": preferred[0] if len(preferred) == 1 else None,
-                                "suggested_negative": exclusions[0] if len(exclusions) == 1 else None})
+                                "suggested_negative": exclusions[0] if len(exclusions) == 1 else None}
+                if _is_flux_klein_production(workflow, output_id):
+                    image_output["dynamic_reference_capacity"] = MAX_REFERENCES
+                outputs.append(image_output)
                 continue
             outputs.append({**choice(output_id), "inputs": inputs, "prompts": prompts,
                             "durations": durations,
@@ -424,11 +480,21 @@ def select_remote_video_workflow(port: int, payload: RemoteVideoWorkflow, sessio
 
 def _public_image_workflow(connection: ShotImageConnection) -> dict:
     spec = json.loads(connection.image_workflow_json or "{}")
-    return {"image_workflow_path": spec.get("remote_path", ""),
-            "image_output_node": spec.get("output_node", ""),
-            "image_positive_node": spec.get("positive_node", ""),
-            "image_negative_node": spec.get("negative_node", ""),
-            "image_reference_nodes": spec.get("reference_nodes", [])}
+    result = {
+        "image_workflow_path": spec.get("remote_path", ""),
+        "image_output_node": spec.get("output_node", ""),
+        "image_positive_node": spec.get("positive_node", ""),
+        "image_negative_node": spec.get("negative_node", ""),
+        "image_reference_nodes": spec.get("reference_nodes", []),
+    }
+    if result["image_output_node"] == "9" and result["image_positive_node"] == "4":
+        try:
+            workflow = _parse_workflow(spec.get("workflow", ""))
+        except ValueError:
+            return result
+        if _is_flux_klein_production(workflow, "9"):
+            result["image_dynamic_reference_capacity"] = MAX_REFERENCES
+    return result
 
 
 @router.get(CONNECTIONS + "/{port}/image-workflow/preview")
@@ -464,8 +530,12 @@ def select_remote_image_workflow(port: int, payload: RemoteImageWorkflow, sessio
             raise ValueError("请选择不同且已接入图片输出的提示词节点。")
         if len(set(payload.reference_nodes)) != len(payload.reference_nodes) or not set(payload.reference_nodes) <= inputs:
             raise ValueError("请选择不同且已接入图片输出的 LoadImage 节点。")
-        spec = SavedImageWorkflow(workflow=raw, remote_path=payload.path,
-                                  **payload.model_dump(exclude={"path", "sha256"}))
+        mapping = payload.model_dump(exclude={"path", "sha256"})
+        if output.get("dynamic_reference_capacity"):
+            if payload.positive_node != "4" or payload.negative_node not in {"", "5"}:
+                raise ValueError("FLUX 3 Klein 生产工作流的正向节点为 4，负向节点为 5。")
+            mapping["negative_node"] = "5"
+        spec = SavedImageWorkflow(workflow=raw, remote_path=payload.path, **mapping)
     except (ValueError, RecursionError, comfyui.ComfyError) as exc:
         raise HTTPException(422, {"error": str(exc)}) from exc
     connection.image_workflow_json = spec.model_dump_json()
@@ -519,13 +589,25 @@ def compile_workflow(payload: ImageRequest, book: ShotBook, fields: ShotFields, 
         raise ValueError("请先为云端连接保存图片工作流。")
     workflow = _parse_workflow(raw)
     positive, negative, output = payload.positive_node, payload.negative_node, payload.output_node
+    production = _is_flux_klein_production(workflow, output or "9")
+    if production:
+        if positive not in {"", "4"} or negative not in {"", "5"} or any(payload.reference_nodes):
+            raise ValueError("FLUX 3 Klein 生产工作流自动分配参考图，正向节点为 4，负向节点为 5。")
+        positive, negative, output = "4", "5", "9"
     if not positive or positive == negative or output not in workflow:
         raise ValueError("请填写正向文本节点和正式输出节点，正负向节点须不同。")
     positive_text = "\n\n".join(filter(None, (book.style_prompt, fields.image_prompt)))
     negative_text = "\n\n".join(filter(None, (book.style_negative_prompt, fields.negative_prompt)))
-    if vary_seed:
-        _vary_seeds(workflow)
     nodes = payload.reference_nodes[:len(references)]
+    if production:
+        if len(references) > MAX_REFERENCES:
+            raise ValueError(f"FLUX 3 Klein 最多使用 {MAX_REFERENCES} 张参考图。")
+        nodes = _prepare_flux_klein(workflow, len(references), vary_seed=vary_seed)
+        sampler = workflow["7"]["inputs"]
+        if negative_text.strip() and sampler["cfg"] == 1:
+            sampler["cfg"] = 1.5
+    elif vary_seed:
+        _vary_seeds(workflow)
     mapped = {node for node in nodes if node}
     if references:
         if len(mapped) != sum(bool(node) for node in nodes):

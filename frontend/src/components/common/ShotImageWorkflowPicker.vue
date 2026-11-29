@@ -48,10 +48,10 @@ function updateMapping() {
   const selected = mapping.value
   const saved = props.connection
   const restore = savedPath.value === path.value && output.value === saved?.image_output_node
-  positive.value = restore
+  positive.value = restore && !selected?.dynamic_reference_capacity
     ? selected?.prompts.find(item => item.id === saved?.image_positive_node)?.id || ''
     : selected?.suggested_prompt || (selected?.prompts.length === 1 ? selected.prompts[0].id : '')
-  negative.value = restore
+  negative.value = restore && !selected?.dynamic_reference_capacity
     ? selected?.prompts.find(item => item.id === saved?.image_negative_node)?.id || ''
     : selected?.suggested_negative || ''
   references.value = []
@@ -109,13 +109,14 @@ async function save() {
       已保存节点 · 输出 {{ connection.image_output_node }} · 正向 {{ connection.image_positive_node }}
       <template v-if="connection.image_negative_node"> · 负向 {{ connection.image_negative_node }}</template>
       <template v-if="connection.image_reference_nodes?.length"> · 参考图 {{ connection.image_reference_nodes.join('、') }}</template>
+      <template v-if="connection.image_dynamic_reference_capacity"> · 自动绑定最多 {{ connection.image_dynamic_reference_capacity }} 张参考图</template>
     </p>
     <p v-if="!connection">请先保存云端连接。</p>
     <form v-else class="image-workflow-form" @submit.prevent="save">
       <fieldset :disabled="disabled || loading || saving">
         <label>ComfyUI API 工作流
           <select v-model="path" @change="loadPreview">
-            <option value="">{{ loading ? '正在读取…' : '请选择工作流，例如 Z-Image-Turbo FP8' }}</option>
+            <option value="">{{ loading ? '正在读取…' : '请选择图片工作流' }}</option>
             <option v-for="item in paths" :key="item" :value="item">{{ item }}</option>
           </select>
         </label>
@@ -127,13 +128,13 @@ async function save() {
         </label>
         <template v-if="mapping">
           <label>正向提示词节点
-            <select v-model="positive" required>
+            <select v-model="positive" required :disabled="!!mapping.dynamic_reference_capacity">
               <option value="">请选择</option>
               <option v-for="item in mapping.prompts" :key="item.id" :value="item.id">{{ item.label }} · {{ item.id }}</option>
             </select>
           </label>
           <label>负向提示词节点（可选）
-            <select v-model="negative">
+            <select v-model="negative" :disabled="!!mapping.dynamic_reference_capacity">
               <option value="">使用工作流原值</option>
               <option v-for="item in mapping.prompts" :key="item.id" :value="item.id" :disabled="item.id === positive">
                 {{ item.label }} · {{ item.id }}
@@ -146,7 +147,8 @@ async function save() {
               <button type="button" @click="references = references.filter(item => item !== id)">移除</button>
             </li>
           </ol>
-          <label v-if="availableReferences.length && references.length < 4">参考图节点（按使用顺序添加）
+          <p v-if="mapping.dynamic_reference_capacity">按镜头关联顺序自动绑定最多 {{ mapping.dynamic_reference_capacity }} 张参考图。</p>
+          <label v-if="availableReferences.length && references.length < 5">参考图节点（按使用顺序添加）
             <select v-model="nextReference" @change="references.push(nextReference); nextReference = ''">
               <option value="" disabled>添加 LoadImage 节点</option>
               <option v-for="item in availableReferences" :key="item.id" :value="item.id">{{ item.label }} · {{ item.id }}</option>

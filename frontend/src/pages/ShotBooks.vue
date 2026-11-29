@@ -737,9 +737,10 @@ async function remove(shotId?: string) {
                   @change="batchImageFile = ($event.target as HTMLInputElement).files?.[0]">
                 <small v-if="batchImageFile">{{ batchImageFile.name }}</small>
               </label>
-              <label>图片正向提示词节点<input v-model.trim="batchPositive" required></label>
+              <label>图片正向提示词节点<input v-model.trim="batchPositive"></label>
               <label>图片负向提示词节点（可选）<input v-model.trim="batchNegative"></label>
-              <label>图片正式输出节点<input v-model.trim="batchOutput" required></label>
+              <label>图片正式输出节点<input v-model.trim="batchOutput"></label>
+              <p>FLUX 3 Klein 生产版自动匹配节点。其他工作流请填写正向提示词和正式输出节点 ID。</p>
               <label>参考图 LoadImage 节点（可选）
                 <input v-model.trim="batchReferences" placeholder="按参考图顺序填写，以逗号分隔">
               </label>

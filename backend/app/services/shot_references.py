@@ -9,7 +9,7 @@ from app.infrastructure.file_storage import ensure_inside_workspace
 from app.models.shot_book import BookAsset, BookAssetImage, BookShotAsset
 
 
-MAX_REFERENCES = 4
+MAX_REFERENCES = 5
 
 
 def reference_path(workspace: str, book_id: str, sha256: str, extension: str) -> Path:

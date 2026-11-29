@@ -49,8 +49,8 @@ const savingVideoWorkflow = ref(false)
 const savedConnection = computed(() => connections.value.find(connection => connection.port === port.value))
 const usesTextReferences = computed(() => workflowSource.value === 'saved'
   ? !!savedConnection.value?.image_workflow_path &&
-    used.value.length > (savedConnection.value.image_reference_nodes?.length || 0)
-  : used.value.some(item => !referenceNodes.value[item.asset_id]))
+    used.value.length > (savedConnection.value.image_dynamic_reference_capacity || savedConnection.value.image_reference_nodes?.length || 0)
+  : !!(positiveNode.value || outputNode.value) && used.value.some(item => !referenceNodes.value[item.asset_id]))
 const imageBlock = computed(() => workflowSource.value === 'saved' && !savedConnection.value?.image_workflow_path
   ? '请先从 ComfyUI 选择图片生成工作流。' : '')
 const videoConfigured = computed(() => !!savedConnection.value?.video_configured)
@@ -307,7 +307,7 @@ async function saveVideoWorkflow(source: 'remote' | 'file') {
 function onImageWorkflowSaved(chosenPort: number, saved: SavedImageWorkflow) {
   connectionRequest++
   const connection = connections.value.find(item => item.port === chosenPort)
-  if (connection) Object.assign(connection, saved)
+  if (connection) Object.assign(connection, { image_dynamic_reference_capacity: undefined }, saved)
   emit('workflow-configured', chosenPort)
 }
 
@@ -316,7 +316,7 @@ function submitImageForm(event: SubmitEvent) {
 }
 
 async function submit(mode: 'sequence' | 'image' | 'video') {
-  if (!canSubmit.value || (mode !== 'video' && (used.value.length > 4 || imageBlock.value)) ||
+  if (!canSubmit.value || (mode !== 'video' && (used.value.length > 5 || imageBlock.value)) ||
     (mode !== 'image' && !videoConfigured.value) || (mode === 'video' && !currentImage.value)) return
   busy.value = true
   error.value = ''
@@ -532,14 +532,14 @@ async function update(job: ShotImageJob, action: 'resume' | 'resolve-unknown') {
           <input type="file" accept=".json,application/json" required @change="workflowFile = ($event.target as HTMLInputElement).files?.[0]">
         </label>
         <div class="nodes">
-          <label>正向文本节点 ID<input v-model.trim="positiveNode" required></label>
+          <label>正向文本节点 ID<input v-model.trim="positiveNode"></label>
           <label>负向文本节点 ID（可选）<input v-model.trim="negativeNode"></label>
-          <label>正式输出节点 ID<input v-model.trim="outputNode" required></label>
+          <label>正式输出节点 ID<input v-model.trim="outputNode"></label>
         </div>
-        <p>如需 16:9 横屏，请在自定义工作流中设置输出尺寸。</p>
+        <p>FLUX 3 Klein 生产版自动匹配节点。其他工作流请填写正向文本和正式输出节点 ID。</p>
       </template>
       <p v-if="missing.length" role="status">先用所选图片工作流生成参考图，归档后再用同一工作流生成镜头图片：{{ missing.map(item => item.display_name + ' · ' + item.variant_key).join('、') }}</p>
-      <p v-if="usesTextReferences && used.length <= 4" class="generation-status">
+      <p v-if="usesTextReferences && used.length <= 5" class="generation-status">
         未绑定图片输入节点的参考资产，将通过文字描述加入镜头提示词。
       </p>
       <template v-if="references?.length">
@@ -552,7 +552,7 @@ async function update(job: ShotImageJob, action: 'resume' | 'resolve-unknown') {
             <label v-if="workflowSource === 'custom'">LoadImage 节点 ID（可选）<input v-model.trim="referenceNodes[item.asset_id]"></label>
           </li>
         </ol>
-        <p v-if="used.length > 4" role="alert">最多使用 4 张参考图。请跳过本次不需要的可选参考图。</p>
+        <p v-if="used.length > 5" role="alert">最多使用 5 张参考图。请跳过本次不需要的可选参考图。</p>
       </template>
       <p v-if="disabled" class="generation-status">请先保存镜头修改，或等待当前操作完成。</p>
       <p v-else-if="active" class="generation-status">有任务尚未结束，请查看下方记录。</p>
@@ -560,10 +560,10 @@ async function update(job: ShotImageJob, action: 'resume' | 'resolve-unknown') {
       <p v-else-if="imageBlock" class="generation-status">{{ imageBlock }}</p>
       <p v-else-if="!videoConfigured" class="generation-status">生成视频前，请先保存图生视频工作流。</p>
       <div class="actions">
-        <button type="submit" value="image" class="shot-primary" :disabled="!canSubmit || !!imageBlock || used.length > 4">
+        <button type="submit" value="image" class="shot-primary" :disabled="!canSubmit || !!imageBlock || used.length > 5">
           {{ currentImage ? '重新生成图片' : '生成图片' }}
         </button>
-        <button type="submit" value="sequence" :disabled="!canSubmit || !!imageBlock || used.length > 4 || !videoConfigured">
+        <button type="submit" value="sequence" :disabled="!canSubmit || !!imageBlock || used.length > 5 || !videoConfigured">
           生成图片和视频
         </button>
         <button type="button" :disabled="!canSubmit || !currentImage || !videoConfigured" @click="submit('video')">

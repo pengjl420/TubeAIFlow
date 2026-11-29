@@ -172,12 +172,13 @@ type SavedVideoWorkflow = {
 interface VideoNode { id: string; label: string }
 export type SavedImageWorkflow = {
   image_workflow_path: string; image_reference_nodes: string[]
+  image_dynamic_reference_capacity?: number
   image_output_node: string; image_positive_node: string; image_negative_node: string
 }
 type ImageNodeMapping = { positive_node: string; negative_node: string; output_node: string; reference_nodes: string[] }
 export interface ImageWorkflowPreview {
   sha256: string
-  outputs: (VideoNode & { inputs: VideoNode[]; prompts: VideoNode[]; suggested_prompt: string | null; suggested_negative: string | null })[]
+  outputs: (VideoNode & { inputs: VideoNode[]; prompts: VideoNode[]; suggested_prompt: string | null; suggested_negative: string | null; dynamic_reference_capacity?: number })[]
 }
 export const previewComfyImageWorkflow = async (port: number, path: string) =>
   unwrap<ImageWorkflowPreview>(await apiClient.get(`/shot-image-connections/${port}/image-workflow/preview`, { params: { path } }))

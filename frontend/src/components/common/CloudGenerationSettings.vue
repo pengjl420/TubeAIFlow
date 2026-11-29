@@ -344,6 +344,9 @@ function onImageWorkflowSaved(chosenPort: number, saved: SavedImageWorkflow) {
           · 提示词 {{ savedConnection.video_positive_node }}
         </p>
         <p v-if="savedConnection?.video_duration_node">时长跟随分镜 · 节点 {{ savedConnection.video_duration_node }}</p>
+        <p v-if="savedConnection?.video_ltx23_compatibility && !remoteMapping?.ltx23_compatibility">
+          LTX 2.3 · 时长跟随分镜 · 使用镜头首图及最多四张参考图
+        </p>
         <p v-if="!savedConnection">请先验证并保存 SSH 隧道。</p>
         <template v-else>
           <form @submit.prevent="saveVideoWorkflow('remote')">
@@ -381,6 +384,7 @@ function onImageWorkflowSaved(chosenPort: number, saved: SavedImageWorkflow) {
                 </select>
               </label>
             </div>
+            <p v-if="remoteMapping?.ltx23_compatibility">LTX 2.3 · 时长跟随分镜 · 使用镜头首图及最多四张参考图</p>
             <div class="actions">
               <button :disabled="!remoteMapping || !remoteInput || !remotePrompt || savingVideoWorkflow" class="primary-button">{{ savingVideoWorkflow ? '保存中…' : '保存工作流' }}</button>
               <button type="button" class="secondary-button" :disabled="loadingWorkflows || savingVideoWorkflow" @click="refreshWorkflows">刷新列表</button>

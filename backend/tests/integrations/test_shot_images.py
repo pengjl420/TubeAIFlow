@@ -848,6 +848,51 @@ def test_flux3_template_submits_only_mapped_reference_inputs(count):
 FLUX_PRODUCTION_PATH = Path(__file__).resolve().parents[3] / "examples" / "flux3_klein_production_api.json"
 
 
+def test_saved_flux_sampling_defaults_and_overrides_reach_comfyui(setup, monkeypatch):
+    _, engine = setup
+    spec = shot_images.SavedImageWorkflow(
+        workflow=FLUX_PRODUCTION_PATH.read_text(encoding="utf-8"),
+        remote_path=FLUX_PRODUCTION_PATH.name, positive_node="4", negative_node="5", output_node="9",
+    )
+    with Session(engine) as session:
+        connection = ShotImageConnection(
+            port=8189, credential_id="test", image_workflow_json=spec.model_dump_json(exclude={"sampling"}),
+        )
+        session.add(connection)
+        session.commit()
+        assert shot_images._public_image_workflow(connection)["image_sampling"] == {"cfg": 1.0, "steps": 8}
+
+        monkeypatch.setattr(queue.credential_store, "load_secret", lambda _: TOKEN)
+        request = shot_images.ImageRequest(port=8189, request_id=uuid4(), use_saved_workflow=True)
+        result = shot_images.enqueue_shot("book", "s1", request, session)["data"]
+        job = session.get(ShotImageJob, result["id"])
+
+        saved = shot_images.save_image_sampling(8189, shot_images.ImageSampling(cfg=1.5, steps=12), session)
+        assert saved["data"]["image_sampling"] == {"cfg": 1.5, "steps": 12}
+        assert json.loads(job.workflow_json)["7"]["inputs"]["steps"] == 8
+
+        resolved = shot_images._resolve_image_workflow(request, connection)
+        new_graph, _, _ = shot_images.compile_workflow(
+            resolved, session.get(ShotBook, "book"), session.get(BookShot, ("book", "s1")), "new-job", [],
+        )
+        sampler = json.loads(new_graph)["7"]["inputs"]
+        assert (sampler["cfg"], sampler["steps"]) == (1.5, 12)
+
+        def remote(http_request):
+            if http_request.url.path == "/system_stats":
+                return httpx.Response(200, json={"devices": []})
+            assert http_request.url.path == "/prompt"
+            graph = json.loads(http_request.content)["prompt"]
+            assert graph["5"]["inputs"]["text"] == "blur\n\nrain"
+            assert graph["7"]["inputs"]["cfg"] == 1.0
+            assert graph["7"]["inputs"]["steps"] == 8
+            return httpx.Response(200, json={"prompt_id": "sampling-test"})
+
+        mock_http(monkeypatch, remote)
+        assert queue.process_next(session)
+        assert session.get(ShotImageJob, job.id).prompt_id == "sampling-test"
+
+
 @pytest.mark.parametrize("count", range(6))
 def test_flux_production_compiles_reference_slots_and_sampling_defaults(count, monkeypatch):
     def seed(bits):

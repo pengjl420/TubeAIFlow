@@ -12,6 +12,21 @@ MAX_VIDEO_BYTES = 512 * 1024 * 1024
 MAX_WORKFLOW_BYTES = 2 * 1024 * 1024
 
 
+def output_dependencies(workflow: dict, *outputs: str) -> set[str]:
+    visited: set[str] = set()
+    pending = list(outputs)
+    while pending:
+        node = pending.pop()
+        if node in visited:
+            continue
+        visited.add(node)
+        for value in workflow[node]["inputs"].values():
+            if (isinstance(value, list) and len(value) == 2 and isinstance(value[0], str)
+                    and isinstance(value[1], int) and value[0] in workflow):
+                pending.append(value[0])
+    return visited
+
+
 def _workflow_path(path: str) -> bool:
     return (0 < len(path) <= 512 and path.lower().endswith(".json")
             and not any(character in "%\\:?#" or ord(character) < 32 for character in path)

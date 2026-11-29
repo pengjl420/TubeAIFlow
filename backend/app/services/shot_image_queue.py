@@ -22,7 +22,7 @@ from app.infrastructure import credential_store, process_runner
 from app.infrastructure.atomic_files import atomic_output_path
 from app.infrastructure.file_storage import ensure_inside_workspace
 from app.infrastructure.ffmpeg import probe_media, run_ffmpeg
-from app.integrations import comfyui, ssh_tunnel
+from app.integrations import comfy_ltx23, comfyui, ssh_tunnel
 from app.models.shot_image import ACTIVE_ASSET_STATUSES, ShotImageConnection, ShotImageJob, ShotMediaBatch
 from app.services.shot_references import reference_path, store_reference
 from app.shared.time import utc_now_iso
@@ -135,6 +135,18 @@ def _upload_references(http: httpx.Client, job: ShotImageJob, workflow: dict) ->
 def bind_video_source(job: ShotImageJob, source: ShotImageJob) -> None:
     spec = json.loads(job.video_json)
     spec["source_image_job_id"] = source.id
+    if spec.get("ltx23_compatibility"):
+        # Use the ordered, resolved reference snapshot of the archived source image.
+        references = [
+            {**reference, "node": node}
+            for node, reference in zip(
+                comfy_ltx23.REFERENCE_NODES,
+                (item for item in json.loads(source.references_json) if item.get("sha256")),
+            )
+        ]
+        workflow = comfy_ltx23.bind_references(json.loads(job.workflow_json), len(references))
+        job.workflow_json = json.dumps(workflow, ensure_ascii=False, allow_nan=False)
+        job.references_json = json.dumps(references, ensure_ascii=False)
     job.video_json = json.dumps(spec)
 
 
@@ -195,8 +207,7 @@ def _dispatch(session: Session, job: ShotImageJob) -> None:
             workflow = json.loads(job.workflow_json)
             if job.media_kind == "video":
                 _upload_video_source(session, http, job, workflow)
-            else:
-                _upload_references(http, job, workflow)
+            _upload_references(http, job, workflow)
             # Persist the point of no safe replay before the first POST.
             try:
                 claim = session.exec(update(ShotImageJob).where(

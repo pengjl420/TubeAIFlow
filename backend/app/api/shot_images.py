@@ -18,7 +18,8 @@ from sqlmodel import Session, select
 from app.config import get_settings
 from app.database import get_session
 from app.infrastructure import credential_store
-from app.integrations import comfyui, ssh_tunnel
+from app.integrations import comfy_ltx23, comfyui, ssh_tunnel
+from app.integrations.comfyui import output_dependencies as _output_dependencies
 from app.models.shot_book import BookAsset, BookAssetImage, BookShot, ShotBook, ShotFields
 from app.models.shot_image import (
     ACTIVE_ASSET_STATUSES, ShotGenerationDefaults, ShotImageConnection, ShotImageJob, ShotMediaBatch,
@@ -46,6 +47,11 @@ class TunnelSettings(BaseModel):
     ssh_password: SecretStr | None = Field(default=None, max_length=4096)
 
 
+class ImageSampling(BaseModel):
+    cfg: float = Field(default=1.0, ge=0, le=100)
+    steps: int = Field(default=8, ge=1, le=10000)
+
+
 class ImageRequest(BaseModel):
     port: int | None = Field(default=None, ge=1024, le=65535)
     request_id: UUID
@@ -58,6 +64,7 @@ class ImageRequest(BaseModel):
     expected_reference_hashes: list[str] | None = Field(default=None, max_length=MAX_REFERENCES)
     generate_video: bool = False
     use_saved_workflow: bool = False
+    sampling: ImageSampling | None = None
 
 
 class ImageNodeMapping(BaseModel):
@@ -70,6 +77,7 @@ class ImageNodeMapping(BaseModel):
 class SavedImageWorkflow(ImageNodeMapping):
     workflow: str = Field(min_length=1, max_length=2 * 1024 * 1024)
     remote_path: str = Field(min_length=1, max_length=512)
+    sampling: ImageSampling = Field(default_factory=ImageSampling)
 
 
 class ImportedImageWorkflow(BaseModel):
@@ -283,21 +291,6 @@ def _inject(workflow: dict, node_id: str, value: str) -> None:
     inputs[key] = value
 
 
-def _output_dependencies(workflow: dict, *outputs: str) -> set[str]:
-    visited: set[str] = set()
-    pending = list(outputs)
-    while pending:
-        node = pending.pop()
-        if node in visited:
-            continue
-        visited.add(node)
-        for value in workflow[node]["inputs"].values():
-            if (isinstance(value, list) and len(value) == 2 and isinstance(value[0], str)
-                    and isinstance(value[1], int) and value[0] in workflow):
-                pending.append(value[0])
-    return visited
-
-
 def _parse_workflow(raw: str) -> dict:
     if len(raw.encode("utf-8")) > comfyui.MAX_WORKFLOW_BYTES:
         raise ValueError("API 工作流不能超过 2 MB。")
@@ -373,7 +366,8 @@ def _prepare_flux_klein(workflow: dict, count: int, *, vary_seed: bool) -> list[
     return nodes
 
 
-def _compile_video(payload: VideoWorkflow, prompt: str, job_id: str, duration_ms: int | None = None) -> str:
+def _compile_video(payload: VideoWorkflow, prompt: str, job_id: str,
+                   duration_ms: int | None = None) -> tuple[str, bool]:
     workflow = _parse_workflow(payload.workflow)
     if payload.output_node not in workflow:
         raise ValueError("视频正式输出节点不存在。")
@@ -384,7 +378,14 @@ def _compile_video(payload: VideoWorkflow, prompt: str, job_id: str, duration_ms
         raise ValueError("视频输入须使用接入正式输出的 LoadImage 节点。")
     if payload.positive_node not in dependencies:
         raise ValueError("视频提示词节点须接入正式输出。")
-    if payload.duration_node:
+    ltx23 = comfy_ltx23.matches(workflow, payload.output_node)
+    if ltx23:
+        if (payload.input_node, payload.positive_node, payload.duration_node) != (
+            comfy_ltx23.SOURCE_NODE, comfy_ltx23.PROMPT_NODE, "",
+        ):
+            raise ValueError("LTX 2.3 工作流须选择源图 400 和提示词 303，时长节点留空以自动跟随分镜。")
+        comfy_ltx23.configure_video(workflow, duration_ms)
+    elif payload.duration_node:
         duration = workflow.get(payload.duration_node, {})
         if (payload.duration_node not in dependencies or duration.get("class_type") != "PrimitiveInt"
                 or type(duration["inputs"].get("value")) is not int):
@@ -399,7 +400,7 @@ def _compile_video(payload: VideoWorkflow, prompt: str, job_id: str, duration_ms
     if isinstance(output_inputs.get("filename_prefix"), str):
         output_inputs["filename_prefix"] = f"TubeAiFolw/{job_id}"
     _vary_seeds(workflow)
-    return json.dumps(workflow, ensure_ascii=False, allow_nan=False)
+    return json.dumps(workflow, ensure_ascii=False, allow_nan=False), ltx23
 
 
 @router.put(CONNECTIONS + "/{port}/video-workflow")
@@ -415,22 +416,28 @@ def _save_video_workflow(port: int, payload: VideoWorkflow, session: Session):
         token = shot_image_queue.connection_token(connection)
         if len(token) >= 8 and token in payload.workflow:
             raise ValueError("请先将 Token 从工作流中移除。")
-        _compile_video(payload, "", "validation")
+        _, ltx23 = _compile_video(payload, "", "validation")
     except (ValueError, RecursionError, comfyui.ComfyError) as exc:
         raise HTTPException(422, {"error": str(exc)}) from exc
-    connection.video_workflow_json = payload.model_dump_json()
+    spec = payload.model_dump()
+    if ltx23:
+        spec["ltx23_compatibility"] = True
+    connection.video_workflow_json = json.dumps(spec, ensure_ascii=False)
     session.commit()
     return {"success": True, "data": _public_video_workflow(connection)}
 
 
 def _public_video_workflow(connection: ShotImageConnection) -> dict:
     spec = json.loads(connection.video_workflow_json or "{}")
-    return {"video_configured": bool(connection.video_workflow_json),
+    result = {"video_configured": bool(connection.video_workflow_json),
             "video_workflow_path": spec.get("remote_path", ""),
             "video_input_node": spec.get("input_node", ""),
             "video_positive_node": spec.get("positive_node", ""),
             "video_output_node": spec.get("output_node", ""),
             "video_duration_node": spec.get("duration_node", "")}
+    if spec.get("ltx23_compatibility"):
+        result["video_ltx23_compatibility"] = True
+    return result
 
 
 def _fetch_remote_workflow(session: Session, port: int, path: str) -> str:
@@ -498,9 +505,14 @@ def _workflow_node_choices(workflow: dict, *, image: bool) -> list[dict]:
                     image_output["dynamic_reference_capacity"] = MAX_REFERENCES
                 outputs.append(image_output)
                 continue
-            outputs.append({**choice(output_id), "inputs": inputs, "prompts": prompts,
-                            "durations": durations,
-                            "suggested_prompt": preferred[0] if len(preferred) == 1 else None})
+            if comfy_ltx23.matches(workflow, output_id):
+                outputs.append({**choice(output_id), "inputs": [choice(comfy_ltx23.SOURCE_NODE)],
+                                "prompts": [choice(comfy_ltx23.PROMPT_NODE)], "durations": [],
+                                "suggested_prompt": comfy_ltx23.PROMPT_NODE, "ltx23_compatibility": True})
+            else:
+                outputs.append({**choice(output_id), "inputs": inputs, "prompts": prompts,
+                                "durations": durations,
+                                "suggested_prompt": preferred[0] if len(preferred) == 1 else None})
     return outputs
 
 
@@ -542,6 +554,7 @@ def _public_image_workflow(connection: ShotImageConnection) -> dict:
         "image_positive_node": spec.get("positive_node", ""),
         "image_negative_node": spec.get("negative_node", ""),
         "image_reference_nodes": spec.get("reference_nodes", []),
+        "image_sampling": None,
     }
     if result["image_output_node"] == "9" and result["image_positive_node"] == "4":
         try:
@@ -550,6 +563,7 @@ def _public_image_workflow(connection: ShotImageConnection) -> dict:
             return result
         if _is_flux_klein_production(workflow, "9"):
             result["image_dynamic_reference_capacity"] = MAX_REFERENCES
+            result["image_sampling"] = ImageSampling.model_validate(spec.get("sampling", {})).model_dump()
     return result
 
 
@@ -574,6 +588,26 @@ def select_remote_image_workflow(port: int, payload: RemoteImageWorkflow, sessio
 @router.put(CONNECTIONS + "/{port}/image-workflow")
 def save_image_workflow(port: int, payload: ImportedImageWorkflow, session: Session = Depends(get_session)):
     return _save_image_workflow(port, payload.workflow, payload.filename, payload, session)
+
+
+@router.put(CONNECTIONS + "/{port}/image-workflow/sampling")
+def save_image_sampling(port: int, payload: ImageSampling, session: Session = Depends(get_session)):
+    connection = session.get(ShotImageConnection, port)
+    if connection is None:
+        raise HTTPException(404, "请先保存 SSH 隧道连接。")
+    if _public_image_workflow(connection)["image_sampling"] is None:
+        raise HTTPException(422, "请先保存支持采样设置的 FLUX 3 Klein 生产工作流。")
+    previous = connection.image_workflow_json
+    spec = SavedImageWorkflow.model_validate_json(previous)
+    updated = spec.model_copy(update={"sampling": payload}).model_dump_json()
+    write = session.exec(update(ShotImageConnection).where(
+        ShotImageConnection.port == port, ShotImageConnection.image_workflow_json == previous,
+    ).values(image_workflow_json=updated))
+    if not write.rowcount:
+        session.rollback()
+        raise HTTPException(409, "图片工作流已更新，请刷新后重试。")
+    session.commit()
+    return {"success": True, "data": _public_image_workflow(connection)}
 
 
 def _save_image_workflow(port: int, raw: str, path: str, payload: ImageNodeMapping | ImportedImageWorkflow, session: Session):
@@ -605,6 +639,10 @@ def _save_image_workflow(port: int, raw: str, path: str, payload: ImageNodeMappi
                 raise ValueError("FLUX 3 Klein 生产工作流自动绑定参考图，正向节点为 4，负向节点为 5。")
             mapping["negative_node"] = "5"
         spec = SavedImageWorkflow(workflow=raw, remote_path=path, **mapping)
+        if output.get("dynamic_reference_capacity") and connection.image_workflow_json:
+            previous = SavedImageWorkflow.model_validate_json(connection.image_workflow_json)
+            if previous.remote_path == path:
+                spec.sampling = previous.sampling
     except (ValueError, RecursionError, comfyui.ComfyError) as exc:
         raise HTTPException(422, {"error": str(exc)}) from exc
     connection.image_workflow_json = spec.model_dump_json()
@@ -619,12 +657,16 @@ def _new_video_job(connection: ShotImageConnection, shot: BookShot, request_id: 
         raise ValueError("请先保存镜头的视频生成提示词。")
     spec = VideoWorkflow.model_validate_json(connection.video_workflow_json)
     job_id = uuid4().hex
+    workflow, ltx23 = _compile_video(spec, shot.motion_prompt, job_id, shot.duration_ms)
+    video = {"input_node": spec.input_node}
+    if ltx23:
+        video["ltx23_compatibility"] = True
     return ShotImageJob(
         id=job_id, book_id=shot.book_id, shot_id=shot.shot_id, media_kind="video",
         port=connection.port, request_id=request_id, workspace=workspace,
-        workflow_json=_compile_video(spec, shot.motion_prompt, job_id, shot.duration_ms), output_node=spec.output_node,
+        workflow_json=workflow, output_node=spec.output_node,
         workflow_sha256=hashlib.sha256(spec.workflow.encode()).hexdigest(),
-        video_json=json.dumps({"input_node": spec.input_node}),
+        video_json=json.dumps(video),
     )
 
 
@@ -673,7 +715,9 @@ def compile_workflow(payload: ImageRequest, book: ShotBook, fields: ShotFields, 
             raise ValueError(f"FLUX 3 Klein 最多使用 {MAX_REFERENCES} 张参考图。")
         nodes = _prepare_flux_klein(workflow, len(references), vary_seed=vary_seed)
         sampler = workflow["7"]["inputs"]
-        if negative_text.strip() and sampler["cfg"] == 1:
+        if payload.sampling is not None:
+            sampler.update(payload.sampling.model_dump())
+        elif negative_text.strip() and sampler["cfg"] == 1:
             sampler["cfg"] = 1.5
     elif vary_seed:
         _vary_seeds(workflow)
@@ -715,7 +759,8 @@ def _resolve_image_workflow(payload: ImageRequest, connection: ShotImageConnecti
         raise ValueError("请先为云端连接保存图片工作流。")
     spec = SavedImageWorkflow.model_validate_json(connection.image_workflow_json)
     return payload.model_copy(update={
-        **spec.model_dump(exclude={"remote_path"}),
+        **spec.model_dump(exclude={"remote_path", "sampling"}),
+        "sampling": spec.sampling,
         "use_saved_workflow": True,
     })
 

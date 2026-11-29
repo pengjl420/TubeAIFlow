@@ -160,11 +160,14 @@ type VideoNodeMapping = { input_node: string; positive_node: string; output_node
 type SavedVideoWorkflow = {
   video_configured: boolean; video_workflow_path: string; video_duration_node: string
   video_input_node: string; video_positive_node: string; video_output_node: string
+  video_ltx23_compatibility?: boolean
 }
 interface VideoNode { id: string; label: string }
+export type ImageSampling = { cfg: number; steps: number }
 export type SavedImageWorkflow = {
   image_workflow_path: string; image_reference_nodes: string[]
   image_dynamic_reference_capacity?: number
+  image_sampling: ImageSampling | null
   image_output_node: string; image_positive_node: string; image_negative_node: string
 }
 type ImageNodeMapping = { positive_node: string; negative_node: string; output_node: string; reference_nodes: string[] }
@@ -174,6 +177,8 @@ export const saveDefaultShotConnection = async (port: number) =>
   unwrap<ShotImageConnection>(await apiClient.put('/shot-image-connections/default', { port }))
 export const saveShotImageWorkflow = async (port: number, input: ImageNodeMapping & { workflow: string; filename: string }) =>
   unwrap<SavedImageWorkflow>(await apiClient.put(`/shot-image-connections/${port}/image-workflow`, input))
+export const saveShotImageSampling = async (port: number, sampling: ImageSampling) =>
+  unwrap<SavedImageWorkflow>(await apiClient.put(`/shot-image-connections/${port}/image-workflow/sampling`, sampling))
 export interface ImageWorkflowPreview {
   sha256: string
   outputs: (VideoNode & { inputs: VideoNode[]; prompts: VideoNode[]; suggested_prompt: string | null; suggested_negative: string | null; dynamic_reference_capacity?: number })[]
@@ -184,7 +189,7 @@ export const selectComfyImageWorkflow = async (port: number, input: ImageNodeMap
   unwrap<SavedImageWorkflow>(await apiClient.put(`/shot-image-connections/${port}/image-workflow/select`, input))
 export interface VideoWorkflowPreview {
   sha256: string
-  outputs: (VideoNode & { inputs: VideoNode[]; prompts: VideoNode[]; durations: VideoNode[]; suggested_prompt: string | null })[]
+  outputs: (VideoNode & { inputs: VideoNode[]; prompts: VideoNode[]; durations: VideoNode[]; suggested_prompt: string | null; ltx23_compatibility?: boolean })[]
 }
 export const listComfyWorkflows = async (port: number) =>
   unwrap<string[]>(await apiClient.get(`/shot-image-connections/${port}/workflows`))

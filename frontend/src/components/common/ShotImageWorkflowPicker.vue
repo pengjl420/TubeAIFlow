@@ -1,7 +1,7 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import {
-  listComfyWorkflows, previewComfyImageWorkflow, saveShotImageWorkflow, selectComfyImageWorkflow,
+  listComfyWorkflows, previewComfyImageWorkflow, saveShotImageSampling, saveShotImageWorkflow, selectComfyImageWorkflow,
   type ImageWorkflowPreview, type SavedImageWorkflow, type ShotImageConnection,
 } from '../../api/shotBooks'
 
@@ -14,6 +14,37 @@ const localOutput = ref('')
 const localReferences = ref('')
 const localError = ref('')
 const localSaved = ref(false)
+const samplingSaved = ref(false)
+const samplingError = ref('')
+const cfg = ref<number | string>(1)
+const steps = ref<number | string>(8)
+
+watch(() => props.connection?.image_sampling, sampling => {
+  if (sampling) {
+    cfg.value = sampling.cfg
+    steps.value = sampling.steps
+  }
+}, { immediate: true })
+
+async function saveSampling() {
+  if (!props.connection?.image_sampling || props.disabled || saving.value) return
+  if (typeof cfg.value !== 'number' || typeof steps.value !== 'number') return
+  const port = props.connection.port
+  saving.value = true
+  samplingError.value = ''
+  samplingSaved.value = false
+  try {
+    const saved = await saveShotImageSampling(port, { cfg: cfg.value, steps: steps.value })
+    if (!disposed) {
+      emit('saved', port, saved)
+      samplingSaved.value = true
+    }
+  } catch (reason) {
+    if (!disposed) samplingError.value = (reason as Error).message
+  } finally {
+    saving.value = false
+  }
+}
 
 async function saveLocal() {
   if (!props.connection || props.disabled || saving.value) return
@@ -147,7 +178,22 @@ async function save() {
       <template v-if="connection.image_dynamic_reference_capacity"> · 自动绑定最多 {{ connection.image_dynamic_reference_capacity }} 张参考图</template>
     </p>
     <p v-if="!connection">请先验证并保存 SSH 隧道。</p>
-    <form v-else @submit.prevent="save">
+    <form v-if="connection?.image_sampling" @submit.prevent="saveSampling" @input="samplingSaved = false">
+      <fieldset :disabled="disabled || saving">
+        <div class="field-row">
+          <label class="compact-field">CFG
+            <input v-model.number="cfg" type="number" min="0" max="100" step="any" required>
+          </label>
+          <label class="compact-field">采样步数
+            <input v-model.number="steps" type="number" min="1" max="10000" step="1" required>
+          </label>
+        </div>
+        <div class="actions"><button class="primary-button">保存采样参数</button></div>
+      </fieldset>
+      <p v-if="samplingError" role="alert">{{ samplingError }}</p>
+      <p v-if="samplingSaved" role="status">已保存采样参数。新建图片任务将使用这组参数。</p>
+    </form>
+    <form v-if="connection" @submit.prevent="save">
       <fieldset :disabled="disabled || loading || saving">
         <label class="workflow-field">云端 API 工作流
           <select v-model="path" @change="loadPreview">

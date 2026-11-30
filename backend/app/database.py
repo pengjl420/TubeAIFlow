@@ -5,14 +5,14 @@ import json
 import sqlite3
 from pathlib import Path
 
-from sqlalchemy import event
+from sqlalchemy import event, inspect
 from sqlmodel import Session, SQLModel, create_engine
 
 import app.models  # noqa: F401
 from app.config import DATABASE_PATH
 
 
-LATEST_SCHEMA_VERSION = 43
+LATEST_SCHEMA_VERSION = 44
 
 
 DATABASE_PATH.parent.mkdir(parents=True, exist_ok=True)
@@ -770,6 +770,7 @@ def _apply_migrations(*, target_version: int = LATEST_SCHEMA_VERSION, backup: bo
     migrations[41] = []
     migrations[42] = []
     migrations[43] = []
+    migrations[44] = []
     with engine.begin() as connection:
         # Explicit BEGIN keeps DDL and the version marker in the same transaction.
         connection.exec_driver_sql("BEGIN IMMEDIATE")
@@ -818,6 +819,8 @@ def _apply_migrations(*, target_version: int = LATEST_SCHEMA_VERSION, backup: bo
                 _apply_shot_migration(connection, version)
             if version == 43:
                 _migrate_current_schema(connection)
+            if version == 44:
+                _migrate_output_archives(connection)
             connection.exec_driver_sql(
                 "INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)",
                 (version, utc_now_iso()),
@@ -827,6 +830,16 @@ def _apply_migrations(*, target_version: int = LATEST_SCHEMA_VERSION, backup: bo
             SQLModel.metadata.create_all(connection)
             _install_referential_integrity_triggers(connection)
             _validate_database(connection)
+
+
+def _migrate_output_archives(connection) -> None:
+    for table in ("shot_image_jobs", "shot_media_batches", "book_asset_images"):
+        if "archive_name" not in {column["name"] for column in inspect(connection).get_columns(table)}:
+            connection.exec_driver_sql(f"ALTER TABLE {table} ADD COLUMN archive_name VARCHAR NOT NULL DEFAULT ''")
+    for table, field in (("shot_books", "workbook_sha256"), ("shot_media_batches", "request_id")):
+        if field not in {column["name"] for column in inspect(connection).get_columns(table)}:
+            connection.exec_driver_sql(f"ALTER TABLE {table} ADD COLUMN {field} VARCHAR")
+        connection.exec_driver_sql(f"CREATE UNIQUE INDEX IF NOT EXISTS ix_{table}_{field} ON {table} ({field})")
 
 
 def _migrate_current_schema(connection) -> None:

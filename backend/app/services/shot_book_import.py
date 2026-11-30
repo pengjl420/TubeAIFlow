@@ -18,7 +18,7 @@ SHEETS = (
     ("镜头参考", BookShotAsset),
     ("校验问题", BookIssue),
 )
-METADATA = set(ShotBook.model_fields) - {"id", "workbook_name", "created_at"}
+METADATA = set(ShotBook.model_fields) - {"id", "workbook_name", "workbook_sha256", "created_at"}
 
 
 def _rows(workbook, sheet, fields):

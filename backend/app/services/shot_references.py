@@ -7,13 +7,16 @@ from sqlmodel import Session, select
 from app.infrastructure.atomic_files import atomic_output_path
 from app.infrastructure.file_storage import ensure_inside_workspace
 from app.models.shot_book import BookAsset, BookAssetImage, BookShotAsset
+from app.services.shot_output_paths import book_archive_path
 
 
 MAX_REFERENCES = 5
 
 
-def reference_path(workspace: str, book_id: str, sha256: str, extension: str) -> Path:
+def reference_path(workspace: str, book_id: str, sha256: str, extension: str, archive_name: str = "") -> Path:
     root = Path(workspace)
+    if archive_name:
+        return book_archive_path(root, archive_name, "参考图", f"{sha256}.{extension}")
     book_key = hashlib.sha256(book_id.encode()).hexdigest()[:24]
     return ensure_inside_workspace(root / "shot-books" / book_key / "references" / f"{sha256}.{extension}", root)
 
@@ -21,7 +24,7 @@ def reference_path(workspace: str, book_id: str, sha256: str, extension: str) ->
 def image_status(image: BookAssetImage | None) -> str:
     if image is None:
         return "missing"
-    if not reference_path(image.workspace, image.book_id, image.sha256, image.extension).is_file():
+    if not reference_path(image.workspace, image.book_id, image.sha256, image.extension, image.archive_name).is_file():
         return "missing"
     return "approved" if image.approved else "review"
 
@@ -35,12 +38,12 @@ def describe_asset(asset: BookAsset, image: BookAssetImage | None) -> dict:
 
 
 def store_reference(session: Session, book_id: str, asset_id: str, workspace: str,
-                    data: bytes, extension: str) -> None:
+                    data: bytes, extension: str, archive_name: str = "") -> None:
     sha256 = hashlib.sha256(data).hexdigest()
-    path = reference_path(workspace, book_id, sha256, extension)
+    path = reference_path(workspace, book_id, sha256, extension, archive_name)
     with atomic_output_path(path) as temporary:
         temporary.write_bytes(data)
-    values = {"sha256": sha256, "extension": extension, "workspace": workspace, "approved": True}
+    values = {"sha256": sha256, "extension": extension, "workspace": workspace, "archive_name": archive_name, "approved": True}
     statement = insert(BookAssetImage).values(book_id=book_id, asset_id=asset_id, **values)
     session.execute(statement.on_conflict_do_update(
         index_elements=["book_id", "asset_id"], set_=values,

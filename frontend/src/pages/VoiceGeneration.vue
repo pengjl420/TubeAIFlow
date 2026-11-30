@@ -29,7 +29,7 @@ const plans = ref<VideoPlanSummary[]>([])
 const selectedPlanId = ref('')
 const promptLoading = ref(false)
 const savingPlan = ref(false)
-const outputFilename = ref('配音.wav')
+const outputFilename = ref('')
 const submitting = ref(false)
 const loading = ref(false)
 const voiceLoading = ref(false)
@@ -69,20 +69,29 @@ function notifyError(cause: unknown, title: string) {
 const splitLines = (value: string) => value.split(/\r\n|[\n\r\v\f\x1c-\x1e\x85\u2028\u2029]/).map(line => line.trim()).filter(Boolean)
 const transcriptLines = computed(() => splitLines(text.value))
 const transcriptLength = computed(() => Array.from(text.value).length)
+const videoExtension = /\.(mp4|mov|mkv|webm|avi|m4v)$/i
+const invalidFilename = /[<>:"/\\|?*\x00-\x1f]/
+const reservedFilename = /^(CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|COM[1-9¹²³]|LPT[1-9¹²³])\s*(?:\.|$)/i
+const defaultFilename = computed(() => {
+  const stem = Array.from(title.value.trim().replace(videoExtension, '')
+    .replace(/[<>:"/\\|?*\x00-\x1f]/g, '_').replace(/^[ .]+|[ .]+$/g, '')).slice(0, 64).join('').replace(/[ .]+$/g, '')
+  return !stem || reservedFilename.test(stem) ? '配音.wav' : stem.replace(/\.wav$/i, '') + '.wav'
+})
 const normalizedFilename = computed(() => {
-  const name = outputFilename.value.trim()
-  return /\.wav$/i.test(name) ? name : name + '.wav'
+  const name = outputFilename.value.trim().replace(videoExtension, '')
+  return name ? (/\.wav$/i.test(name) ? name : name + '.wav') : defaultFilename.value
 })
 const filenameError = computed(() => {
-  if (/[<>:"/\\|?*\x00-\x1f]/.test(outputFilename.value)) return '文件名中不能使用路径或 Windows 不支持的字符。'
-  if (/^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)/i.test(outputFilename.value.trim())) return '请使用 Windows 非保留文件名。'
-  if (Array.from(normalizedFilename.value).length > 200) return '加上 .wav 后，文件名不能超过 200 个字符。'
+  if (invalidFilename.test(outputFilename.value)) return '文件名中不能使用路径或 Windows 不支持的字符。'
+  const stem = normalizedFilename.value.slice(0, -4)
+  if (!stem.trim() || /[ .]$/.test(stem)) return '文件名不能为空或以空格、句点结尾。'
+  if (reservedFilename.test(stem)) return '请使用 Windows 非保留文件名。'
+  if (normalizedFilename.value.length > 200) return '加上 .wav 后，文件名不能超过 200 个字符。'
   return ''
 })
 const validation = computed(() => {
   if (!title.value.trim()) return '请填写视频标题。'
   if (!voices.value.some(voice => voice.id === voiceProfileId.value)) return '请选择参考音色。'
-  if (!outputFilename.value.trim()) return '请填写输出文件名。'
   if (filenameError.value) return filenameError.value
   if (!transcriptLines.value.length) return '请粘贴或输入已分段的逐字稿。'
   if (transcriptLength.value > 50000) return '请将逐字稿缩短至 50,000 字符以内。'
@@ -300,7 +309,7 @@ async function saveSegments() {
     selectedPlanId.value = plan.id
     title.value = ''
     text.value = ''
-    outputFilename.value = '配音.wav'
+    outputFilename.value = ''
     notify({ title: `已保存 ${count} 条逐字稿分段`, tone: 'success' })
     savingPlan.value = false
     await nextTick()
@@ -425,7 +434,7 @@ watch(totalPages, value => { if (taskPage.value > value) taskPage.value = value 
 
 onBeforeRouteLeave(async () => {
   if (savingPlan.value) return false
-  if (!title.value.trim() && !text.value.trim() && outputFilename.value === '配音.wav') return true
+  if (!title.value.trim() && !text.value.trim() && !outputFilename.value.trim()) return true
   return confirmAction({
     title: '视频计划尚未保存',
     description: '离开后，当前填写的视频计划会丢失。',
@@ -435,7 +444,7 @@ onBeforeRouteLeave(async () => {
 })
 
 function protectDraft(event: BeforeUnloadEvent) {
-  if (savingPlan.value || title.value.trim() || text.value.trim() || outputFilename.value !== '配音.wav') {
+  if (savingPlan.value || title.value.trim() || text.value.trim() || outputFilename.value.trim()) {
     event.preventDefault()
     event.returnValue = true
   }
@@ -513,9 +522,9 @@ onBeforeUnmount(() => {
             </div>
             <label class="plan-field">
               <span>输出文件名</span>
-              <input v-model="outputFilename" required maxlength="200" placeholder="例如：第一集.wav"
+              <input v-model="outputFilename" maxlength="200" :placeholder="defaultFilename"
                 aria-describedby="filename-hint" :aria-invalid="!!filenameError" />
-              <small id="filename-hint" :class="{ invalid: filenameError }">{{ filenameError || '自动补全 .wav，分段文件名附加序号。' }}</small>
+              <small id="filename-hint" :class="{ invalid: filenameError }">{{ filenameError || '留空时使用视频标题。可填写视频文件名，配音会使用同名 .wav。' }}</small>
             </label>
             <div class="plan-field wide">
               <div class="field-heading transcript-heading">

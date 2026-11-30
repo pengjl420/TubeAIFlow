@@ -1,8 +1,6 @@
 import logging
 import json
-import re
 import threading
-import uuid
 from pathlib import Path
 
 from sqlalchemy import func
@@ -12,19 +10,21 @@ from app.database import engine
 from app.config import get_settings
 from app.infrastructure import process_runner as task_control
 from app.infrastructure.atomic_files import write_text_atomic
+from app.infrastructure.file_storage import ensure_inside_workspace
 from app.infrastructure.logging_config import task_log_context
+from app.infrastructure.output_names import INVALID_FILENAME, WINDOWS_RESERVED_NAMES, new_record_id, without_video_extension
 from app.infrastructure.recycle_bin import move_existing_to_recycle_bin
 from app.models.narration import VoiceProfile
 from app.models.video_plan import VideoPlan, VideoTranscriptSegment
 from app.models.voice_generation import VoiceGenerationTask
 from app.services.narration import forced_subtitles, tts_service, voice_profile_service
+from app.services.narration.output_paths import voice_output_directory
 from app.shared.time import elapsed_seconds, utc_now_iso
 
 
 logger = logging.getLogger(__name__)
 _queue_state_lock = threading.Lock()
 _wake_event = threading.Event()
-_INVALID_FILENAME = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 
 
 def split_transcript_lines(text: str) -> list[str]:
@@ -33,16 +33,20 @@ def split_transcript_lines(text: str) -> list[str]:
 
 
 def normalize_output_filename(value: str) -> str:
-    filename = Path(str(value or "").strip()).name
+    filename = str(value or "").strip()
     if not filename:
         raise ValueError("请输入输出音频文件名称")
-    if _INVALID_FILENAME.search(filename):
+    if INVALID_FILENAME.search(filename):
         raise ValueError("输出文件名包含不支持的字符")
+    filename = without_video_extension(filename)
+    stem = filename[:-4] if filename.lower().endswith(".wav") else filename
+    if not stem.strip(" .") or stem.endswith((" ", ".")):
+        raise ValueError("输出文件名不能为空或以空格、句点结尾")
     if not filename.lower().endswith(".wav"):
         filename += ".wav"
-    if len(filename) > 200:
+    if len(filename.encode("utf-16-le")) // 2 > 200:
         raise ValueError("输出文件名不能超过 200 个字符")
-    if Path(filename).stem.upper() in voice_profile_service.WINDOWS_RESERVED_NAMES:
+    if stem.split(".", 1)[0].rstrip().upper() in WINDOWS_RESERVED_NAMES:
         raise ValueError("输出文件名是 Windows 保留名称")
     return filename
 
@@ -70,7 +74,7 @@ def enqueue(
             raise ValueError("所选参考音色的音频文件不存在")
         last_sequence = session.exec(select(func.max(VoiceGenerationTask.queue_sequence))).one()
         task = VoiceGenerationTask(
-            id=uuid.uuid4().hex,
+            id=new_record_id(session, VoiceGenerationTask),
             plan_id=plan.id if plan else None,
             voice_profile_id=profile.id,
             voice_profile_name=profile.name,
@@ -144,7 +148,7 @@ def serialize_task(session: Session, task: VoiceGenerationTask) -> dict:
             f"/api/tools/voice-generation/tasks/{task.id}/audio" if task.output_path else None
         )
         lines = split_transcript_lines(task.text)
-        output_dir = get_settings().workspace_dir / "voice_generations" / task.id
+        output_dir = voice_output_directory(get_settings().workspace_dir, task.id, task.output_filename)
         manifest_path = output_dir / "segments.json"
         segment_results = []
         if not plan and manifest_path.is_file():
@@ -275,7 +279,13 @@ def delete_task(session: Session, task: VoiceGenerationTask) -> list[str]:
             session.refresh(task)
             if task.status == "running" or task_control.status(_runtime_id(task.id))["running"]:
                 raise ValueError("任务进程尚未停止，请先暂停并等待片刻后再删除")
-            output_dir = (get_settings().workspace_dir / "voice_generations" / task.id).resolve()
+            workspace = get_settings().workspace_dir
+            output_dir = voice_output_directory(workspace, task.id, task.output_filename).absolute()
+            root = workspace.absolute() / "voice_generations"
+            checked = ensure_inside_workspace(output_dir, root)
+            ensure_inside_workspace(checked, workspace)
+            if checked != output_dir or checked == root.resolve():
+                raise ValueError("配音目录不能通过链接指向其他位置")
             recycled = move_existing_to_recycle_bin([output_dir])
             clear_segment_outputs(session, task)
             session.delete(task)
@@ -335,6 +345,10 @@ def process_next_task() -> bool:
                     raise ValueError("参考音色已被删除")
                 segments = plan_segments(session, plan.id) if plan else []
                 texts = [segment.text for segment in segments] if plan else split_transcript_lines(task.text)
+                if plan:
+                    directory = voice_output_directory(get_settings().workspace_dir, task.id, task.output_filename)
+                    directory = ensure_inside_workspace(directory, get_settings().workspace_dir)
+                    write_text_atomic(directory / f"{Path(task.output_filename).stem}.txt", plan.original_transcript)
                 with task_control.controlled(_runtime_id(task.id), "tts"):
                     result = tts_service.generate_segmented_audio(
                         task.id, profile, texts, task.output_filename

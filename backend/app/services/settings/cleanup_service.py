@@ -16,6 +16,7 @@ from app.database import engine
 from app.infrastructure import process_runner
 from app.models.voice_generation import VoiceGenerationTask
 from app.services.narration import voice_generation_queue
+from app.services.narration.output_paths import voice_output_directory
 
 
 logger = logging.getLogger(__name__)
@@ -141,9 +142,7 @@ def run_cleanup(session: Session, settings, now: datetime) -> dict:
                     or process_runner.status(voice_generation_queue._runtime_id(task.id))["running"]
                 ):
                     continue
-                if not re.fullmatch(r"[A-Za-z0-9_-]+", task.id):
-                    raise ValueError("Invalid voice task directory name")
-                directory = root / "voice_generations" / task.id
+                directory = voice_output_directory(root, task.id, task.output_filename)
                 checked_path(directory, root / "voice_generations")
                 if settings.cleanup_completed_voice_tasks and expired(task.finished_at, cutoff):
                     remove_tree(directory, root / "voice_generations")

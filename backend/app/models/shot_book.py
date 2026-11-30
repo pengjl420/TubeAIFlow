@@ -1,4 +1,4 @@
-from sqlalchemy import ForeignKeyConstraint
+from sqlalchemy import ForeignKeyConstraint, Index
 from sqlmodel import Field, SQLModel
 
 from app.shared.time import utc_now_iso
@@ -6,9 +6,11 @@ from app.shared.time import utc_now_iso
 
 class ShotBook(SQLModel, table=True):
     __tablename__ = "shot_books"
+    __table_args__ = (Index("ix_shot_books_workbook_sha256", "workbook_sha256", unique=True),)
 
     id: str = Field(primary_key=True)
     workbook_name: str
+    workbook_sha256: str | None = None
     project_title: str
     schema_version: str
     source_kind: str
@@ -103,6 +105,7 @@ class BookAssetImage(BookRow, table=True):
     sha256: str
     extension: str
     workspace: str
+    archive_name: str = Field(default="", sa_column_kwargs={"server_default": ""})
     approved: bool = False
 
 

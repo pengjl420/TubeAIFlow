@@ -15,6 +15,7 @@ from app.infrastructure.atomic_files import atomic_output_path
 from app.infrastructure.file_storage import ensure_inside_workspace
 from app.infrastructure.ffmpeg import probe_media, run_ffmpeg
 from app.models.shot_book import BookShot
+from app.services.shot_output_paths import book_archive_path
 from app.models.shot_image import ShotImageJob, ShotMediaBatch
 from app.services.shot_image_queue import image_path, video_record
 
@@ -27,12 +28,30 @@ MAX_NARRATION_TAIL_MS = 1000
 
 def batch_video_path(batch: ShotMediaBatch) -> Path:
     workspace = Path(batch.workspace)
+    if batch.archive_name:
+        title = batch.archive_name.rsplit("__", 1)[0]
+        return book_archive_path(workspace, batch.archive_name, f"{title}__{batch.id}.mp4")
     return ensure_inside_workspace(workspace / "shot-books" / batch.book_id / "media-batches" / batch.id / "video.mp4",
                                    workspace)
 
 
-def narration_path(workspace: Path, book_id: str, narration_id: str) -> Path:
-    return ensure_inside_workspace(workspace / "shot-books" / book_id / "narration" / narration_id, workspace)
+def narration_directory(workspace: Path, book_id: str, archive_name: str) -> Path:
+    if archive_name:
+        return book_archive_path(workspace, archive_name, "旁白")
+    return ensure_inside_workspace(workspace / "shot-books" / book_id / "narration", workspace)
+
+
+def narration_path(batch: ShotMediaBatch) -> Path:
+    workspace = Path(batch.workspace)
+    identifier = batch.narration_id
+    if len(identifier) == 10:
+        directory = narration_directory(workspace, batch.book_id, batch.archive_name)
+        matches = list(directory.glob(f"{identifier}__*"))
+        if len(matches) == 1:
+            return ensure_inside_workspace(matches[0], directory)
+        raise ValueError("配音文件已丢失或存在同名文件，请重新上传。")
+    directory = narration_directory(workspace, batch.book_id, "")
+    return ensure_inside_workspace(directory / identifier, directory)
 
 
 def narration_duration(path: Path) -> int:
@@ -170,7 +189,7 @@ def _process_merge(session: Session) -> bool:
     try:
         items = batch_timing(session, batch.book_id, json.loads(batch.items_json))
         output = batch_video_path(batch)
-        narration = (narration_path(Path(batch.workspace), batch.book_id, batch.narration_id)
+        narration = (narration_path(batch)
                      if batch.narration_id else None)
         batch.items_json = json.dumps(items, ensure_ascii=False)
         session.commit()

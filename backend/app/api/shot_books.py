@@ -1,5 +1,6 @@
 import json
 import time
+from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, UploadFile
 from fastapi.responses import FileResponse
@@ -12,6 +13,8 @@ from sqlmodel import Session, select
 from app.config import get_settings
 from app.database import get_session
 from app.infrastructure import process_runner
+from app.infrastructure.atomic_files import atomic_output_path
+from app.infrastructure.output_names import new_record_id, safe_file_stem
 from app.integrations.comfyui import MAX_IMAGE_BYTES
 from app.models.shot_book import (
     BookAsset, BookAssetImage, BookCue, BookIssue, BookShot, BookShotAsset, BookShotCue, ShotBook, ShotFields,
@@ -20,6 +23,7 @@ from app.models.shot_image import ACTIVE_ASSET_STATUSES, ShotImageJob, ShotMedia
 from app.services.shot_image_queue import cancel_remote, image_path, inspect_image
 from app.services.shot_media_delivery import merge_process_id
 from app.services.shot_references import describe_asset, image_status, load_references, reference_path, store_reference
+from app.services.shot_output_paths import book_archive_name, book_archive_path
 from app.services.shot_book_import import MAX_FILE_SIZE, parse_shot_book
 
 
@@ -29,7 +33,9 @@ router = APIRouter(prefix="/shot-books", tags=["shot-books"])
 def _read(file: UploadFile):
     filename = (file.filename or "").replace("\\", "/").rsplit("/", 1)[-1]
     try:
-        return parse_shot_book(file.file.read(MAX_FILE_SIZE + 1), filename)
+        data = file.file.read(MAX_FILE_SIZE + 1)
+        book, tables = parse_shot_book(data, filename)
+        return book, tables, data
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
 
@@ -44,25 +50,52 @@ def _require(session, book_id, shot_id=None):
 
 @router.post("/preview")
 def preview(file: UploadFile, session: Session = Depends(get_session)):
-    book, tables = _read(file)
+    book, tables, _ = _read(file)
+    existing = _imported_book(session, book.id)
     return {"success": True, "data": {
-        "book": book,
+        "book": existing or book,
         "shots": len(tables[BookShot]),
         "cues": len(tables[BookCue]),
         "assets": len(tables[BookAsset]),
         "warnings": len(tables[BookIssue]),
-        "imported": session.get(ShotBook, book.id) is not None,
+        "imported": existing is not None,
     }}
+
+
+def _imported_book(session: Session, digest: str) -> ShotBook | None:
+    return session.exec(select(ShotBook).where(
+        (ShotBook.workbook_sha256 == digest) | (ShotBook.id == digest)
+    )).first()
 
 
 @router.post("/import")
 def import_book(file: UploadFile, session: Session = Depends(get_session)):
-    book, tables = _read(file)
-    cursor = session.execute(insert(ShotBook.__table__).values(**book.model_dump()).on_conflict_do_nothing())
-    if cursor.rowcount:
-        for model, rows in tables.items():
-            if rows:
-                session.execute(model.__table__.insert(), rows)
+    book, tables, data = _read(file)
+    digest = book.id
+    existing = _imported_book(session, digest)
+    if existing:
+        return {"success": True, "data": existing}
+    book.workbook_sha256 = digest
+    while True:
+        book.id = new_record_id(session, ShotBook)
+        cursor = session.execute(insert(ShotBook.__table__).values(**book.model_dump()).on_conflict_do_nothing())
+        if cursor.rowcount:
+            break
+        existing = _imported_book(session, digest)
+        if existing:
+            return {"success": True, "data": existing}
+    for model, rows in tables.items():
+        if rows:
+            session.execute(model.__table__.insert(), [{**row, "book_id": book.id} for row in rows])
+    workspace = get_settings().workspace_dir
+    source_name = safe_file_stem(Path(book.workbook_name).stem, "分镜工作簿") + ".xlsx"
+    try:
+        path = book_archive_path(workspace, book_archive_name(book), source_name)
+        with atomic_output_path(path) as temporary:
+            temporary.write_bytes(data)
+    except (OSError, RuntimeError, ValueError) as exc:
+        session.rollback()
+        raise HTTPException(500, "无法归档原始工作簿，请检查工作目录。") from exc
     session.commit()
     return {"success": True, "data": _require(session, book.id)}
 
@@ -193,7 +226,8 @@ def _save_reference(session: Session, asset: BookAsset, data: bytes) -> dict:
     except (OSError, ValueError, Image.DecompressionBombWarning, Image.DecompressionBombError) as exc:
         raise HTTPException(422, "请使用不超过 2400 万像素的静态 PNG、JPEG 或 WebP 图片。") from exc
     workspace = str(get_settings().workspace_dir.resolve())
-    store_reference(session, asset.book_id, asset.asset_id, workspace, data, extension)
+    store_reference(session, asset.book_id, asset.asset_id, workspace, data, extension,
+                    book_archive_name(_require(session, asset.book_id)))
     session.commit()
     return {"success": True, "data": describe_asset(asset, session.get(BookAssetImage, (asset.book_id, asset.asset_id)))}
 
@@ -250,7 +284,7 @@ def get_reference_image(book_id: str, asset_id: str, sha256: str, session: Sessi
     image = session.get(BookAssetImage, (book_id, asset_id))
     if image is None or image.sha256 != sha256 or image_status(image) == "missing":
         raise HTTPException(404, "参考图不存在。")
-    return FileResponse(reference_path(image.workspace, book_id, sha256, image.extension),
+    return FileResponse(reference_path(image.workspace, book_id, sha256, image.extension, image.archive_name),
                         headers={"X-Content-Type-Options": "nosniff"})
 
 

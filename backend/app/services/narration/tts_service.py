@@ -11,9 +11,11 @@ from app.providers import TTSProviderRuntime, provider_registry
 from app.providers.tts import TTSInput, TTSSegment
 from app.models.narration import VoiceProfile
 from app.infrastructure import gpu_resource, process_runner as task_control
+from app.infrastructure.file_storage import ensure_inside_workspace
 from app.infrastructure.ffmpeg import probe_duration, run_ffmpeg
 from app.infrastructure.logging_config import current_task_id, format_task_log, task_log_context
 from app.services.narration import voice_profile_service
+from app.services.narration.output_paths import voice_output_directory
 
 
 logger = logging.getLogger(__name__)
@@ -32,7 +34,9 @@ def generate_segmented_audio(
 
         settings = get_settings()
         profile_config = voice_profile_service.load_profile_config(profile)
-        output_dir = (settings.workspace_dir / "voice_generations" / task_id).resolve()
+        output_dir = ensure_inside_workspace(
+            voice_output_directory(settings.workspace_dir, task_id, output_filename), settings.workspace_dir
+        )
         segment_dir = output_dir / "segments"
         logs_dir = output_dir / "logs"
         segment_dir.mkdir(parents=True, exist_ok=True)

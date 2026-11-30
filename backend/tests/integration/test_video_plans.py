@@ -1,3 +1,5 @@
+from types import SimpleNamespace
+
 from sqlalchemy import event
 from sqlmodel import Session, create_engine
 
@@ -15,6 +17,7 @@ def test_saved_plan_feeds_tts_queue_and_keeps_segment_results(tmp_path, monkeypa
     event.listen(engine, "connect", database._enable_sqlite_foreign_keys)
     monkeypatch.setattr(database, "engine", engine)
     monkeypatch.setattr(queue, "engine", engine)
+    monkeypatch.setattr(queue, "get_settings", lambda: SimpleNamespace(workspace_dir=tmp_path))
     monkeypatch.setattr(queue, "wake_worker", lambda: None)
     database.create_db_and_tables()
     reference = tmp_path / "reference.wav"
@@ -43,13 +46,14 @@ def test_saved_plan_feeds_tts_queue_and_keeps_segment_results(tmp_path, monkeypa
             title="视频标题",
             original_transcript=transcript,
             voice_profile_id="voice",
-            output_filename="narration",
+            output_filename="narration.mp4",
         )
         saved = video_plans.save_plan(payload, session)["data"]
         assert saved["task_id"] is None
         assert saved["voice_profile_name"] == "Narrator"
         assert saved["output_filename"] == "narration.wav"
         plan_id = saved["id"]
+        assert len(plan_id) == 10
         detail = video_plans.get_plan(plan_id, session)["data"]
         assert detail["original_transcript"] == transcript
         assert [(row.text, row.audio_path) for row in detail["segments"]] == [
@@ -62,6 +66,10 @@ def test_saved_plan_feeds_tts_queue_and_keeps_segment_results(tmp_path, monkeypa
 
     with Session(engine) as session:
         assert queue.process_next_task()
+        task_id = first_task["id"]
+        assert len(task_id) == 10
+        transcript_path = tmp_path / "voice_generations" / f"narration__{task_id}" / "narration.txt"
+        assert transcript_path.read_bytes().decode("utf-8") == transcript
         detail = video_plans.get_plan(plan_id, session)["data"]
         assert [(row.audio_path, row.audio_duration) for row in detail["segments"]] == [
             (str(tmp_path / "first.wav"), 2),

@@ -15,11 +15,13 @@ from sqlmodel import Session, select
 from app.config import get_settings
 from app.database import get_session
 from app.infrastructure import credential_store
+from app.infrastructure.output_names import new_record_id
 from app.models.shot_book import BookAsset, BookAssetImage, BookShot, ShotBook, ShotFields
 from app.models.shot_image import (
     ACTIVE_ASSET_STATUSES, ShotImageConnection, ShotImageJob, ShotMediaBatch,
 )
 from app.services import shot_image_queue
+from app.services.shot_output_paths import book_archive_name
 from app.services.shot_references import MAX_REFERENCES, image_status, load_references
 
 from app.api.shot_connections import generation_connection
@@ -47,25 +49,28 @@ def _public(job: ShotImageJob) -> dict:
             "source_image_job_id": json.loads(job.video_json).get("source_image_job_id") if video else None,
             "references": [
                 {key: value for key, value in reference.items()
-                 if key not in {"workspace", "extension", "node", "dependency_id", "description"}}
+                 if key not in {"workspace", "archive_name", "extension", "node", "dependency_id", "description"}}
                 for reference in json.loads(job.references_json)
             ]}
 
 
-def _new_video_job(connection: ShotImageConnection, shot: BookShot, request_id: str, workspace: str) -> ShotImageJob:
+def _new_video_job(session: Session, connection: ShotImageConnection, book: ShotBook, shot: BookShot,
+                   request_id: str, workspace: str, *, image_job_id: str = "") -> ShotImageJob:
     if not connection.video_workflow_json:
         raise ValueError("请先为此连接保存图生视频工作流。")
     if not shot.motion_prompt.strip():
         raise ValueError("请先保存镜头的视频生成提示词。")
     spec = VideoWorkflow.model_validate_json(connection.video_workflow_json)
-    job_id = uuid4().hex
+    job_id = new_record_id(session, ShotImageJob)
+    while job_id == image_job_id:
+        job_id = new_record_id(session, ShotImageJob)
     workflow, ltx23 = _compile_video(spec, shot.motion_prompt, job_id, shot.duration_ms)
     video = {"input_node": spec.input_node}
     if ltx23:
         video["ltx23_compatibility"] = True
     return ShotImageJob(
         id=job_id, book_id=shot.book_id, shot_id=shot.shot_id, media_kind="video",
-        port=connection.port, request_id=request_id, workspace=workspace,
+        port=connection.port, request_id=request_id, workspace=workspace, archive_name=book_archive_name(book),
         workflow_json=workflow, output_node=spec.output_node,
         workflow_sha256=hashlib.sha256(spec.workflow.encode()).hexdigest(),
         video_json=json.dumps(video),
@@ -94,7 +99,8 @@ def enqueue_video(book_id: str, shot_id: str, payload: VideoRequest, session: Se
     connection = generation_connection(session, payload.port)
     _reserve_generation(session, book_id, connection.port)
     try:
-        job = _new_video_job(connection, shot, request_id, str(get_settings().workspace_dir.resolve()))
+        job = _new_video_job(session, connection, session.get(ShotBook, book_id), shot, request_id,
+                             str(get_settings().workspace_dir.resolve()))
     except (ValueError, RecursionError) as exc:
         raise HTTPException(422, str(exc)) from exc
     try:
@@ -128,7 +134,7 @@ def _existing_request(session: Session, request_id: str, book_id: str, shot_id: 
 
 def _queue_reference(session: Session, book: ShotBook, asset: BookAsset, payload: ImageRequest, workspace: str,
                      batch_id: str | None = None) -> str:
-    job_id = uuid4().hex
+    job_id = new_record_id(session, ShotImageJob)
     prompt = asset.reference_prompt.strip() or (
         f"Create a clear reference image focused on {asset.display_name}. "
         f"Asset type: {asset.asset_type}. Variant: {asset.variant_key}.\n{asset.source_note}"
@@ -139,7 +145,7 @@ def _queue_reference(session: Session, book: ShotBook, asset: BookAsset, payload
     )
     session.exec(insert(ShotImageJob).values(**ShotImageJob(
         id=job_id, book_id=book.id, asset_id=asset.asset_id, port=payload.port, request_id=str(uuid4()),
-        workspace=workspace, workflow_json=workflow, output_node=output, workflow_sha256=template_hash,
+        workspace=workspace, archive_name=book_archive_name(book), workflow_json=workflow, output_node=output, workflow_sha256=template_hash,
         batch_id=batch_id,
     ).model_dump()).on_conflict_do_nothing())
     return session.exec(select(ShotImageJob.id).where(
@@ -172,7 +178,7 @@ def _shot_references(session: Session, shot: BookShot, payload: ImageRequest):
                      "usage_note": link.usage_note,
                      "description": asset.reference_prompt.strip() or asset.source_note.strip()}
         if image_status(image) != "missing" and image is not None:
-            reference.update(image.model_dump(include={"sha256", "workspace", "extension"}))
+            reference.update(image.model_dump(include={"sha256", "workspace", "extension", "archive_name"}))
             references.append(reference)
             if not image.approved:
                 enable_images.append(image)
@@ -217,8 +223,8 @@ def enqueue(book_id: str, scope: Scope, subject_id: str, payload: ImageRequest, 
     payload = payload.model_copy(update={"port": connection.port})
     if batch is None:
         _reserve_generation(session, book_id, payload.port)
-    job_id = uuid4().hex
-    workspace = str(get_settings().workspace_dir.resolve())
+    job_id = new_record_id(session, ShotImageJob)
+    workspace = batch.workspace if batch else str(get_settings().workspace_dir.resolve())
     followup = "{}"
     try:
         payload = _resolve_image_workflow(payload, connection)
@@ -233,12 +239,14 @@ def enqueue(book_id: str, scope: Scope, subject_id: str, payload: ImageRequest, 
         if payload.generate_video:
             if not isinstance(subject, BookShot):
                 raise ValueError("只有镜头图片可以继续生成视频。")
-            followup = _new_video_job(connection, subject, str(uuid4()), workspace).model_dump_json()
+            followup = _new_video_job(
+                session, connection, book, subject, str(uuid4()), workspace, image_job_id=job_id,
+            ).model_dump_json()
     except (ValueError, RecursionError) as exc:
         raise HTTPException(422, str(exc)) from exc
     job = ShotImageJob(id=job_id, book_id=book_id, shot_id=shot_id, asset_id=asset_id, port=payload.port,
                        request_id=request_id, workflow_json=workflow, output_node=output,
-                       workflow_sha256=template_hash, workspace=workspace, video_json=followup,
+                       workflow_sha256=template_hash, workspace=workspace, archive_name=book_archive_name(book), video_json=followup,
                        batch_id=batch.id if batch else None)
     try:
         session.add(job)
@@ -247,7 +255,7 @@ def enqueue(book_id: str, scope: Scope, subject_id: str, payload: ImageRequest, 
             # A shared asset can finish between the initial lookup and acquiring the SQLite write lock.
             current = session.get(BookAssetImage, (book_id, asset.asset_id), populate_existing=True)
             if image_status(current) != "missing" and current is not None:
-                reference.update(current.model_dump(include={"sha256", "workspace", "extension"}))
+                reference.update(current.model_dump(include={"sha256", "workspace", "extension", "archive_name"}))
                 enable_images.append(current)
             else:
                 reference["dependency_id"] = _queue_reference(session, book, asset, payload, workspace,

@@ -66,6 +66,7 @@ class ShotImageJob(SQLModel, table=True):
     workflow_sha256: str
     output_node: str
     workspace: str
+    archive_name: str = Field(default="", sa_column_kwargs={"server_default": ""})
     status: str = "pending"
     prompt_id: str = ""
     outputs_json: str = "[]"
@@ -82,6 +83,7 @@ class ShotImageJob(SQLModel, table=True):
 class ShotMediaBatch(SQLModel, table=True):
     __tablename__ = "shot_media_batches"
     __table_args__ = (
+        Index("ix_shot_media_batch_request_id", "request_id", unique=True),
         Index("ix_shot_media_batch_book", "book_id", "created_at"),
         Index("ix_shot_media_batch_active_port", "port", unique=True, sqlite_where=text(
             "status IN ('images','videos')"
@@ -95,6 +97,8 @@ class ShotMediaBatch(SQLModel, table=True):
     book_id: str = Field(foreign_key="shot_books.id")
     port: int = Field(foreign_key="shot_image_connections.port")
     workspace: str
+    archive_name: str = Field(default="", sa_column_kwargs={"server_default": ""})
+    request_id: str | None = None
     status: str = "images"
     paused: bool = Field(default=False, sa_column_kwargs={"server_default": "0"})
     items_json: str = "[]"

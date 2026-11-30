@@ -12,7 +12,9 @@ from uuid import uuid4
 import httpx
 import paramiko
 import pytest
+from fastapi import UploadFile
 from fastapi.testclient import TestClient
+from openpyxl import load_workbook
 from PIL import Image
 from sqlalchemy import event
 from sqlmodel import Session, create_engine
@@ -68,6 +70,33 @@ def setup(tmp_path, monkeypatch):
 
 JOBS = "/api/shot-books/book/shots/s1/image-jobs"
 TOKEN = "comfy-test-token"
+
+
+def test_workbook_import_archives_input_and_deduplicates_by_content(setup, tmp_path):
+    _, engine = setup
+    template_dir = Path(__file__).resolve().parents[3] / "outputs" / "srt-storyboard-v1"
+    workbook = load_workbook(next(template_dir.glob("*.xlsx")))
+    workbook["项目"]["B3"] = "Video.mp4"
+    for sheet, values in (
+        ("原始字幕", ["C1", 1, "", 0, 1000, "Hello"]),
+        ("分镜", ["S1", 1, 0, 1000, 1000, "generate_image", "Sea", "Waves"]),
+        ("镜头字幕", ["S1", "C1"]),
+    ):
+        for column, value in enumerate(values, start=1):
+            workbook[sheet].cell(row=2, column=column, value=value)
+    stream = io.BytesIO()
+    workbook.save(stream)
+    data = stream.getvalue()
+
+    with Session(engine) as session:
+        imported = shot_books.import_book(UploadFile(io.BytesIO(data), filename="Storyboard.xlsx"), session)["data"]
+        assert re.fullmatch(r"[a-z0-9]{10}", imported.id)
+        assert session.get(BookShot, (imported.id, "S1")) is not None
+        archive = tmp_path / "shot-books" / f"Video__{imported.id}"
+        assert (archive / "Storyboard.xlsx").read_bytes() == data
+        duplicate = shot_books.import_book(UploadFile(io.BytesIO(data), filename="Renamed.xlsx"), session)["data"]
+        assert duplicate.id == imported.id
+        assert list(archive.glob("*.xlsx")) == [archive / "Storyboard.xlsx"]
 
 
 def test_delete_shot_and_book_respect_dependencies_and_keep_local_files(setup, tmp_path):
@@ -1071,6 +1100,7 @@ def test_media_batch_waits_for_every_image_and_preserves_order_through_merge(set
     response = api.post(url, json=request)
     assert response.status_code == 202, response.text
     batch_id = response.json()["data"]["id"]
+    assert len(batch_id) == 10
     batch_url = f"{url}/{batch_id}"
     assert api.post(url, json=request).json()["data"]["id"] == batch_id
     assert api.post(JOBS, json={**request, "request_id": str(uuid4())}).status_code == 409
@@ -1124,8 +1154,11 @@ def test_media_batch_waits_for_every_image_and_preserves_order_through_merge(set
 
     def merge(paths, output, _process_id, *, items, narration):
         assert paths == archived_videos
+        assert output.name == f"Example__{batch_id}.mp4"
+        assert {path.parent for path in paths} == {output.parent / "视频"}
         assert [(item["start_ms"], item["end_ms"]) for item in items] == [(0, 1000), (1000, 2000)]
         assert narration is None or narration.read_bytes() == b"complete narration"
+        assert narration is None or narration.parent == output.parent / "旁白"
         output.parent.mkdir(parents=True, exist_ok=True)
         output.write_bytes(b"merged mp4")
         return 2000

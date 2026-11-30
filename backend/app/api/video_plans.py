@@ -1,10 +1,9 @@
-import uuid
-
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 from sqlmodel import Session, select
 
 from app.database import get_session
+from app.infrastructure.output_names import new_record_id, safe_file_stem, without_video_extension
 from app.models.video_plan import VideoPlan, VideoTranscriptSegment
 from app.models.voice_generation import VoiceGenerationTask
 from app.services.narration import voice_generation_queue as queue, voice_profile_service
@@ -17,7 +16,7 @@ class VideoPlanRequest(BaseModel):
     title: str = Field(min_length=1, max_length=200)
     original_transcript: str = Field(min_length=1, max_length=50000)
     voice_profile_id: str = Field(min_length=1)
-    output_filename: str = Field(min_length=1, max_length=200)
+    output_filename: str = Field(default="", max_length=200)
 
 
 def _get_plan(session: Session, plan_id: str) -> VideoPlan:
@@ -35,12 +34,15 @@ def save_plan(payload: VideoPlanRequest, session: Session = Depends(get_session)
     if not title or not lines or not profile:
         raise HTTPException(status_code=400, detail="请填写视频标题、逐字稿并选择有效音色")
     try:
-        filename = queue.normalize_output_filename(payload.output_filename)
+        requested = payload.output_filename.strip()
+        filename = queue.normalize_output_filename(
+            requested or safe_file_stem(without_video_extension(title), "配音")
+        )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     config = voice_profile_service.load_profile_config(profile)
     plan = VideoPlan(
-        id=uuid.uuid4().hex,
+        id=new_record_id(session, VideoPlan),
         title=title,
         original_transcript=payload.original_transcript,
         voice_profile_id=profile.id,

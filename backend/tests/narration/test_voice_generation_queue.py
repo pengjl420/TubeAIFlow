@@ -1,6 +1,5 @@
 import tempfile
 import unittest
-import uuid
 import logging
 import io
 import subprocess
@@ -102,7 +101,7 @@ class VoiceGenerationQueueTests(unittest.TestCase):
                     )
             self.assertEqual(task.status, "completed")
 
-    def test_uuid_is_unique_and_persisted_through_resume_and_restart(self) -> None:
+    def test_short_id_is_unique_and_persisted_through_resume_and_restart(self) -> None:
         with Session(self.engine) as session:
             session.add(
                 VoiceProfile(
@@ -121,7 +120,8 @@ class VoiceGenerationQueueTests(unittest.TestCase):
             ]
             ids = [task.id for task in tasks]
             self.assertNotEqual(*ids)
-            self.assertTrue(all(uuid.UUID(identifier).version == 4 for identifier in ids))
+            for identifier in ids:
+                self.assertRegex(identifier, r"^[a-z0-9]{10}$")
             voice_generation_queue.pause_task(session, tasks[0])
             voice_generation_queue.resume_task(session, tasks[0])
             tasks[0].status = "running"

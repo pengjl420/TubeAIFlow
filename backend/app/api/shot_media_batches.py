@@ -1,11 +1,13 @@
 import json
+import re
 import time
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
+from typing import Annotated
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, UploadFile
 from fastapi.responses import FileResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, BeforeValidator, Field
 from sqlalchemy import update
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session, select
@@ -13,6 +15,8 @@ from sqlmodel import Session, select
 from app.config import get_settings
 from app.database import get_session
 from app.infrastructure.atomic_files import atomic_output_path
+from app.infrastructure.file_storage import ensure_inside_workspace
+from app.infrastructure.output_names import SHORT_ID_PATTERN, new_record_id, safe_file_stem, short_id
 from app.models.shot_book import BookShot, ShotBook
 from app.models.shot_image import (
     ACTIVE_ASSET_STATUSES, ShotImageJob, ShotMediaBatch,
@@ -21,18 +25,33 @@ from app.services import shot_image_queue, shot_media_delivery
 
 from app.api.shot_connections import generation_connection
 from app.api.shot_images import enqueue
+from app.services.shot_output_paths import book_archive_name
 from app.services.shot_workflows import ImageRequest
 
 router = APIRouter(tags=["shot-media-batches"])
 BATCHES = "/shot-books/{book_id}/media-batches"
 
+def _normalize_narration_id(value: object) -> str:
+    if isinstance(value, str) and re.fullmatch(SHORT_ID_PATTERN, value):
+        return value
+    if isinstance(value, str):
+        try:
+            return UUID(value).hex
+        except ValueError:
+            pass
+    raise ValueError("无效的旁白文件 ID")
+
+
+NarrationId = Annotated[str, BeforeValidator(_normalize_narration_id)]
+
+
 class MediaBatchRequest(ImageRequest):
     shot_ids: list[str] | None = Field(default=None, min_length=1)
-    narration_id: UUID | None = None
+    narration_id: NarrationId | None = None
 
 
 class MediaMergeRequest(BaseModel):
-    narration_id: UUID | None = None
+    narration_id: NarrationId | None = None
     use_latest_videos: bool = False
 
 
@@ -55,13 +74,22 @@ def _require_batch(session: Session, book_id: str, batch_id: str) -> ShotMediaBa
 @router.post(BATCHES + "/narration", status_code=201)
 def upload_batch_narration(book_id: str, file: UploadFile, batch_id: str | None = None,
                            session: Session = Depends(get_session)):
-    if session.get(ShotBook, book_id) is None:
+    book = session.get(ShotBook, book_id)
+    if book is None:
         raise HTTPException(404, "视频不存在。")
-    workspace = (Path(_require_batch(session, book_id, batch_id).workspace) if batch_id else
-                 get_settings().workspace_dir.resolve())
-    narration_id = uuid4().hex
-    path = shot_media_delivery.narration_path(workspace, book_id, narration_id)
+    batch = _require_batch(session, book_id, batch_id) if batch_id else None
+    workspace = Path(batch.workspace) if batch else get_settings().workspace_dir
+    name = PureWindowsPath(file.filename or "")
+    suffix = name.suffix.lower() if re.fullmatch(r"\.[a-zA-Z0-9]{1,8}", name.suffix) else ""
+    stem = safe_file_stem(name.stem, "完整旁白")
     try:
+        directory = shot_media_delivery.narration_directory(
+            workspace, book_id, batch.archive_name if batch else book_archive_name(book)
+        )
+        narration_id = short_id()
+        while any(directory.glob(f"{narration_id}__*")):
+            narration_id = short_id()
+        path = ensure_inside_workspace(directory / f"{narration_id}__{stem}{suffix}", directory)
         with atomic_output_path(path) as temporary:
             size = 0
             with temporary.open("wb") as stream:
@@ -88,7 +116,7 @@ def _validate_batch_timing(session: Session, batch: ShotMediaBatch, items: list[
             if all_shots != {item["shot_id"] for item in items}:
                 raise ValueError("完整配音只能用于包含文档全部镜头的批次。")
             audio_ms = shot_media_delivery.narration_duration(
-                shot_media_delivery.narration_path(Path(batch.workspace), batch.book_id, batch.narration_id)
+                shot_media_delivery.narration_path(batch)
             )
         shot_media_delivery.merge_timing(items, audio_ms)
     except ValueError as exc:
@@ -97,13 +125,20 @@ def _validate_batch_timing(session: Session, batch: ShotMediaBatch, items: list[
         raise HTTPException(422, "无法读取配音，请检查音频文件及本地 ffprobe 配置。") from exc
 
 
+def _batch_for_request(session: Session, request_id: str) -> ShotMediaBatch | None:
+    return session.exec(select(ShotMediaBatch).where(
+        (ShotMediaBatch.request_id == request_id) | (ShotMediaBatch.id == request_id)
+    )).first()
+
+
 @router.post(BATCHES, status_code=202)
 def create_media_batch(book_id: str, payload: MediaBatchRequest, session: Session = Depends(get_session)):
-    batch_id = payload.request_id.hex
-    existing = session.get(ShotMediaBatch, batch_id)
+    request_id = payload.request_id.hex
+    existing = _batch_for_request(session, request_id)
     if existing is not None:
-        return {"success": True, "data": _batch_summary(_require_batch(session, book_id, batch_id))}
-    if session.get(ShotBook, book_id) is None:
+        return {"success": True, "data": _batch_summary(_require_batch(session, book_id, existing.id))}
+    book = session.get(ShotBook, book_id)
+    if book is None:
         raise HTTPException(404, "视频不存在。")
     connection = generation_connection(session, payload.port)
     if not connection.video_workflow_json:
@@ -117,9 +152,10 @@ def create_media_batch(book_id: str, payload: MediaBatchRequest, session: Sessio
     if missing:
         raise HTTPException(422, "请先补齐图片和视频提示词：" + "、".join(missing[:10])
                             + (f" 等 {len(missing)} 镜" if len(missing) > 10 else ""))
-    batch = ShotMediaBatch(id=batch_id, book_id=book_id, port=connection.port,
+    batch = ShotMediaBatch(id=new_record_id(session, ShotMediaBatch), book_id=book_id, port=connection.port,
+                           request_id=request_id, archive_name=book_archive_name(book),
                            workspace=str(get_settings().workspace_dir.resolve()), created_at=time.time(),
-                           narration_id=payload.narration_id.hex if payload.narration_id else None)
+                           narration_id=payload.narration_id)
     items = [{"shot_id": shot.shot_id, "start_ms": shot.start_ms, "end_ms": shot.end_ms} for shot in shots]
     _validate_batch_timing(session, batch, items)
     try:
@@ -144,8 +180,9 @@ def create_media_batch(book_id: str, payload: MediaBatchRequest, session: Sessio
         session.commit()
     except IntegrityError as exc:
         session.rollback()
-        if session.get(ShotMediaBatch, batch_id) is not None:
-            return {"success": True, "data": _batch_summary(_require_batch(session, book_id, batch_id))}
+        existing = _batch_for_request(session, request_id)
+        if existing is not None:
+            return {"success": True, "data": _batch_summary(_require_batch(session, book_id, existing.id))}
         raise HTTPException(409, "此视频或云端连接已有批量任务。") from exc
     except HTTPException:
         session.rollback()
@@ -211,7 +248,7 @@ def retry_media_merge(book_id: str, batch_id: str, payload: MediaMergeRequest | 
             raise HTTPException(409, "当前任务无法重新合并。")
         items = shot_media_delivery.batch_timing(session, book_id, json.loads(batch.items_json))
         if payload and payload.narration_id:
-            batch.narration_id = payload.narration_id.hex
+            batch.narration_id = payload.narration_id
         _validate_batch_timing(session, batch, items)
         if payload and payload.use_latest_videos:
             for item in items:
@@ -247,4 +284,4 @@ def get_media_batch_video(book_id: str, batch_id: str, session: Session = Depend
     path = shot_media_delivery.batch_video_path(batch)
     if batch.status != "succeeded" or not path.is_file():
         raise HTTPException(404, "合并视频不可用。")
-    return FileResponse(path, media_type="video/mp4", filename=f"TubeAiFolw-{batch.id}.mp4")
+    return FileResponse(path, media_type="video/mp4", filename=path.name if batch.archive_name else f"TubeAiFolw-{batch.id}.mp4")

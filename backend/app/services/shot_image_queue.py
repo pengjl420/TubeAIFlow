@@ -20,9 +20,11 @@ from app.database import engine
 from app.infrastructure import credential_store, process_runner
 from app.infrastructure.atomic_files import atomic_output_path
 from app.infrastructure.file_storage import ensure_inside_workspace
+from app.infrastructure.output_names import safe_file_stem
 from app.infrastructure.ffmpeg import probe_media
 from app.integrations import comfy_ltx23, comfyui, ssh_tunnel
 from app.models.shot_image import ACTIVE_ASSET_STATUSES, ShotImageConnection, ShotImageJob, ShotMediaBatch
+from app.services.shot_output_paths import book_archive_path
 from app.services.shot_references import reference_path, store_reference
 from app.shared.time import utc_now_iso
 
@@ -71,6 +73,10 @@ def open_connection(session: Session, port: int) -> httpx.Client:
 def image_path(job: ShotImageJob, filename: str) -> Path:
     workspace = Path(job.workspace)
     subject = job.asset_id if job.asset_id is not None else job.shot_id
+    if job.archive_name:
+        folder = "参考图" if job.asset_id is not None else ("视频" if job.media_kind == "video" else "图片")
+        name = f"{safe_file_stem(subject, '镜头')}__{job.id}__{filename}"
+        return book_archive_path(workspace, job.archive_name, folder, name)
     subject_key = hashlib.sha256(subject.encode()).hexdigest()[:24]
     folder = "asset-images" if job.asset_id is not None else ("videos" if job.media_kind == "video" else "images")
     path = workspace / "shot-books" / job.book_id / folder / subject_key / job.id / filename
@@ -110,7 +116,7 @@ def archive_image(http: httpx.Client, job: ShotImageJob, index: int, output: dic
 
 
 def _image_record(path: Path, data: bytes, width: int, height: int) -> dict:
-    return {"filename": path.name, "sha256": hashlib.sha256(data).hexdigest(), "width": width, "height": height}
+    return {"filename": path.name.rsplit("__", 1)[-1], "sha256": hashlib.sha256(data).hexdigest(), "width": width, "height": height}
 
 
 def _upload_references(http: httpx.Client, job: ShotImageJob, workflow: dict) -> None:
@@ -119,7 +125,7 @@ def _upload_references(http: httpx.Client, job: ShotImageJob, workflow: dict) ->
         if not node:
             continue
         sha256, extension = reference["sha256"], reference["extension"]
-        path = reference_path(reference["workspace"], job.book_id, sha256, extension)
+        path = reference_path(reference["workspace"], job.book_id, sha256, extension, reference.get("archive_name", ""))
         try:
             with path.open("rb") as stream:
                 data = stream.read(comfyui.MAX_IMAGE_BYTES + 1)
@@ -321,7 +327,8 @@ def _download(session: Session, job: ShotImageJob) -> bool:
                 data = stream.read(comfyui.MAX_IMAGE_BYTES + 1)
             if len(data) > comfyui.MAX_IMAGE_BYTES or hashlib.sha256(data).hexdigest() != first["sha256"]:
                 raise ValueError("Asset image changed before publication")
-            store_reference(session, job.book_id, job.asset_id, job.workspace, data, path.suffix.removeprefix("."))
+            store_reference(session, job.book_id, job.asset_id, job.workspace, data,
+                            path.suffix.removeprefix("."), job.archive_name)
         job.images_json = json.dumps(images)
         job.status, job.error = "succeeded", ""
     except (httpx.HTTPError, comfyui.ComfyError, OSError, ValueError,
@@ -397,7 +404,7 @@ def _prepare_references(session: Session, job: ShotImageJob) -> None:
             job.error = f"参考图生成失败：{label}。{dependency.error if dependency else ''}"
             return
         first = json.loads(dependency.images_json)[0]
-        reference.update(sha256=first["sha256"], extension=Path(first["filename"]).suffix.removeprefix("."),
+        reference.update(archive_name=dependency.archive_name, sha256=first["sha256"], extension=Path(first["filename"]).suffix.removeprefix("."),
                          workspace=dependency.workspace)
         del reference["dependency_id"]
     job.references_json = json.dumps(references, ensure_ascii=False)

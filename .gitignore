@@ -5,6 +5,9 @@
 __pycache__/
 .pytest_cache/
 .ruff_cache/
+.test-tmp/
+.test_tmp/
+.tmp-tests/
 .venv/
 .venv-mac/
 venv/

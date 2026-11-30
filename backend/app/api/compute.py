@@ -46,7 +46,7 @@ def _connection(session, connection_id):
 
 
 def _public(row):
-    return row.model_dump(exclude={"credential_id"})
+    return {**row.model_dump(exclude={"credential_id"}), "management_mode": "manual"}
 
 
 def _client(row):

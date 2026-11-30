@@ -1,9 +1,10 @@
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from sqlalchemy import create_engine as create_sqlalchemy_engine, inspect
+from sqlalchemy import create_engine as create_sqlalchemy_engine, event, inspect
 from sqlalchemy.exc import IntegrityError
 
 from app import database
@@ -18,8 +19,8 @@ class HistoricalDatabaseMigrationTests(unittest.TestCase):
                     "CREATE TABLE projects (id VARCHAR PRIMARY KEY, name VARCHAR NOT NULL)"
                 )
             with patch.object(database, "engine", engine):
-                database._apply_migrations()
-                database._apply_migrations()
+                database._apply_migrations(target_version=42)
+                database._apply_migrations(target_version=42)
                 table_names = set(inspect(engine).get_table_names())
                 columns = {column["name"] for column in inspect(engine).get_columns("task_runs")}
                 indexes = {index["name"] for index in inspect(engine).get_indexes("task_runs")}
@@ -90,7 +91,7 @@ class HistoricalDatabaseMigrationTests(unittest.TestCase):
         self.assertIn("uq_style_test_runs_client_request_id", style_test_indexes)
         self.assertEqual(
             versions,
-            [(version,) for version in range(1, database.LATEST_SCHEMA_VERSION + 1)],
+            [(version,) for version in range(1, 43)],
         )
 
     def test_scene_revision_migration_installs_referential_integrity_triggers(self) -> None:
@@ -102,7 +103,7 @@ class HistoricalDatabaseMigrationTests(unittest.TestCase):
                         "CREATE TABLE projects (id VARCHAR PRIMARY KEY, name VARCHAR NOT NULL)"
                     )
                 with patch.object(database, "engine", engine):
-                    database._apply_migrations()
+                    database._apply_migrations(target_version=42)
                 with self.assertRaises(IntegrityError):
                     with engine.begin() as connection:
                         connection.exec_driver_sql(
@@ -122,7 +123,7 @@ class HistoricalDatabaseMigrationTests(unittest.TestCase):
                         "CREATE TABLE projects (id VARCHAR PRIMARY KEY, name VARCHAR NOT NULL)"
                     )
                 with patch.object(database, "engine", engine):
-                    database._apply_migrations()
+                    database._apply_migrations(target_version=42)
                 with self.assertRaises(IntegrityError):
                     with engine.begin() as connection:
                         connection.exec_driver_sql(
@@ -181,7 +182,7 @@ class HistoricalDatabaseMigrationTests(unittest.TestCase):
                 )
 
             with patch.object(database, "engine", engine):
-                database._apply_migrations()
+                database._apply_migrations(target_version=42)
                 columns = {column["name"] for column in inspect(engine).get_columns("segments")}
                 tables = set(inspect(engine).get_table_names())
                 with engine.connect() as connection:
@@ -218,3 +219,55 @@ class HistoricalDatabaseMigrationTests(unittest.TestCase):
         self.assertNotIn("subtitle_templates", tables)
         self.assertNotIn("include_translation", config_json)
         self.assertEqual(project_status, "narration_ready")
+
+
+def test_v43_removes_retired_schema_and_preserves_existing_records(tmp_path):
+    path = tmp_path / "app.db"
+    engine = create_sqlalchemy_engine(f"sqlite:///{path}")
+    event.listen(engine, "connect", database._enable_sqlite_foreign_keys)
+    with patch.object(database, "engine", engine):
+        database._apply_migrations(target_version=42)
+        with engine.begin() as connection:
+            connection.exec_driver_sql("CREATE TABLE projects (id VARCHAR PRIMARY KEY)")
+            connection.exec_driver_sql("INSERT INTO projects VALUES ('old-project')")
+            connection.exec_driver_sql(
+                "UPDATE standard_prompts SET content = 'custom prompt'"
+            )
+            connection.exec_driver_sql(
+                "INSERT INTO compute_connections (id, name, provider, credential_id, created_at) "
+                "VALUES ('compute', 'name', 'compute.compshare', 'credential', 'now')"
+            )
+        database.create_db_and_tables()
+        database.create_db_and_tables()
+
+    assert set(inspect(engine).get_table_names()) == (
+        set(database.SQLModel.metadata.tables) | {"schema_migrations"}
+    )
+    assert "management_mode" not in {
+        column["name"] for column in inspect(engine).get_columns("compute_connections")
+    }
+    with engine.connect() as connection:
+        assert connection.exec_driver_sql("SELECT content FROM standard_prompts").scalar() == "custom prompt"
+        assert connection.exec_driver_sql("SELECT credential_id FROM compute_connections").scalar() == "credential"
+    engine.dispose()
+
+    backup, = (tmp_path / ".backup").glob("app-schema-42-*.db")
+    with sqlite3.connect(backup) as archived:
+        assert archived.execute("SELECT id FROM projects").fetchone() == ("old-project",)
+
+
+def test_v43_failure_rolls_back_schema_and_version(tmp_path):
+    engine = create_sqlalchemy_engine(f"sqlite:///{tmp_path / 'app.db'}")
+    with patch.object(database, "engine", engine):
+        database._apply_migrations(target_version=42)
+        with patch.object(database, "_validate_database", side_effect=RuntimeError("validation failed")):
+            with unittest.TestCase().assertRaisesRegex(RuntimeError, "validation failed"):
+                database.create_db_and_tables()
+
+    assert "video_shots" in inspect(engine).get_table_names()
+    assert "management_mode" in {
+        column["name"] for column in inspect(engine).get_columns("compute_connections")
+    }
+    with engine.connect() as connection:
+        assert connection.exec_driver_sql("SELECT MAX(version) FROM schema_migrations").scalar() == 42
+    engine.dispose()

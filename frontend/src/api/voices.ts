@@ -14,7 +14,7 @@ export interface VoiceProfile {
   created_at: string
   updated_at: string
   usage_count: number
-  running_project_count: number
+  running_plan_count: number
   tags: string[]
 }
 

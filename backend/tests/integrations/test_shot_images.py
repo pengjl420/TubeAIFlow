@@ -26,7 +26,7 @@ from app.infrastructure import ffmpeg
 from app.integrations import comfyui, ssh_password, ssh_tunnel
 from app.main import app
 from app.models.shot_book import (
-    BOOK_TABLES, BookAsset, BookAssetImage, BookCue, BookIssue, BookShot, BookShotAsset, BookShotCue, ShotBook,
+    BookAsset, BookAssetImage, BookCue, BookIssue, BookShot, BookShotAsset, BookShotCue, ShotBook,
 )
 from app.models.shot_image import ShotGenerationDefaults, ShotImageConnection, ShotImageJob, ShotMediaBatch
 from app.services import shot_image_queue as queue
@@ -1270,12 +1270,22 @@ def test_v32_connection_migrates_without_replacing_saved_token(tmp_path, monkeyp
     engine = create_engine(f"sqlite:///{tmp_path / 'v32.sqlite'}")
     monkeypatch.setattr(database, "engine", engine)
     try:
+        database._apply_migrations(target_version=31)
+        with Session(engine) as session:
+            session.add(ShotBook(
+                id="book", workbook_name="shots.xlsx", project_title="Example", schema_version="1",
+                source_kind="srt", source_name="example", source_sha256="x", aspect_ratio="16:9",
+                style_prompt="", style_negative_prompt="",
+            ))
+            session.flush()
+            session.add(BookShot(
+                book_id="book", shot_id="s1", shot_order=1, start_ms=0, end_ms=1000,
+                duration_ms=1000, visual_source="generate_image", visual_description="A lighthouse",
+            ))
+            session.commit()
         with engine.begin() as connection:
-            for model in BOOK_TABLES:
-                model.__table__.create(connection)
             connection.exec_driver_sql("ALTER TABLE book_shot_assets DROP COLUMN required")
-            connection.exec_driver_sql("CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at VARCHAR)")
-            connection.exec_driver_sql("INSERT INTO schema_migrations VALUES (?, '')", [(n,) for n in range(1, 33)])
+            connection.exec_driver_sql("INSERT INTO schema_migrations VALUES (32, '')")
             connection.exec_driver_sql(
                 "CREATE TABLE shot_image_connections (port INTEGER PRIMARY KEY, credential_id VARCHAR, "
                 "ssh_host VARCHAR, ssh_user VARCHAR, ssh_port INTEGER, remote_port INTEGER)"

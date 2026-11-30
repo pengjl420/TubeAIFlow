@@ -1,9 +1,7 @@
 import tempfile
 import unittest
-from datetime import datetime
 from pathlib import Path
 
-from app.models.project import Project
 from app.infrastructure.file_storage import ensure_inside_any
 
 
@@ -23,12 +21,6 @@ class FileUtilsTests(unittest.TestCase):
             base = Path(temp_dir)
             with self.assertRaisesRegex(ValueError, "outside allowed project directories"):
                 ensure_inside_any(base / "outside.txt", [base / "allowed"])
-
-
-class ProjectUtilsTests(unittest.TestCase):
-    def test_project_timestamps_are_timezone_aware(self) -> None:
-        project = Project(id="project-1", name="Test")
-        self.assertIsNotNone(datetime.fromisoformat(project.created_at).tzinfo)
 
 
 if __name__ == "__main__":

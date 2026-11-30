@@ -424,7 +424,7 @@ onBeforeUnmount(() => {
     </div>
     <div v-if="loading || voices.length || !loadError" class="voice-table-card">
       <div v-if="pagedVoices.length" class="voice-table-head">
-        <span>音色名称</span><span>配音引擎</span><span>原始文件</span><span>参考文本状态</span><span>可用性</span><span>使用项目数</span><span>试听</span><span>最近更新</span><span>操作</span>
+        <span>音色名称</span><span>配音引擎</span><span>原始文件</span><span>参考文本状态</span><span>可用性</span><span>配音计划数</span><span>试听</span><span>最近更新</span><span>操作</span>
       </div>
       <div v-if="loading && !voices.length" class="voice-table-empty" role="status"><RefreshCw class="spin" :size="22" /> 正在加载音色…</div>
       <div v-else-if="!pagedVoices.length" class="voice-table-empty"><Mic2 :size="25" /><strong>{{ voices.length ? '没有匹配的音色' : '尚未创建音色' }}</strong><button v-if="voices.length" type="button" @click="resetFilters">清除筛选</button><button v-else type="button" @click="openCreate">新建第一个音色</button></div>
@@ -434,7 +434,7 @@ onBeforeUnmount(() => {
         <span class="voice-file"><strong>{{ voice.original_filename }}</strong><small>音频文件</small></span>
         <span><b class="voice-badge" :class="voice.reference_audio_text.trim() ? 'green' : 'orange'">{{ voice.reference_audio_text.trim() ? '已上传参考文本' : '缺少参考文本' }}</b></span>
         <span><b class="voice-badge green">可用</b></span>
-        <span class="voice-usage"><span class="voice-usage-label">使用项目数</span>{{ voice.usage_count || 0 }}</span>
+        <span class="voice-usage"><span class="voice-usage-label">配音计划数</span>{{ voice.usage_count || 0 }}</span>
         <span class="table-audio" @click.stop><AudioPlayer :src="audioUrl(voice)" /></span>
         <span class="voice-date"><span class="voice-usage-label">最近更新</span>{{ formatDate(voice.updated_at) }}</span>
         <span class="voice-row-actions">
@@ -480,7 +480,7 @@ onBeforeUnmount(() => {
 
           <section v-if="ttsEngine === 'cosyvoice'" class="drawer-section"><h2><i>5</i>引擎参数</h2><label class="speed-control"><span>语速</span><input v-model.number="cosyvoiceSpeed" type="range" min="0.5" max="2" step="0.05" /><b>{{ cosyvoiceSpeed.toFixed(2) }}×</b></label></section>
           <section class="drawer-section"><h2><i>{{ ttsEngine === 'cosyvoice' ? 6 : 5 }}</i>引擎兼容提示</h2><div class="compatibility"><p><span></span>当前引擎兼容：<strong>{{ engineLabel(ttsEngine) }}</strong></p><p><em></em>建议保留清晰、无背景音乐的参考音频。</p></div></section>
-          <section v-if="selectedVoice" class="drawer-section"><h2><i>{{ ttsEngine === 'cosyvoice' ? 7 : 6 }}</i>关联项目</h2><div class="project-relation"><span>当前绑定项目：<strong>{{ selectedVoice.usage_count || 0 }}</strong></span><span>运行中项目：<strong>{{ selectedVoice.running_project_count || 0 }}</strong></span></div></section>
+          <section v-if="selectedVoice" class="drawer-section"><h2><i>{{ ttsEngine === 'cosyvoice' ? 7 : 6 }}</i>关联配音计划</h2><div class="project-relation"><span>已保存计划：<strong>{{ selectedVoice.usage_count || 0 }}</strong></span><span>生成中计划：<strong>{{ selectedVoice.running_plan_count || 0 }}</strong></span></div></section>
         </div>
         <footer><button v-if="selectedVoice" class="delete" type="button" @click="remove(selectedVoice)"><Trash2 :size="15" /> 删除音色</button><span></span><button v-if="selectedVoice" class="copy" type="button" @click="duplicateVoice()"><Copy :size="15" /> 复制音色</button><button class="save" type="button" :disabled="saving || !dirty" @click="save">{{ saving ? '保存中…' : '保存' }}</button></footer>
       </aside>

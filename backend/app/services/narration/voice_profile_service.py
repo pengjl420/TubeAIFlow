@@ -5,13 +5,14 @@ import uuid
 from pathlib import Path
 from typing import BinaryIO
 
+from sqlalchemy import case, func
 from sqlmodel import Session, select
 
 from app.config import get_settings
-from app.models.narration import Segment, VoiceProfile
+from app.models.narration import VoiceProfile
+from app.models.video_plan import VideoPlan
+from app.models.voice_generation import VoiceGenerationTask
 from app.providers import ProviderCategory, provider_registry
-from app.models.project import Project
-from app.infrastructure.serialization import load_json_object
 from app.shared.time import utc_now_iso
 
 
@@ -35,20 +36,23 @@ WINDOWS_RESERVED_NAMES = {
 
 def list_profiles(session: Session) -> list[dict]:
     profiles = session.exec(select(VoiceProfile).order_by(VoiceProfile.created_at.desc())).all()
-    projects = list(session.exec(select(Project)).all())
-    usage: dict[str, dict[str, int]] = {}
-    for project in projects:
-        profile_id = str(load_json_object(project.config_json).get("voice_profile_id") or "")
-        if not profile_id:
-            continue
-        counts = usage.setdefault(profile_id, {"usage_count": 0, "running_project_count": 0})
-        counts["usage_count"] += 1
-        if project.status in {"narration_in_progress", "video_in_progress"}:
-            counts["running_project_count"] += 1
+    usage = {
+        profile_id: (plan_count, running_count)
+        for profile_id, plan_count, running_count in session.exec(
+            select(
+                VideoPlan.voice_profile_id,
+                func.count(VideoPlan.id),
+                func.sum(case((VoiceGenerationTask.status == "running", 1), else_=0)),
+            )
+            .outerjoin(VoiceGenerationTask, VoiceGenerationTask.plan_id == VideoPlan.id)
+            .group_by(VideoPlan.voice_profile_id)
+        )
+    }
     return [
         {
             **serialize_profile(profile),
-            **usage.get(profile.id, {"usage_count": 0, "running_project_count": 0}),
+            "usage_count": usage.get(profile.id, (0, 0))[0],
+            "running_plan_count": usage.get(profile.id, (0, 0))[1],
         }
         for profile in profiles
     ]
@@ -146,22 +150,12 @@ def update_profile(
     profile.config_json = json.dumps(config, ensure_ascii=False)
     profile.updated_at = utc_now_iso()
     session.add(profile)
-    _synchronize_projects(session, profile, force_reset=source is not None)
     session.commit()
     session.refresh(profile)
     return profile
 
 
 def delete_profile(session: Session, profile: VoiceProfile) -> None:
-    assigned_projects = [
-        project
-        for project in session.exec(select(Project)).all()
-        if str(load_json_object(project.config_json).get("voice_profile_id") or "") == profile.id
-    ]
-    if assigned_projects:
-        raise ValueError(
-            f"该音色正被 {len(assigned_projects)} 个项目使用，请先为这些项目选择其他音色"
-        )
     audio_path = Path(profile.reference_audio_path)
     session.delete(profile)
     session.commit()
@@ -226,29 +220,6 @@ def load_profile_config(profile: VoiceProfile) -> dict:
     return value if isinstance(value, dict) else {}
 
 
-def apply_profile_to_project(session: Session, project: Project, profile_id: str) -> dict:
-    profile = get_profile(session, profile_id.strip())
-    if not profile:
-        raise ValueError("请选择有效的系统音色")
-    audio_path = Path(profile.reference_audio_path).resolve()
-    if not audio_path.is_file():
-        raise ValueError("所选系统音色的参考音频文件不存在")
-    profile_config = load_profile_config(profile)
-    config = load_json_object(project.config_json)
-    config["voice_profile_id"] = profile.id
-    config["voice_profile_name"] = profile.name
-    config["tts_engine"] = str(profile_config.get("tts_engine") or "qwen3_tts")
-    config["voice_language"] = profile_language(profile_config)
-    config["reference_audio_text"] = str(profile_config.get("reference_audio_text") or "")
-    config["cosyvoice_speed"] = profile_cosyvoice_speed(profile_config)
-    config["reference_audio_filename"] = str(
-        profile_config.get("original_filename") or audio_path.name
-    )
-    config["reference_audio_path"] = str(audio_path)
-    project.reference_audio_path = str(audio_path)
-    return config
-
-
 def migrate_profile_directories(session: Session) -> int:
     """Rename legacy ID-based voice folders to their configured profile names."""
     migrated = 0
@@ -262,7 +233,6 @@ def migrate_profile_directories(session: Session) -> int:
         profile.reference_audio_path = str(audio_path)
         profile.updated_at = utc_now_iso()
         session.add(profile)
-        _synchronize_projects(session, profile)
         migrated += 1
     if migrated:
         session.commit()
@@ -296,50 +266,10 @@ def migrate_profile_language_engines(session: Session) -> int:
         profile.config_json = json.dumps(config, ensure_ascii=False)
         profile.updated_at = utc_now_iso()
         session.add(profile)
-        _synchronize_projects(session, profile, force_reset=current_engine != target_engine)
         migrated += 1
     if migrated:
         session.commit()
     return migrated
-
-
-def _synchronize_projects(
-    session: Session, profile: VoiceProfile, force_reset: bool = False
-) -> None:
-    for project in session.exec(select(Project)).all():
-        config = load_json_object(project.config_json)
-        if str(config.get("voice_profile_id") or "") != profile.id:
-            continue
-        previous_tts_config = (
-            str(config.get("tts_engine") or ""),
-            str(config.get("voice_language") or "zh-CN"),
-            str(config.get("reference_audio_text") or ""),
-            profile_cosyvoice_speed(config),
-        )
-        config = apply_profile_to_project(session, project, profile.id)
-        current_tts_config = (
-            str(config.get("tts_engine") or ""),
-            str(config.get("voice_language") or "zh-CN"),
-            str(config.get("reference_audio_text") or ""),
-            profile_cosyvoice_speed(config),
-        )
-        project.config_json = json.dumps(config, ensure_ascii=False)
-        project.updated_at = utc_now_iso()
-        if force_reset or previous_tts_config != current_tts_config:
-            for segment in session.exec(
-                select(Segment).where(Segment.project_id == project.id)
-            ).all():
-                segment.audio_path = None
-                segment.duration = None
-                segment.start_time = None
-                segment.end_time = None
-                segment.status = "pending"
-                segment.error_message = None
-                segment.updated_at = utc_now_iso()
-                session.add(segment)
-            if project.status not in {"created", "script_imported"}:
-                project.status = "segmented"
-        session.add(project)
 
 
 def _save_audio(

@@ -1,19 +1,18 @@
 from collections.abc import Generator
+from contextlib import closing
 from datetime import datetime, timezone
 import json
-import logging
-import shutil
 import sqlite3
 from pathlib import Path
 
 from sqlalchemy import event
 from sqlmodel import Session, SQLModel, create_engine
 
+import app.models  # noqa: F401
 from app.config import DATABASE_PATH
 
 
-LATEST_SCHEMA_VERSION = 42
-logger = logging.getLogger(__name__)
+LATEST_SCHEMA_VERSION = 43
 
 
 DATABASE_PATH.parent.mkdir(parents=True, exist_ok=True)
@@ -58,7 +57,7 @@ CREATE TABLE IF NOT EXISTS task_runs (
 """
 
 
-def _apply_migrations() -> None:
+def _apply_migrations(*, target_version: int = LATEST_SCHEMA_VERSION, backup: bool = False) -> None:
     migrations = {
         1: [
             TASK_RUN_MIGRATION,
@@ -770,7 +769,15 @@ def _apply_migrations() -> None:
     migrations[40] = []
     migrations[41] = []
     migrations[42] = []
+    migrations[43] = []
     with engine.begin() as connection:
+        # Explicit BEGIN keeps DDL and the version marker in the same transaction.
+        connection.exec_driver_sql("BEGIN IMMEDIATE")
+        if backup:
+            _backup_database_before_migration()
+        empty = target_version == LATEST_SCHEMA_VERSION and not connection.exec_driver_sql(
+            "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%' LIMIT 1"
+        ).first()
         connection.exec_driver_sql(
             "CREATE TABLE IF NOT EXISTS schema_migrations "
             "(version INTEGER PRIMARY KEY, applied_at VARCHAR NOT NULL)"
@@ -783,8 +790,21 @@ def _apply_migrations() -> None:
         }
         from app.shared.time import utc_now_iso
 
+        if max(applied, default=0) > target_version:
+            raise RuntimeError("Database schema is newer than this version of TubeAiFolw")
+        if empty:
+            SQLModel.metadata.create_all(connection)
+            _seed_standard_prompts(connection)
+            for statement in migrations[30]:
+                connection.exec_driver_sql(statement)
+            connection.exec_driver_sql(
+                "INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)",
+                [(version, utc_now_iso()) for version in migrations],
+            )
+            applied = set(migrations)
+
         for version, statements in migrations.items():
-            if version in applied:
+            if version > target_version or version in applied:
                 continue
             for statement in statements:
                 connection.exec_driver_sql(statement)
@@ -794,12 +814,51 @@ def _apply_migrations() -> None:
                 _install_referential_integrity_triggers(connection)
             if version == 28:
                 _migrate_video_plans(connection)
-            if version >= 31:
+            if 31 <= version <= 42:
                 _apply_shot_migration(connection, version)
+            if version == 43:
+                _migrate_current_schema(connection)
             connection.exec_driver_sql(
                 "INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)",
                 (version, utc_now_iso()),
             )
+
+        if target_version == LATEST_SCHEMA_VERSION:
+            SQLModel.metadata.create_all(connection)
+            _install_referential_integrity_triggers(connection)
+            _validate_database(connection)
+
+
+def _migrate_current_schema(connection) -> None:
+    # Child tables precede their historical parents. Unknown tables are retained.
+    retired_tables = (
+        "video_shot_segments", "video_shots",
+        "style_asset_matches", "style_assets", "style_test_runs",
+        "visual_style_revisions", "visual_style_profiles",
+        "avatar_clips", "avatar_generation_tasks", "avatar_profiles",
+        "local_video_merge_tasks", "media_query_cache", "media_provider_states",
+        "generated_image_variants", "scene_assignments", "scene_candidates",
+        "media_keyframes", "media_shots", "media_files",
+        "scene_revisions", "visual_scenes", "subtitle_cues",
+        "task_runs", "batch_items", "batch_jobs", "segments", "projects",
+    )
+    for table in retired_tables:
+        connection.exec_driver_sql(f"DROP TABLE IF EXISTS {table}")
+    if any(
+        column[1] == "management_mode"
+        for column in connection.exec_driver_sql("PRAGMA table_info(compute_connections)")
+    ):
+        connection.exec_driver_sql("ALTER TABLE compute_connections DROP COLUMN management_mode")
+    for table, names in (
+        ("video_plans", {"ix_video_plans_voice_profile_id"}),
+        ("voice_generation_tasks", {"ix_voice_generation_tasks_dispatch"}),
+        ("shot_image_jobs", {"ix_shot_image_job_due", "ix_shot_image_job_archive"}),
+    ):
+        for index in SQLModel.metadata.tables[table].indexes:
+            if index.name in names:
+                index.create(connection, checkfirst=True)
+    connection.exec_driver_sql("DROP INDEX IF EXISTS ix_voice_generation_tasks_status")
+    connection.exec_driver_sql("DROP INDEX IF EXISTS ix_shot_image_jobs_status")
 
 
 def _apply_shot_migration(connection, version: int) -> None:
@@ -917,9 +976,6 @@ def _migrate_shot_references(connection) -> None:
 
 
 def _migrate_video_plans(connection) -> None:
-    from app.models.video_plan import DEFAULT_TRANSCRIPT_PROMPT, TRANSCRIPT_PROMPT_KEY
-    from app.shared.time import utc_now_iso
-
     columns = connection.exec_driver_sql("PRAGMA table_info(voice_generation_tasks)").fetchall()
     if not any(column[1] == "plan_id" for column in columns):
         connection.exec_driver_sql(
@@ -928,6 +984,13 @@ def _migrate_video_plans(connection) -> None:
     connection.exec_driver_sql(
         "CREATE UNIQUE INDEX IF NOT EXISTS uq_voice_generation_tasks_plan ON voice_generation_tasks (plan_id)"
     )
+    _seed_standard_prompts(connection)
+
+
+def _seed_standard_prompts(connection) -> None:
+    from app.models.video_plan import DEFAULT_TRANSCRIPT_PROMPT, TRANSCRIPT_PROMPT_KEY
+    from app.shared.time import utc_now_iso
+
     connection.exec_driver_sql(
         "INSERT INTO standard_prompts (key, title, content, updated_at) VALUES (?, ?, ?, ?) "
         "ON CONFLICT(key) DO NOTHING",
@@ -1071,53 +1134,8 @@ def _install_referential_integrity_triggers(connection) -> None:
             )
 
 
-def _referential_integrity_violations(connection) -> list[str]:
-    checks = (
-        ("segments", "project_id", "projects"),
-        ("task_runs", "project_id", "projects"),
-        ("subtitle_cues", "project_id", "projects"),
-        ("visual_scenes", "project_id", "projects"),
-        ("scene_revisions", "project_id", "projects"),
-        ("scene_revisions", "scene_id", "visual_scenes"),
-        ("media_shots", "media_file_id", "media_files"),
-        ("scene_assignments", "scene_id", "visual_scenes"),
-        ("scene_assignments", "media_shot_id", "media_shots"),
-    )
-    tables = {
-        row[0]
-        for row in connection.exec_driver_sql(
-            "SELECT name FROM sqlite_master WHERE type = 'table'"
-        ).fetchall()
-    }
-    violations = []
-    for child, column, parent in checks:
-        if child not in tables or parent not in tables:
-            continue
-        count = connection.exec_driver_sql(
-            f"SELECT COUNT(*) FROM {child} c LEFT JOIN {parent} p ON p.id = c.{column} "
-            f"WHERE c.{column} IS NOT NULL AND p.id IS NULL"
-        ).scalar_one()
-        if count:
-            violations.append(f"{child}.{column}: {count}")
-    return violations
-
-
 def create_db_and_tables() -> None:
-    # Import all models before create_all so new databases receive the full schema.
-    import app.models  # noqa: F401
-
-    backup_path = _backup_database_before_migration()
-    try:
-        _apply_migrations()
-        SQLModel.metadata.create_all(engine)
-        with engine.begin() as connection:
-            _install_referential_integrity_triggers(connection)
-        _validate_database()
-    except Exception:
-        engine.dispose()
-        if backup_path is not None:
-            shutil.copy2(backup_path, _engine_database_path())
-        raise
+    _apply_migrations(backup=True)
 
 
 def _engine_database_path() -> Path:
@@ -1129,7 +1147,7 @@ def _backup_database_before_migration() -> Path | None:
     database_path = _engine_database_path()
     if not database_path.is_file() or database_path.stat().st_size == 0:
         return None
-    with sqlite3.connect(database_path) as connection:
+    with closing(sqlite3.connect(database_path)) as connection:
         table = connection.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_migrations'"
         ).fetchone()
@@ -1148,29 +1166,27 @@ def _backup_database_before_migration() -> Path | None:
         backup_dir.mkdir(parents=True, exist_ok=True)
         timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
         backup_path = backup_dir / f"{database_path.stem}-schema-{current_version}-{timestamp}.db"
-        with sqlite3.connect(backup_path) as backup:
+        with closing(sqlite3.connect(backup_path)) as backup:
             connection.backup(backup)
+            if backup.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
+                raise RuntimeError(f"Database backup failed integrity check: {backup_path}")
     return backup_path
 
 
-def _validate_database() -> None:
-    with engine.connect() as connection:
-        integrity = connection.exec_driver_sql("PRAGMA integrity_check").scalar_one()
-        if integrity != "ok":
-            raise RuntimeError(f"Database integrity check failed: {integrity}")
-        version = connection.exec_driver_sql(
-            "SELECT COALESCE(MAX(version), 0) FROM schema_migrations"
-        ).scalar_one()
-        if int(version) != LATEST_SCHEMA_VERSION:
-            raise RuntimeError(
-                f"Database schema version is {version}, expected {LATEST_SCHEMA_VERSION}"
-            )
-        violations = _referential_integrity_violations(connection)
-        if violations:
-            logger.warning(
-                "Legacy orphaned database references require repair: %s",
-                ", ".join(violations),
-            )
+def _validate_database(connection) -> None:
+    integrity = connection.exec_driver_sql("PRAGMA integrity_check").scalars().all()
+    if integrity != ["ok"]:
+        raise RuntimeError(f"Database integrity check failed: {integrity}")
+    violations = connection.exec_driver_sql("PRAGMA foreign_key_check").fetchmany(10)
+    if violations:
+        raise RuntimeError(f"Database foreign key check failed: {violations}")
+    version = connection.exec_driver_sql(
+        "SELECT COALESCE(MAX(version), 0) FROM schema_migrations"
+    ).scalar_one()
+    if int(version) != LATEST_SCHEMA_VERSION:
+        raise RuntimeError(
+            f"Database schema version is {version}, expected {LATEST_SCHEMA_VERSION}"
+        )
 
 
 def get_session() -> Generator[Session, None, None]:

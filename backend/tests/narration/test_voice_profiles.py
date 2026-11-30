@@ -5,13 +5,12 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
-from uuid import uuid4
 
 from sqlmodel import Session, SQLModel, create_engine
 
-from app.models.narration import Segment
+from app.models.video_plan import VideoPlan
+from app.models.voice_generation import VoiceGenerationTask
 from app.services.narration import voice_profile_service
-from app.models.project import Project
 
 
 class VoiceProfileTests(unittest.TestCase):
@@ -32,61 +31,7 @@ class VoiceProfileTests(unittest.TestCase):
         self.engine.dispose()
         self.temp_dir.cleanup()
 
-    def test_project_selects_system_voice_and_profile_update_resets_tts(self) -> None:
-        with Session(self.engine) as session:
-            voice = voice_profile_service.create_profile(
-                session,
-                name="纪录片男声",
-                tts_engine="qwen3_tts",
-                reference_audio_text="原始参考文字",
-                source=io.BytesIO(b"first-audio"),
-                original_filename="voice.wav",
-            )
-            self.assertEqual(Path(voice.reference_audio_path).parent.name, "纪录片男声")
-            project = Project(id=uuid4().hex, name="人物故事")
-            project.config_json = json.dumps(
-                voice_profile_service.apply_profile_to_project(session, project, voice.id)
-            )
-            session.add(project)
-            config = json.loads(project.config_json or "{}")
-            self.assertEqual(config["voice_profile_id"], voice.id)
-            self.assertEqual(config["reference_audio_text"], "原始参考文字")
-            self.assertEqual(Path(project.reference_audio_path or "").read_bytes(), b"first-audio")
-
-            segment = Segment(
-                id=f"{project.id}_0001",
-                project_id=project.id,
-                segment_id="0001",
-                segment_index=1,
-                text="测试",
-                status="completed",
-                audio_path="old.wav",
-                duration=1.0,
-            )
-            session.add(segment)
-            session.commit()
-
-            voice_profile_service.update_profile(
-                session,
-                voice,
-                name="纪录片男声",
-                tts_engine="qwen3_tts",
-                reference_audio_text="更新后的参考文字",
-                source=io.BytesIO(b"second-audio"),
-                original_filename="voice.wav",
-            )
-            self.assertEqual(Path(voice.reference_audio_path).parent.name, "纪录片男声")
-            session.refresh(project)
-            session.refresh(segment)
-            config = json.loads(project.config_json or "{}")
-            self.assertEqual(config["reference_audio_text"], "更新后的参考文字")
-            self.assertEqual(segment.status, "pending")
-            self.assertIsNone(segment.audio_path)
-
-            with self.assertRaisesRegex(ValueError, "正被 1 个项目使用"):
-                voice_profile_service.delete_profile(session, voice)
-
-    def test_profile_rename_moves_audio_and_keeps_project_segments(self) -> None:
+    def test_profile_rename_moves_audio(self) -> None:
         with Session(self.engine) as session:
             voice = voice_profile_service.create_profile(
                 session,
@@ -97,24 +42,6 @@ class VoiceProfileTests(unittest.TestCase):
                 original_filename="voice.wav",
             )
             old_path = Path(voice.reference_audio_path)
-            project = Project(id=uuid4().hex, name="测试项目")
-            project.config_json = json.dumps(
-                voice_profile_service.apply_profile_to_project(session, project, voice.id)
-            )
-            session.add(project)
-            segment = Segment(
-                id=f"{project.id}_0001",
-                project_id=project.id,
-                segment_id="0001",
-                segment_index=1,
-                text="测试",
-                status="completed",
-                audio_path="generated.wav",
-                duration=1.0,
-            )
-            session.add(segment)
-            session.commit()
-
             voice_profile_service.update_profile(
                 session,
                 voice,
@@ -124,15 +51,11 @@ class VoiceProfileTests(unittest.TestCase):
             )
 
             new_path = Path(voice.reference_audio_path)
-            session.refresh(project)
-            session.refresh(segment)
             self.assertEqual(new_path.parent.name, "新_音色")
             self.assertTrue(new_path.is_file())
             self.assertFalse(old_path.exists())
-            self.assertEqual(Path(project.reference_audio_path or ""), new_path)
-            self.assertEqual(segment.status, "completed")
 
-    def test_cosyvoice_speed_is_stored_with_voice_and_copied_to_project(self) -> None:
+    def test_cosyvoice_speed_is_stored_with_voice(self) -> None:
         with Session(self.engine) as session:
             voice = voice_profile_service.create_profile(
                 session,
@@ -145,15 +68,6 @@ class VoiceProfileTests(unittest.TestCase):
             )
             serialized = voice_profile_service.serialize_profile(voice)
             self.assertEqual(serialized["cosyvoice_speed"], 1.25)
-
-            project = Project(id=uuid4().hex, name="语速测试")
-            project.config_json = json.dumps(
-                voice_profile_service.apply_profile_to_project(session, project, voice.id)
-            )
-            session.add(project)
-
-            config = json.loads(project.config_json or "{}")
-            self.assertEqual(config["cosyvoice_speed"], 1.25)
 
     def test_cosyvoice_speed_must_be_in_supported_range(self) -> None:
         with Session(self.engine) as session:
@@ -168,7 +82,7 @@ class VoiceProfileTests(unittest.TestCase):
                     original_filename="voice.wav",
                 )
 
-    def test_duplicate_profile_copies_audio_and_reports_project_usage(self) -> None:
+    def test_duplicate_profile_copies_audio_and_reports_plan_usage(self) -> None:
         with Session(self.engine) as session:
             voice = voice_profile_service.create_profile(
                 session,
@@ -180,13 +94,17 @@ class VoiceProfileTests(unittest.TestCase):
                 source=io.BytesIO(b"reference-audio"),
                 original_filename="voice.wav",
             )
-            project = Project(id=uuid4().hex, name="人物项目")
-            project.config_json = json.dumps(
-                voice_profile_service.apply_profile_to_project(session, project, voice.id)
-            )
-            session.add(project)
-            project.status = "narration_in_progress"
-            session.add(project)
+            session.add(VideoPlan(
+                id="plan", title="Narration", original_transcript="Script", voice_profile_id=voice.id,
+                voice_profile_name=voice.name, reference_audio_path=voice.reference_audio_path,
+                tts_engine="qwen3_tts", language="yue-HK", reference_audio_text="Reference",
+                cosyvoice_speed=1.0, output_filename="output.wav",
+            ))
+            session.flush()
+            session.add(VoiceGenerationTask(
+                id="task", plan_id="plan", voice_profile_id=voice.id, voice_profile_name=voice.name,
+                text="Script", output_filename="output.wav", queue_sequence=1, status="running",
+            ))
             session.commit()
 
             duplicate = voice_profile_service.duplicate_profile(session, voice)
@@ -201,7 +119,7 @@ class VoiceProfileTests(unittest.TestCase):
                 voice_profile_service.serialize_profile(duplicate)["language"], "yue-HK"
             )
             self.assertEqual(profiles[voice.id]["usage_count"], 1)
-            self.assertEqual(profiles[voice.id]["running_project_count"], 1)
+            self.assertEqual(profiles[voice.id]["running_plan_count"], 1)
             self.assertEqual(profiles[duplicate.id]["usage_count"], 0)
 
     def test_language_engine_migration_routes_legacy_english_profile_to_moss(self) -> None:

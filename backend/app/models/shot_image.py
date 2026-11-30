@@ -46,6 +46,8 @@ class ShotImageJob(SQLModel, table=True):
             "status IN ('pending','submitting','remote','downloading','waiting_remote',"
             "'waiting_download','submission_unknown','waiting_references')"
         )),
+        Index("ix_shot_image_job_due", "status", "next_check", "created_at"),
+        Index("ix_shot_image_job_archive", "status", "started_at", "created_at", "id"),
         Index("ix_shot_image_job_inflight_port", "port", sqlite_where=text(
             "status IN ('submitting','remote','waiting_remote','submission_unknown','downloading','waiting_download')"
         )),
@@ -64,7 +66,7 @@ class ShotImageJob(SQLModel, table=True):
     workflow_sha256: str
     output_node: str
     workspace: str
-    status: str = Field(default="pending", index=True)
+    status: str = "pending"
     prompt_id: str = ""
     outputs_json: str = "[]"
     images_json: str = "[]"

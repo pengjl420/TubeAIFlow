@@ -12,7 +12,7 @@ import app.models  # noqa: F401
 from app.config import DATABASE_PATH
 
 
-LATEST_SCHEMA_VERSION = 44
+LATEST_SCHEMA_VERSION = 45
 
 
 DATABASE_PATH.parent.mkdir(parents=True, exist_ok=True)
@@ -771,6 +771,10 @@ def _apply_migrations(*, target_version: int = LATEST_SCHEMA_VERSION, backup: bo
     migrations[42] = []
     migrations[43] = []
     migrations[44] = []
+    migrations[45] = [
+        "ALTER TABLE voice_generation_tasks ADD COLUMN subtitle_status VARCHAR",
+        "ALTER TABLE voice_generation_tasks ADD COLUMN subtitle_error VARCHAR",
+    ]
     with engine.begin() as connection:
         # Explicit BEGIN keeps DDL and the version marker in the same transaction.
         connection.exec_driver_sql("BEGIN IMMEDIATE")

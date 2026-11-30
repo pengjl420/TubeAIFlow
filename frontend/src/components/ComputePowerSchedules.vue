@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted, onUnmounted, ref } from 'vue'
+import { onMounted, ref } from 'vue'
 import { X } from 'lucide-vue-next'
 import { cancelPowerSchedule, createPowerSchedules, listPowerSchedules, type ComputeInstance, type PowerSchedule } from '../api/compute'
 
@@ -21,7 +21,6 @@ const labels: Record<string, string> = {
   pending: '待执行', running: '执行中', accepted: '平台已受理', skipped: '已处于目标状态',
   failed: '执行失败', unknown: '结果待确认', missed: '已错过', cancelled: '已取消',
 }
-let timer: ReturnType<typeof setInterval>
 
 async function refresh() {
   if (refreshing.value || saving.value) return
@@ -64,9 +63,7 @@ function save() {
 onMounted(() => {
   dialog.value?.showModal()
   void refresh()
-  timer = setInterval(() => { void refresh() }, 5000)
 })
-onUnmounted(() => clearInterval(timer))
 </script>
 
 <template>
@@ -90,7 +87,10 @@ onUnmounted(() => clearInterval(timer))
       </fieldset>
     </form>
     <p v-if="error" class="error-box" role="alert">{{ error }}</p>
-    <h3>计划记录</h3>
+    <div class="section-heading">
+      <h3>计划记录</h3>
+      <button type="button" :disabled="refreshing || saving" @click="refresh">{{ refreshing ? '刷新中…' : '刷新计划' }}</button>
+    </div>
     <p v-if="refreshError" class="error-box" role="alert">{{ refreshError }}</p>
     <p v-else-if="!ready" class="muted">正在读取计划…</p>
     <p v-else-if="!schedules.length" class="muted">暂无定时计划。</p>

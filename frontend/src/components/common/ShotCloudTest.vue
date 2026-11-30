@@ -187,7 +187,7 @@ async function update(job: ShotImageJob, action: 'resume' | 'resolve-unknown') {
       <p v-else-if="configError" role="alert">{{ configError }} <button type="button" @click="refreshConfig">重试</button></p>
       <p v-else-if="!savedConnection || imageBlock || !videoConfigured" class="generation-status">
         {{ !savedConnection ? '请选择默认连接。' : imageBlock ? '生成图片前请保存图片工作流。' : '生成视频前请保存图生视频工作流。' }}
-        <RouterLink to="/cloud-gpu#comfyui">前往云 GPU 平台</RouterLink>
+        <RouterLink to="/settings/cloud-gpu#comfyui">前往 ComfyUI 生成配置</RouterLink>
       </p>
     </form>
 
@@ -279,13 +279,14 @@ async function update(job: ShotImageJob, action: 'resume' | 'resolve-unknown') {
 .cloud p, .job small { white-space: pre-wrap; overflow-wrap: anywhere; }
 .cloud [role="alert"] { color: #a12129; }
 .previews { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 140px), 1fr)); gap: 9px; }
+.history .previews { grid-template-columns: repeat(auto-fill, min(100%, var(--storyboard-preview-width))); }
 .previews img, .previews video { display: block; width: 100%; aspect-ratio: 16 / 9; object-fit: contain; background: #131b2a; border-radius: 7px; }
 .previews small { display: block; margin-top: 4px; }
 .media-label { margin: 0 0 8px; }
 .media-empty { display: grid; place-content: center; justify-items: center; gap: 7px; min-height: 115px; background: var(--surface); border: 1px dashed var(--line-strong); border-radius: 8px; color: var(--ink-soft); text-align: center; padding: 10px; }
 .media-results { display: flex; flex-wrap: wrap; gap: 14px; margin-top: 14px; }
 .media-empty, .media-note { flex-basis: 100%; }
-.media-card { width: min(100%, 224px); }
+.media-card { width: min(100%, var(--storyboard-preview-width)); }
 .cloud button.media-thumbnail { display: block; position: relative; width: 100%; padding: 0; }
 .media-thumbnail video { pointer-events: none; }
 .preview-icon { position: absolute; right: 7px; bottom: 7px; padding: 5px; box-sizing: content-box; color: #fff; background: #131b2ad9; border-radius: 5px; }

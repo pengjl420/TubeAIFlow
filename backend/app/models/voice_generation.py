@@ -25,6 +25,8 @@ class VoiceGenerationTask(SQLModel, table=True):
     queue_sequence: int
     attempt_count: int = 0
     error_message: str | None = None
+    subtitle_status: str | None = None
+    subtitle_error: str | None = None
     created_at: str = Field(default_factory=utc_now_iso)
     updated_at: str = Field(default_factory=utc_now_iso)
     started_at: str | None = None

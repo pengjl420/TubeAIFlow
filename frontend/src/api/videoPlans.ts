@@ -22,8 +22,8 @@ export async function listVideoPlans() {
   return unwrap<VideoPlanSummary[]>(await apiClient.get(plansPath))
 }
 
-export async function saveVideoPlan(input: VideoPlanInput) {
-  return unwrap<VideoPlanSummary>(await apiClient.post(plansPath, input))
+export async function createPlanAndGenerateAudio(input: VideoPlanInput) {
+  return unwrap<VoiceGenerationTask>(await apiClient.post(`${plansPath}/tts`, input))
 }
 
 export async function generatePlanAudio(planId: string) {

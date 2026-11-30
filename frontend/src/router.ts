@@ -7,13 +7,21 @@ const VoiceProfiles = () => import('./pages/settings/VoiceProfiles.vue')
 
 const router = createRouter({
   history: createWebHistory(),
-  scrollBehavior: to => to.path === '/cloud-gpu' && to.hash === '#comfyui' ? { el: to.hash } : { top: 0 },
+  scrollBehavior: to => {
+    const content = document.getElementById('settings-content')
+    if (content) {
+      const target = to.hash === '#comfyui' ? content.querySelector('#comfyui') : null
+      if (target) target.scrollIntoView({ block: 'start', inline: 'nearest' })
+      else content.scrollTop = 0
+    }
+    return { top: 0 }
+  },
   routes: [
     { path: '/', redirect: '/voice-generation' },
-    { path: '/cloud-gpu', component: () => import('./pages/CloudGpu.vue'), meta: { title: '云 GPU 平台' } },
+    { path: '/cloud-gpu', redirect: '/settings/cloud-gpu' },
     { path: '/voice-generation', component: VoiceGeneration, meta: { title: '配音生成' } },
     { path: '/shot-books', component: () => import('./pages/ShotBooks.vue'), meta: { title: '分镜管理' } },
-    { path: '/shot-books/import', component: () => import('./pages/ShotBookImport.vue'), meta: { title: '导入分镜' } },
+    { path: '/shot-books/import', redirect: to => ({ path: '/shot-books', query: { ...to.query, import: '1' } }) },
     { path: '/standard-prompts', component: () => import('./pages/StandardPrompts.vue'), meta: { title: '标准提示词' } },
     { path: '/voices', component: VoiceProfiles, meta: { title: '音色中心' } },
     {

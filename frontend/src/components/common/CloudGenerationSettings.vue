@@ -417,7 +417,7 @@ function onImageWorkflowSaved(chosenPort: number, saved: SavedImageWorkflow) {
 <style>
 /* Shared by the SSH, image and video forms in this panel. */
 .cloud-generation-settings {
-  scroll-margin-top: 80px;
+  scroll-margin-top: 8px;
   min-width: 0;
   padding: clamp(12px, 2vw, 20px);
   background: var(--surface);

@@ -62,7 +62,6 @@ async function download(page, control, filename) {
 async function run(page, url) {
   const nav = page.getByRole('navigation', { name: '主导航' })
   await page.goto(url)
-  await page.getByText('本地引擎运行中', { exact: true }).waitFor()
   await page.getByRole('heading', { name: '配音生成', exact: true }).waitFor()
 
   await nav.getByRole('link', { name: '音色中心' }).click()
@@ -72,8 +71,10 @@ async function run(page, url) {
   await page.getByLabel('选择参考音频文件', { exact: true }).setInputFiles(resolve(reference))
   await page.getByRole('button', { name: '保存', exact: true }).click()
   await page.getByText('浏览器回归音色', { exact: true }).waitFor()
+  await page.getByRole('button', { name: '关闭音色编辑' }).click()
 
   await nav.getByRole('link', { name: '配音生成', exact: true }).click()
+  await page.getByRole('button', { name: '新建视频计划' }).click()
   await page.getByLabel('视频标题', { exact: true }).fill('浏览器配音回归')
   const voice = page.getByLabel('参考音色')
   const option = voice.getByRole('option', { name: /^浏览器回归音色/ })
@@ -83,8 +84,6 @@ async function run(page, url) {
   await page.getByLabel('逐字稿', { exact: true }).fill('这是配音测试。\n\n这是第二个片段。')
   await page.getByText('预览分段').click()
   await page.getByRole('listitem').filter({ hasText: '这是第二个片段。' }).waitFor()
-  await page.getByRole('button', { name: '保存计划' }).click()
-  await page.getByText('浏览器回归音色 · browser-voice.wav', { exact: true }).waitFor()
   await page.getByRole('button', { name: '生成配音', exact: true }).click()
   console.log('Plan submitted through the browser. Waiting for local Qwen3-TTS.')
 
@@ -103,7 +102,7 @@ async function run(page, url) {
   assert.equal(wav.toString('ascii', 8, 12), 'WAVE')
   assert(wav.length > 44)
 
-  await task.locator('summary').filter({ hasText: /^分段音频/ }).click()
+  await task.getByRole('button', { name: '分段音频', exact: true }).click()
   const segments = task.getByRole('link', { name: '下载本段' })
   await segments.nth(1).waitFor()
   assert.equal(await segments.count(), 2)
@@ -114,20 +113,24 @@ async function run(page, url) {
   }
 
   console.log('Merged and segmented WAV downloads checked. Waiting for subtitle alignment.')
-  await task.getByText('生成并下载字幕（SRT）', { exact: true }).click()
-  for (const [mode, label, punctuation] of [
-    ['original', '按原始分段', '。'],
-    ['spoken', '按口播拆分', ''],
-  ]) {
-    const srt = (await download(page, task.getByRole('button', { name: label }),
-      `browser-voice.${mode}.srt`)).toString('utf8')
-    assert.equal(srt.match(/\d\d:\d\d:\d\d,\d{3} --> \d\d:\d\d:\d\d,\d{3}/g)?.length, 2)
-    assert.deepEqual(srt.trim().split(/\r?\n/).filter(line => line.startsWith('这是')),
-      [`这是配音测试${punctuation}`, `这是第二个片段${punctuation}`])
-  }
+  const subtitle = task.getByRole('link', { name: '下载 SRT', exact: true })
+  await Promise.race([
+    subtitle.waitFor({ timeout: inferenceTimeout }),
+    task.getByText('口播字幕生成失败', { exact: true }).waitFor({ timeout: inferenceTimeout }).then(async () => {
+      await task.getByText('口播字幕生成失败', { exact: true }).click()
+      throw new Error(await task.innerText())
+    }),
+  ])
+  const srt = (await download(page, subtitle, 'browser-voice.spoken.srt')).toString('utf8')
+  assert.equal(srt.match(/\d\d:\d\d:\d\d,\d{3} --> \d\d:\d\d:\d\d,\d{3}/g)?.length, 2)
+  assert.deepEqual(srt.trim().split(/\r?\n/).filter(line => line.startsWith('这是')),
+    ['这是配音测试', '这是第二个片段'])
 
   await page.reload()
+  await subtitle.waitFor()
   await task.getByRole('link', { name: '下载 WAV' }).waitFor()
+  await page.getByRole('button', { name: '新建视频计划' }).click()
+  await page.getByRole('button', { name: '使用已有计划' }).click()
   await page.getByRole('button', { name: '查看配音任务' }).waitFor()
 }
 
@@ -151,7 +154,7 @@ try {
   page.on('pageerror', error => errors.push(error.message))
   await run(page, `http://127.0.0.1:${port}/`)
   assert.deepEqual(errors, [])
-  console.log('PASS: voice profile, saved plan, real TTS, WAV downloads, both SRT downloads, and reload')
+  console.log('PASS: voice profile, saved plan, real TTS, WAV downloads, automatic spoken SRT download, and reload')
 } finally {
   try {
     await browser?.close()

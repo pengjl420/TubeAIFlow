@@ -1,6 +1,8 @@
 import logging
 import json
+import os
 import threading
+from datetime import UTC, datetime
 from pathlib import Path
 
 from sqlalchemy import func
@@ -62,6 +64,9 @@ def enqueue(
         raise ValueError("单次配音文本不能超过 50000 个字符")
     with _queue_state_lock:
         if plan:
+            if plan in session.new:
+                # Insert the new plan before autoflush writes its segments, under the queue lock.
+                session.flush([plan])
             existing = session.exec(select(VoiceGenerationTask).where(VoiceGenerationTask.plan_id == plan.id)).first()
             if existing:
                 return existing
@@ -147,6 +152,11 @@ def serialize_task(session: Session, task: VoiceGenerationTask) -> dict:
         data["audio_url"] = (
             f"/api/tools/voice-generation/tasks/{task.id}/audio" if task.output_path else None
         )
+        subtitle_path = spoken_subtitle_path(task)
+        data["subtitle_url"] = (
+            f"/api/tools/voice-generation/tasks/{task.id}/subtitles"
+            if subtitle_path and subtitle_path.is_file() else None
+        )
         lines = split_transcript_lines(task.text)
         output_dir = voice_output_directory(get_settings().workspace_dir, task.id, task.output_filename)
         manifest_path = output_dir / "segments.json"
@@ -183,7 +193,30 @@ def serialize_task(session: Session, task: VoiceGenerationTask) -> dict:
             for index, line in enumerate(lines, start=1)
         ]
         data["segment_count"] = len(lines)
+        data["completed_segments"] = (
+            _completed_segments(output_dir, task.started_at, len(lines))
+            if task.status == "running" and task.started_at
+            else None
+        )
         return data
+
+
+def _completed_segments(output_dir: Path, started_at: str, total: int) -> int | None:
+    try:
+        started = datetime.fromisoformat(started_at)
+        if started.tzinfo is None:
+            started = started.replace(tzinfo=UTC)
+        with (output_dir / "logs" / "tts_progress.json").open(encoding="utf-8") as progress_file:
+            # Read the timestamp and JSON from the same snapshot across atomic replacements.
+            if os.fstat(progress_file.fileno()).st_mtime < started.timestamp():
+                return None
+            progress = json.load(progress_file)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(progress, dict) or progress.get("total") != total:
+        return None
+    completed = progress.get("completed")
+    return completed if type(completed) is int and 0 <= completed <= total else None
 
 
 def list_tasks(session: Session, limit: int = 100) -> list[dict]:
@@ -191,6 +224,12 @@ def list_tasks(session: Session, limit: int = 100) -> list[dict]:
         select(VoiceGenerationTask).order_by(VoiceGenerationTask.queue_sequence.desc()).limit(limit)
     ).all()
     return [serialize_task(session, task) for task in tasks]
+
+
+def spoken_subtitle_path(task: VoiceGenerationTask) -> Path | None:
+    if task.status != "completed" or not task.output_path:
+        return None
+    return Path(task.output_path).with_name(f"{Path(task.output_filename).stem}.spoken.srt")
 
 
 def generate_task_subtitles(
@@ -224,12 +263,14 @@ def generate_task_subtitles(
                 if forced_subtitles.audio_duration(audio_path) > forced_subtitles.MAX_AUDIO_SECONDS:
                     raise ValueError("分段音频缺失，且完整音频超过 5 分钟，请重新生成配音")
                 sources = [(audio_path, task.text)]
+            task_id = task.id
+            session.rollback()
         content = forced_subtitles.generate_srt(
             sources, mode, forced_subtitles.LANGUAGES.get(language, "Chinese")
         )
         filename = f"{stem}.{mode}.srt"
         with _queue_state_lock:
-            if not audio_path.is_file():
+            if not session.get(VoiceGenerationTask, task_id) or not audio_path.is_file():
                 raise ValueError("对齐期间配音文件已被移动或删除")
             write_text_atomic(audio_path.with_name(filename), content)
         return {"filename": filename, "content": content}
@@ -382,6 +423,8 @@ def process_next_task() -> bool:
                             segment.audio_path = output["output_path"]
                             segment.audio_duration = output["duration"]
                         current.status = "completed"
+                        current.subtitle_status = "pending"
+                        current.subtitle_error = None
                         current.output_path = result["output_path"]
                         current.duration = result["duration"]
                         current.finished_at = finished
@@ -392,6 +435,38 @@ def process_next_task() -> bool:
                 current.status if current else "deleted",
             )
             return True
+
+
+def process_next_subtitle() -> bool:
+    with Session(engine) as session:
+        task = session.exec(
+            select(VoiceGenerationTask)
+            .where(VoiceGenerationTask.status == "completed", VoiceGenerationTask.subtitle_status == "pending")
+            .order_by(VoiceGenerationTask.queue_sequence, VoiceGenerationTask.created_at)
+        ).first()
+        if not task:
+            return False
+        task_id = task.id
+        error = None
+        with task_log_context(task_id):
+            try:
+                path = spoken_subtitle_path(task)
+                if not path or not path.is_file():
+                    generate_task_subtitles(session, task, "spoken")
+            except forced_subtitles.AlignmentBusy:
+                return False
+            except Exception as exc:
+                logger.exception("Automatic spoken subtitle generation failed")
+                error = str(exc)[-4000:] or "字幕对齐失败，请查看后端日志"
+            session.rollback()
+            with _queue_state_lock:
+                current = session.get(VoiceGenerationTask, task_id)
+                if current and current.subtitle_status == "pending":
+                    current.subtitle_status = "failed" if error else "ready"
+                    current.subtitle_error = error
+                    current.updated_at = utc_now_iso()
+                    session.commit()
+        return True
 
 
 def wake_worker() -> None:
@@ -419,7 +494,7 @@ def _worker_loop(stop: threading.Event) -> None:
         _wake_event.wait(timeout=2)
         _wake_event.clear()
         try:
-            while not stop.is_set() and process_next_task():
+            while not stop.is_set() and (process_next_subtitle() or process_next_task()):
                 pass
         except Exception:
             logger.exception("Voice generation queue failed; it will retry")

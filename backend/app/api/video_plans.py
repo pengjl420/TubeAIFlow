@@ -26,8 +26,7 @@ def _get_plan(session: Session, plan_id: str) -> VideoPlan:
     return plan
 
 
-@router.post("")
-def save_plan(payload: VideoPlanRequest, session: Session = Depends(get_session)) -> dict:
+def _prepare_plan(payload: VideoPlanRequest, session: Session) -> VideoPlan:
     title = payload.title.strip()
     lines = queue.split_transcript_lines(payload.original_transcript)
     profile = voice_profile_service.get_profile(session, payload.voice_profile_id.strip())
@@ -55,12 +54,18 @@ def save_plan(payload: VideoPlanRequest, session: Session = Depends(get_session)
         output_filename=filename,
     )
     session.add(plan)
-    session.flush()
     segments = [
         VideoTranscriptSegment(plan_id=plan.id, position=position, text=line)
         for position, line in enumerate(lines, start=1)
     ]
     session.add_all(segments)
+    return plan
+
+
+@router.post("")
+def save_plan(payload: VideoPlanRequest, session: Session = Depends(get_session)) -> dict:
+    plan = _prepare_plan(payload, session)
+    session.flush([plan])
     session.commit()
     return {"success": True, "data": {
         "id": plan.id,
@@ -69,6 +74,11 @@ def save_plan(payload: VideoPlanRequest, session: Session = Depends(get_session)
         "voice_profile_name": plan.voice_profile_name,
         "output_filename": plan.output_filename,
     }}
+
+
+@router.post("/tts")
+def create_plan_and_generate_audio(payload: VideoPlanRequest, session: Session = Depends(get_session)) -> dict:
+    return _enqueue_plan(session, _prepare_plan(payload, session))
 
 
 @router.get("")
@@ -105,7 +115,10 @@ def get_plan(plan_id: str, session: Session = Depends(get_session)) -> dict:
 
 @router.post("/{plan_id}/tts")
 def generate_plan_audio(plan_id: str, session: Session = Depends(get_session)) -> dict:
-    plan = _get_plan(session, plan_id)
+    return _enqueue_plan(session, _get_plan(session, plan_id))
+
+
+def _enqueue_plan(session: Session, plan: VideoPlan) -> dict:
     try:
         task = queue.enqueue(
             session,
@@ -115,6 +128,7 @@ def generate_plan_audio(plan_id: str, session: Session = Depends(get_session)) -
             output_filename=plan.output_filename,
         )
     except (OSError, ValueError) as exc:
+        session.rollback()
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     data = queue.serialize_task(session, task)
     queue.wake_worker()

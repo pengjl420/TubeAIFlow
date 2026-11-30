@@ -2,7 +2,9 @@ import tempfile
 import unittest
 import logging
 import io
+import os
 import subprocess
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -68,6 +70,30 @@ class VoiceGenerationQueueTests(unittest.TestCase):
             voice_generation_queue.split_transcript_lines("第一句。第二句！\n\n  第三行  \r\n"),
             ["第一句。第二句！", "第三行"],
         )
+
+    def test_running_progress_ignores_previous_attempt(self) -> None:
+        directory = Path(self.temp_dir.name)
+        progress_file = directory / "logs" / "tts_progress.json"
+        progress_file.parent.mkdir()
+        progress_file.write_text('{"total": 2, "completed": 1}', encoding="utf-8")
+        os.utime(progress_file, (100, 100))
+        started_at = datetime.fromtimestamp(200, timezone.utc).isoformat()
+        task = VoiceGenerationTask(
+            id="progress", voice_profile_id="voice", voice_profile_name="Narrator",
+            text="First.\nSecond.", output_filename="voice.wav",
+            status="running", started_at=started_at,
+        )
+        with Session(self.engine) as session, patch.object(
+            voice_generation_queue, "voice_output_directory", return_value=directory
+        ):
+            serialize = voice_generation_queue.serialize_task
+            self.assertIsNone(serialize(session, task)["completed_segments"])
+            os.utime(progress_file, (300, 300))
+            current = serialize(session, task)
+            self.assertEqual(current["completed_segments"], 1)
+            self.assertTrue(all(segment["audio_url"] is None for segment in current["segments"]))
+            task.status = "paused"
+            self.assertIsNone(serialize(session, task)["completed_segments"])
 
     def test_completed_task_exports_each_subtitle_mode_next_to_audio(self) -> None:
         directory = Path(self.temp_dir.name)

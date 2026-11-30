@@ -1,19 +1,30 @@
 <script setup lang="ts">
+import { computed } from 'vue'
+import { useRoute } from 'vue-router'
 import { Cloud, CircleGauge, Database, Mic2 } from 'lucide-vue-next'
 
+const route = useRoute()
 const navigation = [
-  { path: 'general', label: '基础与存储', icon: Database },
-  { path: 'cloud-gpu', label: '云 GPU 平台', icon: Cloud },
-  { path: 'tts', label: '配音引擎', icon: Mic2 },
-  { path: 'diagnostics', label: '系统诊断', icon: CircleGauge },
+  { path: 'general', label: '基础与存储', icon: Database, description: '配置本地服务、工作目录和工具路径' },
+  { path: 'cloud-gpu', label: '云 GPU 平台', icon: Cloud, description: '管理优云智算平台连接、GPU 实例与 ComfyUI 生成配置。' },
+  { path: 'tts', label: '配音引擎', icon: Mic2, description: '中文 IndexTTS、英文 MOSS-TTS、粤语 CosyVoice，保留 Qwen3-TTS' },
+  { path: 'diagnostics', label: '系统诊断', icon: CircleGauge, description: '检查本地运行环境' },
 ]
+const activeSection = computed(() => {
+  const path = route.params.section || route.path.split('/').pop()
+  return navigation.find(item => item.path === path) ?? navigation[0]
+})
 </script>
 
 <template>
   <section class="settings-center settings-design-shell">
     <header class="settings-title taf-view-heading">
       <h1>系统设置</h1>
-      <p>配音环境、云端服务与存储</p>
+      <div class="settings-section-heading">
+        <h2 id="settings-section-title">{{ activeSection.label }}</h2>
+        <p>{{ activeSection.description }}</p>
+      </div>
+      <div id="settings-header-actions" class="settings-actions"></div>
     </header>
     <div class="settings-workspace">
       <aside class="settings-navigation">
@@ -24,7 +35,9 @@ const navigation = [
           </RouterLink>
         </nav>
       </aside>
-      <div class="settings-content"><RouterView /></div>
+      <div id="settings-content" class="settings-content" tabindex="0" role="region" aria-labelledby="settings-section-title">
+        <RouterView />
+      </div>
     </div>
   </section>
 </template>

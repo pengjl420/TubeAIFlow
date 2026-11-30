@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { onBeforeRouteLeave, onBeforeRouteUpdate, useRoute } from 'vue-router'
-import { AlertTriangle, CheckCircle2, ChevronDown, Download, RefreshCw, Save } from 'lucide-vue-next'
+import { AlertTriangle, AudioLines, CheckCircle2, ChevronDown, Download, LockKeyhole, RefreshCw, Save } from 'lucide-vue-next'
 
 import { rememberApiAddress } from '../../api/client'
 import {
@@ -18,6 +18,13 @@ import {
   selectDirectory,
 } from '../../api/settings'
 import { confirmAction, usePageFeedback } from '../../services/feedback'
+
+const voiceEngines = [
+  { name: 'IndexTTS', language: '中文', root: 'index_tts_root', python: 'index_tts_python', model: 'index_tts_model_dir', device: 'index_tts_device', defaultOpen: true },
+  { name: 'MOSS-TTS', language: '英文', root: 'moss_tts_root', python: 'moss_tts_python', model: 'moss_tts_model_dir', tokenizer: 'moss_tts_codec_dir', device: 'moss_tts_device' },
+  { name: 'CosyVoice', language: '粤语', root: 'cosyvoice_root', python: 'cosyvoice_python', model: 'cosyvoice_model_dir' },
+  { name: 'Qwen3-TTS', language: '兼容引擎', root: 'qwen_tts_root', python: 'qwen_tts_python', model: 'qwen_tts_model_dir', device: 'qwen_tts_device' },
+] as const
 
 const route = useRoute()
 const section = computed(() => String(route.params.section || 'general'))
@@ -44,13 +51,6 @@ async function refreshCleanupStatus() {
 }
 usePageFeedback(error, message, { errorTitle: '系统设置操作失败', messageTitle: '系统设置' })
 
-const copy: Record<string, [string, string]> = {
-  general: ['基础与存储', '配置本地服务、工作目录和工具路径'],
-  tts: ['配音引擎', '中文 IndexTTS、英文 MOSS-TTS、粤语 CosyVoice，保留 Qwen3-TTS'],
-  diagnostics: ['系统诊断', '检查本地运行环境'],
-}
-const title = computed(() => copy[section.value]?.[0] || '系统设置')
-const subtitle = computed(() => copy[section.value]?.[1] || '')
 const currentSnapshot = computed(() => settings.value ? JSON.stringify(settings.value) : '')
 const dirty = computed(() => Boolean(settings.value && savedSnapshot.value && currentSnapshot.value !== savedSnapshot.value))
 const validationErrors = computed(() => {
@@ -192,7 +192,20 @@ onBeforeUnmount(() => { if (cleanupTimer) clearInterval(cleanupTimer) })
     <template v-else-if="settings">
       <p v-if="detecting" role="status">正在检测本地环境，配置可继续编辑…</p>
       <p v-if="detectionError" role="alert">{{ detectionError }} <button @click="refreshEnvironment">重试检测</button></p>
-      <div class="settings-page-head"><div><h2>{{ title }}</h2><p>{{ subtitle }}</p></div><span v-if="dirty" class="settings-dirty-badge">有未保存修改</span></div>
+      <Teleport to="#settings-header-actions">
+        <template v-if="section === 'diagnostics'">
+          <button class="secondary-button" type="button" :disabled="saving || detecting" @click="refreshEnvironment"><RefreshCw />重新检测</button>
+          <button class="secondary-button" type="button" @click="exportDiagnostics"><Download />导出报告</button>
+        </template>
+        <template v-else>
+          <div class="settings-save-state" :class="{ dirty }" role="status">
+            <AlertTriangle v-if="dirty" :size="16" /><CheckCircle2 v-else :size="16" />
+            <span>{{ dirty ? '修改尚未保存' : lastSavedAt ? `${lastSavedAt.toLocaleTimeString()} 已保存` : '当前设置已同步' }}</span>
+          </div>
+          <button class="secondary-button" type="button" :disabled="saving" @click="reloadSettings"><RefreshCw />重新加载</button>
+          <button class="primary-button" type="button" :disabled="saving || !dirty || validationErrors.length > 0" @click="save"><Save />{{ saving ? '保存中...' : '保存设置' }}</button>
+        </template>
+      </Teleport>
       <div v-if="validationErrors.length" class="settings-validation" role="alert"><AlertTriangle :size="17" /><div><strong>请先修正以下配置</strong><span v-for="item in validationErrors" :key="item">{{ item }}</span></div></div>
 
       <div v-if="section === 'general'" class="setting-grid two general-settings">
@@ -220,11 +233,52 @@ onBeforeUnmount(() => { if (cleanupTimer) clearInterval(cleanupTimer) })
 
       </div>
 
-      <div v-else-if="section === 'tts'" class="setting-grid two">
-        <details class="setting-card engine-settings" open><summary>中文 <small>IndexTTS</small></summary><div class="form-list"><label><span>根目录</span><input v-model="settings.index_tts_root" /></label><label><span>Python</span><input v-model="settings.index_tts_python" /></label><label><span>模型目录</span><input :value="settings.index_tts_model_dir" readonly /></label><label><span>设备</span><input v-model="settings.index_tts_device" /></label></div></details>
-        <details class="setting-card engine-settings"><summary>English <small>MOSS-TTS</small></summary><div class="form-list"><label><span>根目录</span><input v-model="settings.moss_tts_root" /></label><label><span>Python</span><input v-model="settings.moss_tts_python" /></label><label><span>模型目录</span><input :value="settings.moss_tts_model_dir" readonly /></label><label><span>音频 Tokenizer</span><input :value="settings.moss_tts_codec_dir" readonly /></label><label><span>设备</span><input v-model="settings.moss_tts_device" /></label></div></details>
-        <details class="setting-card engine-settings"><summary>粤语 <small>CosyVoice</small></summary><div class="form-list"><label><span>根目录</span><input v-model="settings.cosyvoice_root" /></label><label><span>Python</span><input v-model="settings.cosyvoice_python" /></label><label><span>模型目录</span><input :value="settings.cosyvoice_model_dir" readonly /></label></div></details>
-        <details class="setting-card engine-settings"><summary>兼容引擎 <small>Qwen3-TTS</small></summary><div class="form-list"><label><span>根目录</span><input v-model="settings.qwen_tts_root" /></label><label><span>Python</span><input v-model="settings.qwen_tts_python" /></label><label><span>模型目录</span><input :value="settings.qwen_tts_model_dir" readonly /></label><label><span>设备</span><input v-model="settings.qwen_tts_device" /></label></div></details>
+      <div v-else-if="section === 'tts'" class="engine-settings-panel">
+        <div class="engine-settings-grid">
+          <details
+            v-for="engine in voiceEngines"
+            :key="engine.name"
+            class="setting-card engine-settings"
+            :open="'defaultOpen' in engine && engine.defaultOpen"
+          >
+            <summary>
+              <span class="engine-settings-icon"><AudioLines :size="20" aria-hidden="true" /></span>
+              <span class="engine-settings-title">
+                <strong>{{ engine.name }}</strong>
+                <small>{{ engine.language }}</small>
+              </span>
+              <ChevronDown class="engine-settings-chevron" :size="18" aria-hidden="true" />
+            </summary>
+            <div class="engine-settings-fields">
+              <label>
+                <span>根目录</span>
+                <input v-model="settings[engine.root]" :title="settings[engine.root] ?? undefined" />
+              </label>
+              <label>
+                <span>Python</span>
+                <input v-model="settings[engine.python]" :title="settings[engine.python] ?? undefined" />
+              </label>
+              <label>
+                <span>模型目录</span>
+                <span class="engine-settings-readonly">
+                  <input :value="settings[engine.model]" :title="settings[engine.model] ?? undefined" readonly />
+                  <LockKeyhole :size="14" aria-hidden="true" />
+                </span>
+              </label>
+              <label v-if="'tokenizer' in engine">
+                <span>音频 Tokenizer</span>
+                <span class="engine-settings-readonly">
+                  <input :value="settings[engine.tokenizer]" :title="settings[engine.tokenizer] ?? undefined" readonly />
+                  <LockKeyhole :size="14" aria-hidden="true" />
+                </span>
+              </label>
+              <label v-if="'device' in engine">
+                <span>设备</span>
+                <input class="engine-settings-device" v-model="settings[engine.device]" />
+              </label>
+            </div>
+          </details>
+        </div>
       </div>
 
       <div v-else class="setting-stack diagnostics-stack">
@@ -244,12 +298,6 @@ onBeforeUnmount(() => { if (cleanupTimer) clearInterval(cleanupTimer) })
         </article>
       </div>
 
-      <footer class="settings-actions" :class="{ 'diagnostic-actions': section === 'diagnostics' }">
-        <div v-if="section !== 'diagnostics'" class="settings-save-state" :class="{ dirty }"><CheckCircle2 v-if="!dirty" :size="16" /><AlertTriangle v-else :size="16" /><span>{{ dirty ? '修改尚未保存' : lastSavedAt ? `${lastSavedAt.toLocaleTimeString()} 已保存` : '当前设置已同步' }}</span></div>
-        <button class="secondary-button" type="button" :disabled="saving || (section === 'diagnostics' && detecting)" @click="section === 'diagnostics' ? refreshEnvironment() : reloadSettings()"><RefreshCw />{{ section === 'diagnostics' ? '重新检测' : '重新加载' }}</button>
-        <button v-if="section === 'diagnostics'" class="secondary-button" type="button" @click="exportDiagnostics"><Download />导出报告</button>
-        <button v-if="section !== 'diagnostics'" class="primary-button" type="button" :disabled="saving || !dirty || validationErrors.length > 0" @click="save"><Save />{{ saving ? '保存中...' : dirty ? '保存设置' : '已保存' }}</button>
-      </footer>
     </template>
     <div v-else class="taf-state"><p role="alert">{{ error || "设置加载失败" }}</p><button type="button" @click="load">重新加载</button></div>
   </section>

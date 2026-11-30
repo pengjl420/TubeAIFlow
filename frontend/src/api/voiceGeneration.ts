@@ -20,11 +20,15 @@ export interface VoiceGenerationTask {
   attempt_count: number
   error_message: string | null
   audio_url: string | null
+  subtitle_url: string | null
+  subtitle_status: 'pending' | 'ready' | 'failed' | null
+  subtitle_error: string | null
   created_at: string
   started_at: string | null
   finished_at: string | null
   duration_seconds: number | null
   segment_count: number
+  completed_segments?: number | null
   segments: VoiceGenerationSegment[]
 }
 
@@ -62,6 +66,10 @@ export function voiceGenerationAudioUrl(task: VoiceGenerationTask, download = fa
   const url = new URL(task.audio_url, `${API_BASE_URL}/`)
   if (download) url.searchParams.set('download', 'true')
   return url.toString()
+}
+
+export function voiceGenerationSubtitleUrl(task: VoiceGenerationTask) {
+  return task.subtitle_url ? new URL(task.subtitle_url, `${API_BASE_URL}/`).toString() : ''
 }
 
 export function voiceGenerationSegmentAudioUrl(segment: VoiceGenerationSegment, download = false) {

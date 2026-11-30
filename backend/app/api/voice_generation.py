@@ -31,6 +31,15 @@ def _get_task_or_404(session: Session, task_id: str) -> VoiceGenerationTask:
     return task
 
 
+@router.get("/tasks/{task_id}/subtitles")
+def download_task_subtitles(task_id: str, session: Session = Depends(get_session)) -> FileResponse:
+    task = _get_task_or_404(session, task_id)
+    path = voice_generation_queue.spoken_subtitle_path(task)
+    if not path or not path.is_file():
+        raise HTTPException(status_code=404, detail={"success": False, "error": "口播字幕文件不存在"})
+    return FileResponse(path, media_type="application/x-subrip", filename=path.name)
+
+
 @router.post("/tasks/{task_id}/subtitles")
 def generate_task_subtitles(
     task_id: str, payload: SubtitleRequest, session: Session = Depends(get_session)

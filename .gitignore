@@ -17,6 +17,7 @@ dist/
 *.tsbuildinfo
 /.downloads/
 /models/
+/desktop/
 /reports/
 /backend/workspace/
 /workspace/

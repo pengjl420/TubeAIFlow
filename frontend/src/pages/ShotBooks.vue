@@ -3,6 +3,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { ArrowDownToLine, ChevronLeft, ChevronRight, Clapperboard, Images, ListChecks, Plus, Search, Workflow } from 'lucide-vue-next'
 import { onBeforeRouteLeave, onBeforeRouteUpdate, useRoute, useRouter } from 'vue-router'
 import ShotBookLibrary from '../components/common/ShotBookLibrary.vue'
+import ShotBookImportDrawer from '../components/common/ShotBookImportDrawer.vue'
 import ShotCloudTest from '../components/common/ShotCloudTest.vue'
 import { useShotMediaBatches } from '../workflows/useShotMediaBatches'
 import { ApiError } from '../api/client'
@@ -28,7 +29,10 @@ const router = useRouter()
 const books = ref<ShotBook[]>([])
 const book = ref<BookDetails>()
 const bookQuery = ref('')
+const importOpen = ref(false)
 const pageHeading = ref<HTMLElement>()
+const workspaceHeading = ref<HTMLElement>()
+const workspaceHeadingHeight = ref(0)
 const bookId = computed(() => typeof route.query.book === 'string' ? route.query.book : '')
 const assets = ref<AssetWithDependencies[]>([])
 const assetId = ref('')
@@ -40,7 +44,13 @@ const orderedAssets = computed(() => [...assets.value].sort((left, right) =>
   right.required_by.length - left.required_by.length))
 const availableCount = computed(() => assets.value.filter(asset => asset.image_status !== 'missing').length)
 const assetStatus = { missing: '缺少参考图', review: '已有参考图', approved: '已有参考图' }
-const view = ref<'shots' | 'assets' | 'batch' | 'issues'>('shots')
+const workspaceTabs = [
+  { id: 'shots', label: '镜头工作台', icon: Clapperboard },
+  { id: 'assets', label: '参考资产', icon: Images },
+  { id: 'batch', label: '批量生成', icon: Workflow },
+  { id: 'issues', label: '审核提醒', icon: ListChecks },
+] as const
+const view = ref<typeof workspaceTabs[number]['id']>('shots')
 const shotTab = ref<'prompts' | 'context'>('prompts')
 const batchMode = computed(() => view.value === 'batch')
 let disposed = false
@@ -117,7 +127,17 @@ const deleteBlocked = computed(() => loading.value || fetchingShot.value || savi
 const shotIds = computed(() => new Set(book.value?.shots.map(shot => shot.shot_id)))
 const shotIssues = computed(() => book.value?.issues.filter(issue => issue.object_id === selected.value) || [])
 
+watch(workspaceHeading, (heading, _, onCleanup) => {
+  if (!heading) return
+  const measure = () => { workspaceHeadingHeight.value = heading.offsetHeight }
+  measure()
+  const observer = new ResizeObserver(measure)
+  observer.observe(heading)
+  onCleanup(() => observer.disconnect())
+}, { flush: 'post' })
+
 watch([query, source, issueFilter], () => { page.value = 1 }, { flush: 'sync' })
+watch(() => route.query.import, value => { importOpen.value = value === '1' && !bookId.value }, { immediate: true })
 watch(pages, count => { page.value = Math.min(page.value, count) })
 watch([page, selected], async () => {
   await nextTick()
@@ -172,6 +192,21 @@ function confirmDiscard() {
   })
 }
 
+function closeImport() {
+  importOpen.value = false
+  if (route.query.import === '1') {
+    const query = { ...route.query }
+    delete query.import
+    void router.replace({ query })
+  }
+}
+
+function openImportedBook(imported: ShotBook) {
+  if (!books.value.some(item => item.id === imported.id)) books.value = [imported, ...books.value]
+  importOpen.value = false
+  void router.push({ query: { book: imported.id }, replace: route.query.import === '1' })
+}
+
 function time(ms: number) {
   return [Math.floor(ms / 3600000), Math.floor(ms / 60000) % 60, Math.floor(ms / 1000) % 60]
     .map(value => String(value).padStart(2, '0')).join(':') + '.' + String(ms % 1000).padStart(3, '0')
@@ -217,7 +252,26 @@ async function openBook(id: string) {
 
 async function setView(next: typeof view.value) {
   view.value = next
-  if (next === 'batch') await Promise.all([refreshBatchConfig(), refreshBatches()])
+  const refresh = next === 'batch' ? Promise.all([refreshBatchConfig(), refreshBatches()]) : undefined
+  await nextTick()
+  const panel = document.getElementById(`workspace-panel-${next}`)
+  if (panel && panel.getBoundingClientRect().top < workspaceHeadingHeight.value) {
+    panel.scrollIntoView({ block: 'start', behavior: 'instant' })
+  }
+  await refresh
+}
+
+function focusWorkspaceTab(event: KeyboardEvent, index: number) {
+  const count = workspaceTabs.length
+  const destinations: Record<string, number> = {
+    ArrowLeft: (index + count - 1) % count,
+    ArrowRight: (index + 1) % count,
+    Home: 0,
+    End: count - 1,
+  }
+  if (!Object.prototype.hasOwnProperty.call(destinations, event.key)) return
+  event.preventDefault()
+  document.getElementById(`workspace-tab-${workspaceTabs[destinations[event.key]].id}`)?.focus()
 }
 
 function resetFilters() {
@@ -323,7 +377,7 @@ async function openShot(id: string, discard = false) {
 function revealShotHeading() {
   const heading = shotHeading.value
   const bounds = heading?.getBoundingClientRect()
-  if (bounds && (bounds.top < 0 || bounds.bottom > window.innerHeight - 64)) {
+  if (bounds && (bounds.top < workspaceHeadingHeight.value || bounds.bottom > window.innerHeight - 64)) {
     heading?.focus({ preventScroll: true })
     heading?.scrollIntoView({ block: 'start' })
   }
@@ -434,43 +488,47 @@ async function remove(shotId?: string) {
 </script>
 
 <template>
-  <div class="shot-workspace">
-    <RouterLink v-if="bookId" class="book-back" :to="{ path: '/shot-books' }">
-      <ChevronLeft :size="17" /> 返回分镜文档列表
-    </RouterLink>
-    <header class="heading page-heading taf-view-heading">
-      <div>
-        <h1 ref="pageHeading" tabindex="-1">{{ book?.book.project_title || (bookId ? '分镜文档' : '分镜管理') }}</h1>
-        <p v-if="!bookId">导入分镜工作簿，逐镜编辑提示词并生成素材。</p>
-        <p v-if="book" class="book-meta">
-          <span>{{ book.book.workbook_name }}</span>
-          <span v-if="book.book.source_name">{{ book.book.source_name }}</span>
-          <span v-if="book.book.aspect_ratio">{{ book.book.aspect_ratio }}</span>
-          <span>{{ book.shots.length }} 镜</span>
-        </p>
+  <div class="shot-workspace" :style="{ '--workspace-heading-height': `${workspaceHeadingHeight}px` }">
+    <header ref="workspaceHeading" class="heading page-heading taf-view-heading" :class="{ 'book-workspace-heading': bookId }">
+      <div class="book-heading">
+        <RouterLink v-if="bookId" class="book-back" :to="{ path: '/shot-books' }" aria-label="返回分镜文档列表" title="返回分镜文档列表">
+          <ChevronLeft :size="20" aria-hidden="true" />
+        </RouterLink>
+        <div class="book-heading-text">
+          <h1 ref="pageHeading" tabindex="-1">{{ book?.book.project_title || (bookId ? '分镜文档' : '分镜管理') }}</h1>
+          <p v-if="!bookId">导入分镜工作簿，逐镜编辑提示词并生成素材。</p>
+          <p v-if="book" class="book-meta">
+            <span>{{ book.book.workbook_name }}</span>
+            <span v-if="book.book.source_name">{{ book.book.source_name }}</span>
+            <span v-if="book.book.aspect_ratio">{{ book.book.aspect_ratio }}</span>
+            <span>{{ book.shots.length }} 镜</span>
+          </p>
+        </div>
       </div>
-      <RouterLink v-if="!bookId" class="shot-primary" :to="{ path: '/shot-books/import' }">
+      <button v-if="!bookId" type="button" class="shot-primary" aria-haspopup="dialog" @click="importOpen = true">
         <Plus :size="17" /> 导入分镜
-      </RouterLink>
-      <details v-if="book" class="document-actions">
-        <summary>文档操作</summary>
-        <button type="button" class="shot-danger" :disabled="deleteBlocked" @click="remove()">删除分镜文档</button>
-      </details>
+      </button>
+      <button v-if="book" type="button" class="shot-danger" :disabled="deleteBlocked" @click="remove()">删除分镜文档</button>
+      <div v-if="book" role="tablist" aria-label="分镜工作区" class="workspace-nav">
+        <button v-for="(tab, index) in workspaceTabs" :id="`workspace-tab-${tab.id}`" :key="tab.id"
+          type="button" role="tab" :aria-selected="view === tab.id" :tabindex="view === tab.id ? 0 : -1"
+          :aria-controls="view === tab.id ? `workspace-panel-${tab.id}` : undefined"
+          @click="setView(tab.id)" @keydown="focusWorkspaceTab($event, index)">
+          <component :is="tab.icon" :size="16" aria-hidden="true" /> {{ tab.label }}
+          <small v-if="tab.id === 'assets'">{{ availableCount }}/{{ assets.length }}</small>
+          <small v-else-if="tab.id === 'batch' && activeBatch">{{ activeBatch.paused ? '已暂停' : '运行中' }}</small>
+          <small v-else-if="tab.id === 'issues'">{{ book.issues.length }}</small>
+        </button>
+      </div>
     </header>
     <p v-if="loading" class="notice" role="status">正在读取分镜…</p>
     <p v-if="deleting || deleteFeedback" class="notice" role="status">{{ deleting ? '正在删除…' : deleteFeedback }}</p>
     <p v-if="error" role="alert" class="shot-error">{{ error }}</p>
     <button v-if="error && !book && !loading" @click="refresh">重新读取</button>
     <ShotBookLibrary v-if="!bookId" v-model="bookQuery" :books="books" :loading="loading" :has-error="!!error" />
+    <ShotBookImportDrawer v-if="importOpen && !bookId" @close="closeImport" @imported="openImportedBook" />
 
-    <nav v-if="book" class="workspace-nav" aria-label="分镜工作区">
-      <button :aria-pressed="view === 'shots'" @click="setView('shots')"><Clapperboard :size="17" /> 镜头工作台</button>
-      <button :aria-pressed="view === 'assets'" @click="setView('assets')"><Images :size="17" /> 参考资产 <small>{{ availableCount }}/{{ assets.length }}</small></button>
-      <button :aria-pressed="view === 'batch'" @click="setView('batch')"><Workflow :size="17" /> 批量生成 <small v-if="activeBatch">{{ activeBatch.paused ? '已暂停' : '运行中' }}</small></button>
-      <button :aria-pressed="view === 'issues'" @click="setView('issues')"><ListChecks :size="17" /> 审核提醒 <small>{{ book.issues.length }}</small></button>
-    </nav>
-
-    <section v-if="book && view === 'assets'" class="panel asset-panel" aria-labelledby="asset-title">
+    <section v-if="book && view === 'assets'" id="workspace-panel-assets" role="tabpanel" tabindex="0" class="panel asset-panel" aria-labelledby="workspace-tab-assets">
       <h2 id="asset-title">参考资产</h2>
       <p v-if="assetError" class="shot-error" role="alert">{{ assetError }}</p>
       <p v-if="!assets.length" class="empty">此文档没有参考资产。</p>
@@ -508,7 +566,7 @@ async function remove(shotId?: string) {
       </template>
     </section>
 
-    <section v-if="book && view === 'issues'" class="panel" aria-labelledby="issues-title">
+    <section v-if="book && view === 'issues'" id="workspace-panel-issues" role="tabpanel" tabindex="0" class="panel" aria-labelledby="workspace-tab-issues">
       <h2 id="issues-title">审核提醒</h2>
       <p v-if="!book.issues.length" class="empty">此文档没有审核提醒。</p>
       <ul v-else class="issue-list">
@@ -521,7 +579,7 @@ async function remove(shotId?: string) {
       </ul>
     </section>
 
-    <div v-if="book && batchMode" class="batch-layout" :class="{ 'batch-running': activeBatch }">
+    <div v-if="book && batchMode" id="workspace-panel-batch" role="tabpanel" tabindex="0" aria-labelledby="workspace-tab-batch" class="batch-layout" :class="{ 'batch-running': activeBatch }">
       <section class="panel batch-panel" aria-label="批量生成配置">
         <form class="batch-controls" @submit.prevent="submitBatch">
           <h2>创建批次</h2>
@@ -559,7 +617,7 @@ async function remove(shotId?: string) {
             {{ batchConfigError || batchBlock }}
             <button v-if="batchConfigError" type="button" @click="refreshBatchConfig">重试</button>
             <RouterLink v-else-if="!batchConfigLoading && (!batchConnection?.image_workflow_path || !batchConnection?.video_configured)"
-              to="/cloud-gpu#comfyui">前往云 GPU 平台</RouterLink>
+              to="/settings/cloud-gpu#comfyui">前往 ComfyUI 生成配置</RouterLink>
           </p>
           <button type="submit" class="shot-primary"
             :disabled="batchBusy || assetBusy || deleting || !batchHasLoaded || !!batchRefreshError || !!batchBlock">
@@ -637,7 +695,7 @@ async function remove(shotId?: string) {
       </section>
     </div>
 
-    <div v-if="book" v-show="view === 'shots'" class="workspace-grid">
+    <div v-if="book" v-show="view === 'shots'" id="workspace-panel-shots" role="tabpanel" tabindex="0" aria-labelledby="workspace-tab-shots" class="workspace-grid">
       <section class="panel shot-list" aria-labelledby="shot-list-title">
         <div class="heading"><h2 id="shot-list-title" ref="shotListHeading" tabindex="-1">镜头列表</h2><small>{{ filtered.length }} / {{ book.shots.length }} 镜</small></div>
         <div class="filters">
@@ -756,11 +814,14 @@ async function remove(shotId?: string) {
   </div>
 </template>
 <style scoped>
-.shot-workspace { max-width: 1560px; margin: 0 auto; color: var(--ink); font-size: 14px; container-type: inline-size; }
+.shot-workspace { --storyboard-preview-width: 224px; max-width: 1560px; margin: 0 auto; color: var(--ink); font-size: 14px; container-type: inline-size; }
 .heading, .links, .book-meta, .save-bar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .heading { justify-content: space-between; }
 .page-heading { margin-bottom: 18px; }
-.page-heading > div { flex: 1 1 260px; min-width: 0; overflow-wrap: anywhere; }
+.page-heading.book-workspace-heading { position: sticky; top: 0; z-index: 5; gap: 4px 16px; min-height: 0; margin-bottom: 12px; padding-block: 10px 0; }
+.book-heading { display: flex; align-items: flex-start; gap: 10px; flex: 1 1 260px; min-width: 0; }
+.book-workspace-heading > .book-heading { flex-basis: 170px; }
+.book-heading-text { min-width: 0; overflow-wrap: anywhere; }
 .page-heading h1 { margin: 0 0 5px; font-size: 28px; }
 h2 { margin: 0; font-size: 18px; }
 h3 { font-size: 14px; }
@@ -769,8 +830,8 @@ p { line-height: 1.6; }
 .page-heading p { margin: 0; }
 .panel { min-width: 0; padding: 18px; background: var(--surface); border: 1px solid var(--line); border-radius: 13px; box-shadow: var(--shadow-card); }
 .editor, .batch-controls label, .batch-history { font-weight: 600; }
-.book-back { display: inline-flex; align-items: center; gap: 4px; margin-bottom: 12px; color: var(--primary); text-decoration: none; }
-.book-back:hover { text-decoration: underline; }
+.book-back { display: inline-grid; place-items: center; flex: none; width: 36px; height: 36px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); color: var(--primary); }
+.book-back:hover { background: var(--surface-soft); border-color: var(--line-strong); }
 .book-meta { gap: 4px 12px; font-size: 12px; }
 button, .shot-primary, summary { cursor: pointer; }
 button, .shot-primary { display: inline-flex; justify-content: center; align-items: center; gap: 6px; min-height: 36px; padding: 6px 11px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); color: inherit; }
@@ -782,10 +843,14 @@ button:disabled { opacity: .52; cursor: default; }
 .document-actions { position: relative; }
 .document-actions summary { font-size: 13px; color: var(--ink-soft); white-space: nowrap; padding: 7px 2px; }
 .document-actions button { position: absolute; right: 0; top: 100%; z-index: 3; white-space: nowrap; box-shadow: var(--shadow-card); }
-.workspace-nav { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 16px; }
-.workspace-nav button { padding: 8px 12px; font-weight: 600; }
-.workspace-nav button[aria-pressed=true], .subnav button[aria-pressed=true] { background: var(--primary-soft); border-color: #bdd1ff; color: #1747a7; }
+.workspace-nav { display: flex; flex: 0 0 100%; gap: 4px; min-width: 0; overflow-x: auto; scrollbar-width: thin; }
+.workspace-nav button { flex: none; min-height: 36px; padding: 5px 10px; border: 0; border-bottom: 2px solid transparent; border-radius: 6px 6px 0 0; background: transparent; color: var(--ink-soft); font-size: 13px; font-weight: 600; white-space: nowrap; }
+.workspace-nav button[aria-selected=true] { border-bottom-color: var(--primary); background: var(--primary-soft); color: var(--primary); }
+.workspace-nav button:focus-visible { outline-offset: -2px; }
+.subnav button[aria-pressed=true] { background: var(--primary-soft); border-color: #bdd1ff; color: #1747a7; }
 .workspace-nav small { color: inherit; padding: 1px 5px; background: var(--surface-soft); border-radius: 6px; }
+[role=tabpanel], #shot-list-title, .shot-detail-header h2 { scroll-margin-top: calc(var(--workspace-heading-height) + 12px); }
+[role=tabpanel]:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
 .workspace-grid { display: grid; grid-template-columns: minmax(220px, 290px) minmax(0, 1fr); gap: 14px; align-items: start; }
 .shot-list { display: flex; flex-direction: column; gap: 12px; padding: 14px; }
 .filters { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
@@ -806,8 +871,7 @@ select, input:not([type=checkbox]), textarea { color: inherit; border: 1px solid
 .details-panel { overflow-wrap: anywhere; container-type: inline-size; }
 .shot-detail-header { padding-bottom: 13px; border-bottom: 1px solid var(--line); margin-bottom: 14px; }
 .back-to-list { display: none; }
-#shot-list-title { scroll-margin-top: 12px; }
-.shot-detail-header h2 { font-size: 22px; scroll-margin-top: 20px; }
+.shot-detail-header h2 { font-size: 22px; }
 .shot-detail-grid { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; align-items: start; }
 .subnav { display: flex; flex-wrap: wrap; gap: 6px; }
 .subnav button { font-size: 13px; }
@@ -820,7 +884,8 @@ select, input:not([type=checkbox]), textarea { color: inherit; border: 1px solid
 .reference-list li, .issue-list li { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; border-top: 1px solid var(--line); padding: 10px 0; overflow-wrap: anywhere; }
 .cues { max-height: 280px; overflow: auto; }
 .reference-thumb { display: block; width: 100px; aspect-ratio: 16 / 10; object-fit: contain; background: var(--surface-soft); border-radius: 6px; }
-.asset-content { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); align-items: start; gap: 18px; margin-top: 14px; }
+.asset-content { display: grid; grid-template-columns: min(40%, var(--storyboard-preview-width)) minmax(0, 1fr); align-items: start; gap: 18px; margin-top: 14px; }
+.asset-content > :first-child { max-width: var(--storyboard-preview-width); }
 .asset-content h3 { margin-top: 0; overflow-wrap: anywhere; }
 .asset-preview { display: block; width: 100%; aspect-ratio: 16 / 9; object-fit: contain; background: var(--surface-soft); border-radius: 10px; }
 .empty-media { display: grid; place-content: center; justify-items: center; gap: 7px; color: var(--ink-soft); }
@@ -854,7 +919,7 @@ progress { width: 100%; accent-color: var(--primary); }
 .shot-error, .batch-result { color: #a42335; background: #fff0f2; }
 .empty { padding: 10px; color: var(--ink-soft); }
 @container (min-width: 740px) { .shot-detail-grid { grid-template-columns: minmax(0, 1.05fr) minmax(0, 1fr); } }
-@container (min-width: 691px) { .shot-list { position: sticky; top: 12px; } }
+@container (min-width: 691px) { .shot-list { position: sticky; top: calc(var(--workspace-heading-height) + 12px); } }
 @container (max-width: 690px) {
   .workspace-grid, .asset-content { grid-template-columns: minmax(0, 1fr); }
   .shot-rows { max-height: 230px; }

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted, ref } from 'vue'
 import { useRoute } from 'vue-router'
-import { AudioLines, Clapperboard, Cloud, FileText, Image, Mic2, Settings2 } from 'lucide-vue-next'
+import { AudioLines, Clapperboard, Cloud, FileText, Mic2, Settings2 } from 'lucide-vue-next'
 import AppFeedback from './components/common/AppFeedback.vue'
 import { getEngineHealth } from './api/client'
 
@@ -15,7 +15,6 @@ const navigation = [
   ] },
   { label: '资源与系统', items: [
     { to: '/cloud-gpu', label: '云 GPU 平台', icon: Cloud },
-    { to: '/styles', label: '风格中心', icon: Image },
     { to: '/voices', label: '音色中心', icon: AudioLines },
     { to: '/standard-prompts', label: '标准提示词', icon: FileText },
     { to: '/settings/general', label: '系统设置', icon: Settings2 },

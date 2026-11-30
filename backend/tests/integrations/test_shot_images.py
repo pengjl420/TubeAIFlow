@@ -2,6 +2,7 @@ import hashlib
 import io
 import json
 import re
+import shutil
 import socket
 from pathlib import Path
 from threading import Event, Thread
@@ -19,6 +20,7 @@ from sqlmodel import Session, create_engine
 from app import database
 from app.api import shot_books, shot_images
 from app.database import get_session
+from app.infrastructure import ffmpeg
 from app.integrations import comfyui, ssh_password, ssh_tunnel
 from app.main import app
 from app.models.shot_book import (
@@ -201,7 +203,7 @@ def test_terminate_and_delete_book_signals_running_merge(setup, monkeypatch, tmp
                                  workflow_sha256="test", output_node="1", workspace=str(tmp_path)))
         session.commit()
 
-    def merge(_paths, _output, process_id):
+    def merge(_paths, _output, process_id, **_timing):
         book_url = "/api/shot-books/book"
         assert api.delete(book_url).json()["code"] == "SHOT_DELETE_REQUIRES_TERMINATION"
         assert api.delete(book_url, params={"terminate_tasks": True}).json()["data"] == {"unconfirmed_remote": 0}
@@ -1001,6 +1003,7 @@ def test_media_batch_waits_for_every_image_and_preserves_order_through_merge(set
     with Session(engine) as session:
         first = session.get(BookShot, ("book", "s1"))
         first.shot_order = 2
+        first.start_ms, first.end_ms = 1000, 2000
         first.motion_prompt = "second video"
         session.add(BookShot(book_id="book", shot_id="s2", shot_order=1, start_ms=0, end_ms=1000,
                              duration_ms=1000, visual_source="generate_image", visual_description="First shot",
@@ -1106,7 +1109,7 @@ def test_media_batch_waits_for_every_image_and_preserves_order_through_merge(set
         assert not queue._process_merge(session)
     assert api.post(f"{batch_url}/resume").status_code == 200
 
-    def failed_merge(_paths, _output, _process_id):
+    def failed_merge(_paths, _output, _process_id, **_timing):
         raise RuntimeError("test merge error")
 
     monkeypatch.setattr(queue, "_merge_clips", failed_merge)
@@ -1115,9 +1118,11 @@ def test_media_batch_waits_for_every_image_and_preserves_order_through_merge(set
     assert api.get(f"{url}/{batch_id}").json()["data"]["status"] == "merge_failed"
     assert api.post(f"{url}/{batch_id}/merge").status_code == 200
 
-    def merge(paths, output, _process_id):
+    def merge(paths, output, _process_id, *, items, narration):
         assert paths == archived_videos
-        output.parent.mkdir(parents=True)
+        assert [(item["start_ms"], item["end_ms"]) for item in items] == [(0, 1000), (1000, 2000)]
+        assert narration is None or narration.read_bytes() == b"complete narration"
+        output.parent.mkdir(parents=True, exist_ok=True)
         output.write_bytes(b"merged mp4")
         return 2000
 
@@ -1130,6 +1135,57 @@ def test_media_batch_waits_for_every_image_and_preserves_order_through_merge(set
     assert details["elapsed_ms"] >= details["merge_elapsed_ms"] >= 0
     assert all(item[kind]["elapsed_ms"] >= 0 for item in details["items"] for kind in ("image", "video"))
     assert api.get(f"{url}/{batch_id}/video").content == b"merged mp4"
+    monkeypatch.setattr(queue, "narration_duration", lambda _: 2000)
+    audio = api.post(f"{url}/narration", params={"batch_id": batch_id},
+                     files={"file": ("voice.wav", b"complete narration", "audio/wav")})
+    assert audio.status_code == 201
+    remerge = api.post(f"{batch_url}/merge", json={"narration_id": audio.json()["data"]["id"]})
+    assert remerge.status_code == 200 and remerge.json()["data"]["has_narration"]
+    with Session(engine) as session:
+        assert queue._process_merge(session)
+    assert api.get(f"{batch_url}/video").content == b"merged mp4"
+
+
+def test_merge_timing_quantizes_boundaries_and_rejects_discontinuous_narration():
+    items = [{"shot_id": "a", "start_ms": 0, "end_ms": 1017},
+             {"shot_id": "b", "start_ms": 1017, "end_ms": 2034},
+             {"shot_id": "c", "start_ms": 2034, "end_ms": 3051}]
+    assert queue.merge_timing(items, 3251) == ([31, 30, 31], 6)
+    assert queue.merge_timing(items[::2]) == ([31, 30], 0)
+    with pytest.raises(ValueError, match="时间轴"):
+        queue.merge_timing(items[::2], 3251)
+    with pytest.raises(ValueError, match="差异过大"):
+        queue.merge_timing(items, 4100)
+
+
+def test_merge_clips_preserves_frame_boundaries_and_full_narration(tmp_path, monkeypatch):
+    settings = ffmpeg.get_settings()
+    if not all(shutil.which(path) for path in (settings.ffmpeg_path, settings.ffprobe_path)):
+        pytest.skip("FFmpeg and ffprobe are required for media validation")
+    paths = [tmp_path / "source-a.mp4", tmp_path / "source-b.mp4"]
+    for path, color in zip(paths, ("red", "blue"), strict=True):
+        ffmpeg.run_ffmpeg(["-f", "lavfi", "-i", f"color={color}:s=96x64:r=25:d=2", "-c:v", "libx264", str(path)])
+    narration = tmp_path / "voice.wav"
+    ffmpeg.run_ffmpeg(["-f", "lavfi", "-i", "sine=frequency=440:duration=2.117", str(narration)])
+    items = [{"shot_id": "a", "start_ms": 0, "end_ms": 1017},
+             {"shot_id": "b", "start_ms": 1017, "end_ms": 2034}]
+    monkeypatch.setattr(queue.process_runner, "check_cancelled", lambda _: None)
+    silent = tmp_path / "silent.mp4"
+    assert queue._merge_clips(paths, silent, "test", items=items) == 2033
+    assert ffmpeg.probe_media(silent)["frame_count"] == 61
+    output = tmp_path / "video.mp4"
+    assert queue._merge_clips(paths, output, "test", items=items, narration=narration) == 2133
+    media = ffmpeg.probe_media(output)
+    assert media["frame_count"] == 64
+    assert abs(media["audio_duration_ms"] - 2117) <= 2
+    padded = [{**items[0], "end_ms": 2333}]
+    padded_output = tmp_path / "padded.mp4"
+    assert queue._merge_clips(paths[:1], padded_output, "test", items=padded) == 2333
+    assert ffmpeg.probe_media(padded_output)["frame_count"] == 70
+    short = [{**items[0], "end_ms": 2367}]
+    with pytest.raises(ValueError, match="镜头 a 的归档视频偏短"):
+        queue._merge_clips(paths[:1], output, "test", items=short)
+    assert ffmpeg.probe_media(output)["frame_count"] == 64
 
 
 def test_ambiguous_submission_never_posts_again(setup, monkeypatch):

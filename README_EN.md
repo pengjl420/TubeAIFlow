@@ -19,7 +19,6 @@
 | --- | --- |
 | Voice Generation | Queue local TTS jobs and download a complete WAV or individual segments |
 | Cloud GPU | List and manually start or stop CompShare instances |
-| Style Center | Version styles, request DeepSeek suggestions, and test or review Seedream Flash assets |
 | Voice Center | Manage voice profiles, reference audio, and engine settings |
 | System Settings | Manage storage, cleanup, service credentials, local TTS paths, and diagnostics |
 

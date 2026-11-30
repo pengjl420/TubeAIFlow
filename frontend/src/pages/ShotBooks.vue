@@ -8,7 +8,7 @@ import { confirmAction } from '../services/feedback'
 import {
   createMediaBatch, deleteBook, deleteShot, getBook, getDefaultShotConnection, getMediaBatch, getShot, listBookAssets, listBooks,
   listMediaBatches, mediaBatchVideoUrl, referenceImageUrl,
-  saveShot, setReferenceRequirement, updateMediaBatch, uploadReference, type AssetWithDependencies, type BookAsset,
+  saveShot, setReferenceRequirement, updateMediaBatch, uploadBatchNarration, uploadReference, type AssetWithDependencies, type BookAsset,
   type BookDetails, type MediaBatch, type MediaBatchDetails, type Reference, type ShotBook,
   type ShotDetails, type ShotFields, type ShotImageConnection,
 } from '../api/shotBooks'
@@ -72,6 +72,10 @@ const batchConfigError = ref('')
 let batchConfigRequest = 0
 const batchScope = ref<'all' | 'selected'>('all')
 const batchShots = ref<string[]>([])
+const batchNarrationFile = ref<File>()
+const mergeNarrationFile = ref<File>()
+const useLatestVideos = ref(false)
+let uploadedNarration: { bookId: string; batchId?: string; file: File; id: string } | undefined
 const batchHistory = ref<MediaBatch[]>([])
 const batchId = ref('')
 const batchDetails = ref<MediaBatchDetails>()
@@ -81,6 +85,10 @@ const activeBatch = computed(() => batchHistory.value.find(item =>
   ['images', 'videos', 'merge_pending', 'merging'].includes(item.status)))
 const canPauseBatch = computed(() => ['images', 'videos', 'merge_pending'].includes(batchDetails.value?.status || ''))
 const batchCount = computed(() => batchScope.value === 'all' ? book.value?.shots.length || 0 : batchShots.value.length)
+const canAddBatchNarration = computed(() => batchCount.value > 0 && batchCount.value === book.value?.shots.length)
+const canAddMergeNarration = computed(() => !!batchDetails.value?.items.length &&
+  batchDetails.value.items.length === book.value?.shots.length &&
+  batchDetails.value.items.every(item => shotIds.value.has(item.shot_id)))
 const batchCompleted = computed(() => (batchDetails.value?.items || []).reduce((counts, item) => ({
   images: counts.images + Number(item.image?.status === 'succeeded'),
   videos: counts.videos + Number(item.video?.status === 'succeeded'),
@@ -177,6 +185,8 @@ const shotIssues = computed(() => book.value?.issues.filter(issue => issue.objec
 
 watch([query, source, issueFilter], () => { page.value = 1 }, { flush: 'sync' })
 watch(pages, count => { page.value = Math.min(page.value, count) })
+watch(canAddBatchNarration, allowed => { if (!allowed) batchNarrationFile.value = undefined })
+watch(batchId, () => { mergeNarrationFile.value = undefined; useLatestVideos.value = false })
 watch([page, selected], async () => {
   await nextTick()
   const list = shotRows.value
@@ -267,6 +277,8 @@ async function openBook(id: string) {
     batchQuery.value = ''
     batchScope.value = 'all'
     batchShots.value = []
+    batchNarrationFile.value = undefined
+    uploadedNarration = undefined
     batchHistory.value = []
     batchDetails.value = undefined
     batchId.value = ''
@@ -340,6 +352,20 @@ async function pollBatches() {
   if (!disposed) batchTimer = window.setTimeout(() => void pollBatches(), 3000)
 }
 
+function selectedFile(event: Event) {
+  return (event.target as HTMLInputElement).files?.[0]
+}
+
+async function narrationId(bookId: string, file?: File, batchId?: string) {
+  if (!file) return undefined
+  if (uploadedNarration?.bookId === bookId && uploadedNarration.file === file && uploadedNarration.batchId === batchId) {
+    return uploadedNarration.id
+  }
+  const { id } = await uploadBatchNarration(bookId, file, batchId)
+  uploadedNarration = { bookId, batchId, file, id }
+  return id
+}
+
 async function submitBatch() {
   if (!book.value || deleting.value || batchBusy.value || assetBusy.value || !batchHasLoaded.value || batchRefreshError.value || batchBlock.value) return
   const bookId = book.value.book.id
@@ -350,7 +376,9 @@ async function submitBatch() {
     const batch = await createMediaBatch(bookId, {
       request_id: batchRequestId,
       shot_ids: batchScope.value === 'selected' ? batchShots.value : undefined,
+      narration_id: await narrationId(bookId, batchNarrationFile.value),
     })
+    if (book.value?.book.id !== bookId) return
     batchRequestId = ''
     batchId.value = batch.id
     batchDetails.value = undefined
@@ -367,7 +395,19 @@ async function changeBatch(action: 'pause' | 'resume' | 'merge') {
   batchBusy.value = true
   batchResult.value = ''
   try {
-    const updated = await updateMediaBatch(book.value.book.id, batchDetails.value.id, action)
+    const bookId = book.value.book.id
+    const id = batchDetails.value.id
+    const useLatest = useLatestVideos.value
+    const input = action === 'merge' ? {
+      narration_id: await narrationId(bookId, mergeNarrationFile.value, id),
+      use_latest_videos: useLatest,
+    } : undefined
+    const updated = await updateMediaBatch(bookId, id, action, input)
+    if (book.value?.book.id !== bookId) return
+    if (action === 'merge' && batchId.value === id) {
+      mergeNarrationFile.value = undefined
+      useLatestVideos.value = false
+    }
     batchHistory.value = batchHistory.value.map(item => item.id === updated.id ? updated : item)
     if (batchDetails.value?.id === updated.id) batchDetails.value = { ...batchDetails.value, ...updated }
     await refreshBatches()
@@ -731,8 +771,12 @@ async function remove(shotId?: string) {
               </label>
             </div>
           </div>
-          <p v-if="batchConnection?.video_duration_node">视频时长按分镜向上取整至整秒。</p>
-          <p>按镜头顺序生成图片。全部图片归档后按同一顺序生成视频，再合并成 MP4。</p>
+          <label v-if="canAddBatchNarration">完整配音（可选）
+            <input type="file" accept="audio/*,.wav,.mp3,.m4a,.flac,.ogg,.aac" :disabled="batchBusy"
+              @change="batchNarrationFile = selectedFile($event)">
+          </label>
+          <p>图片全部归档后生成视频。合并时按分镜裁切至 30 fps，上传完整配音后用它作为成片音轨。</p>
+          <p v-if="canAddBatchNarration">配音比末镜最多长 1 秒时，用末帧补齐片尾。</p>
           <p v-if="batchBlock" class="notice">
             {{ batchConfigError || batchBlock }}
             <button v-if="batchConfigError" type="button" @click="refreshBatchConfig">重试</button>
@@ -779,8 +823,16 @@ async function remove(shotId?: string) {
           </button>
           <p v-if="batchDetails.paused" class="notice">已开始提交或在云端运行的任务会继续处理并归档，剩余任务将在继续后执行。</p>
           <p v-if="batchDetails.error" role="alert">{{ batchDetails.error }}</p>
-          <button v-if="batchDetails.status === 'merge_failed'" type="button" :disabled="batchBusy || !!activeBatch"
-            @click="changeBatch('merge')">重试合并</button>
+          <div v-if="['succeeded', 'merge_failed'].includes(batchDetails.status)" :key="batchDetails.id">
+            <label v-if="canAddMergeNarration">{{ batchDetails.has_narration ? '替换完整配音（可选）' : '添加完整配音（可选）' }}
+              <input type="file" accept="audio/*,.wav,.mp3,.m4a,.flac,.ogg,.aac" :disabled="batchBusy || !!activeBatch"
+                @change="mergeNarrationFile = selectedFile($event)">
+            </label>
+            <label><input v-model="useLatestVideos" type="checkbox" :disabled="batchBusy || !!activeBatch"> 使用各镜头最新归档视频</label>
+            <button type="button" :disabled="batchBusy || !!activeBatch || deleting" @click="changeBatch('merge')">
+              {{ batchDetails.status === 'merge_failed' ? '重试合并' : '重新合并' }}
+            </button>
+          </div>
           <a v-if="batchDetails.status === 'succeeded'" class="shot-primary" :href="mediaBatchVideoUrl(book.book.id, batchDetails.id)" download>
             <ArrowDownToLine :size="16" /> 下载合并 MP4 · 片长 {{ batchTime(batchDetails.duration_ms) }}
           </a>

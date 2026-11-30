@@ -137,10 +137,6 @@ export async function getCleanupStatus(): Promise<CleanupStatus> {
   return unwrap<CleanupStatus>(await apiClient.get('/settings/cleanup/status'))
 }
 
-export async function clearSystemSecret(field: string): Promise<SystemSettings> {
-  return unwrap<SystemSettings>(await apiClient.post('/settings/clear-secret', { field }))
-}
-
 export async function getFfmpegStatus(): Promise<FfmpegStatus> {
   return unwrap<FfmpegStatus>(await apiClient.get('/settings/ffmpeg/status'))
 }

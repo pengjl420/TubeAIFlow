@@ -5,7 +5,6 @@ import { AlertTriangle, CheckCircle2, ChevronDown, Download, RefreshCw, Save } f
 
 import { rememberApiAddress } from '../../api/client'
 import {
-  clearSystemSecret,
   getCleanupStatus,
   type CleanupStatus,
   getFfmpegStatus,
@@ -47,9 +46,7 @@ usePageFeedback(error, message, { errorTitle: '系统设置操作失败', messag
 
 const copy: Record<string, [string, string]> = {
   general: ['基础与存储', '配置本地服务、工作目录和工具路径'],
-  'ai-services': ['AI 服务', '配置文本模型连接参数'],
   tts: ['配音引擎', '中文 IndexTTS、英文 MOSS-TTS、粤语 CosyVoice，保留 Qwen3-TTS'],
-  'image-generation': ['图片生成', '配置 Doubao Seedream 5.0 Flash 云端 API'],
   diagnostics: ['系统诊断', '检查本地运行环境'],
 }
 const title = computed(() => copy[section.value]?.[0] || '系统设置')
@@ -122,40 +119,6 @@ async function chooseWorkspace() {
   if (!settings.value) return
   const selected = await selectDirectory(settings.value.workspace_dir, '选择工作目录')
   if (selected) settings.value.workspace_dir = selected
-}
-
-async function clearKey(provider: 'deepseek' | 'seedream') {
-  if (!settings.value || saving.value) return
-  const isDeepseek = provider === 'deepseek'
-  const label = isDeepseek ? 'DeepSeek' : 'Seedream'
-  const confirmed = await confirmAction({
-    title: `清除 ${label} API Key？`,
-    description: isDeepseek
-      ? '风格优化将暂停，直到重新配置密钥。'
-      : 'Seedream 图片生成将暂停，直到重新配置密钥。',
-    confirmText: '清除密钥',
-    tone: 'danger',
-  })
-  if (!confirmed || !settings.value || saving.value) return
-  const key = `${provider}_api_key` as const
-  const configured = `${provider}_api_key_configured` as const
-  const draftKey = settings.value[key]
-  saving.value = true
-  error.value = ''
-  try {
-    const updated = await clearSystemSecret(key)
-    const saved = JSON.parse(savedSnapshot.value) as SystemSettings
-    saved[key] = updated[key]
-    saved[configured] = updated[configured]
-    savedSnapshot.value = JSON.stringify(saved)
-    settings.value[configured] = updated[configured]
-    if (settings.value[key] === draftKey) settings.value[key] = updated[key]
-    message.value = `${label} 密钥已清除`
-  } catch (err) {
-    error.value = err instanceof Error ? err.message : '清除密钥失败'
-  } finally {
-    saving.value = false
-  }
 }
 
 async function reloadSettings() {
@@ -257,27 +220,11 @@ onBeforeUnmount(() => { if (cleanupTimer) clearInterval(cleanupTimer) })
 
       </div>
 
-      <div v-else-if="section === 'ai-services'" class="ai-settings-accordion">
-        <article class="setting-card"><h3>DeepSeek 云端文本模型</h3><p>风格中心使用此服务生成风格优化建议。</p><div class="form-list">
-              <label><span>基础 URL</span><input v-model="settings.deepseek_base_url" /></label>
-              <label><span>模型</span><select v-model="settings.deepseek_model"><option>deepseek-v4-flash</option><option>deepseek-v4-pro</option></select></label>
-              <label><span>API Key</span><input v-model="settings.deepseek_api_key" type="password" :placeholder="settings.deepseek_api_key_configured ? '已安全保存；输入新密钥可替换' : '输入 DeepSeek API Key'" /></label>
-              <label><span>超时（秒）</span><input v-model.number="settings.deepseek_timeout_seconds" type="number" /></label>
-            </div>
-            <div v-if="settings.deepseek_api_key_configured" class="ai-danger-row"><span>密钥由系统安全存储，不会写入项目文件。</span><button type="button" :disabled="saving" @click="clearKey('deepseek')">清除密钥</button></div>
-        </article>
-      </div>
-
       <div v-else-if="section === 'tts'" class="setting-grid two">
         <details class="setting-card engine-settings" open><summary>中文 <small>IndexTTS</small></summary><div class="form-list"><label><span>根目录</span><input v-model="settings.index_tts_root" /></label><label><span>Python</span><input v-model="settings.index_tts_python" /></label><label><span>模型目录</span><input v-model="settings.index_tts_model_dir" /></label><label><span>设备</span><input v-model="settings.index_tts_device" /></label></div></details>
         <details class="setting-card engine-settings"><summary>English <small>MOSS-TTS</small></summary><div class="form-list"><label><span>根目录</span><input v-model="settings.moss_tts_root" /></label><label><span>Python</span><input v-model="settings.moss_tts_python" /></label><label><span>模型目录</span><input v-model="settings.moss_tts_model_dir" /></label><label><span>音频 Tokenizer</span><input v-model="settings.moss_tts_codec_dir" /></label><label><span>设备</span><input v-model="settings.moss_tts_device" /></label></div></details>
         <details class="setting-card engine-settings"><summary>粤语 <small>CosyVoice</small></summary><div class="form-list"><label><span>根目录</span><input v-model="settings.cosyvoice_root" /></label><label><span>Python</span><input v-model="settings.cosyvoice_python" /></label><label><span>模型目录</span><input v-model="settings.cosyvoice_model_dir" /></label></div></details>
         <details class="setting-card engine-settings"><summary>兼容引擎 <small>Qwen3-TTS</small></summary><div class="form-list"><label><span>根目录</span><input v-model="settings.qwen_tts_root" /></label><label><span>Python</span><input v-model="settings.qwen_tts_python" /></label><label><span>模型目录</span><input v-model="settings.qwen_tts_model_dir" /></label><label><span>设备</span><input v-model="settings.qwen_tts_device" /></label></div></details>
-      </div>
-
-
-      <div v-else-if="section === 'image-generation'" class="setting-stack">
-        <article class="setting-card"><h3>Doubao Seedream 5.0 <small>火山方舟 · BYOK</small></h3><div class="form-grid compact-form"><label><span>图片模型</span><select v-model="settings.image_generation_provider_id"><option value="image.seedream_5_flash">Seedream 5.0 Flash</option></select></label><label class="wide"><span>API Key</span><input v-model="settings.seedream_api_key" type="password" :placeholder="settings.seedream_api_key_configured ? '已由 Windows DPAPI 安全保存；输入新密钥可替换' : '输入火山方舟 API Key'" /></label><label class="wide"><span>全局排除内容</span><textarea v-model="settings.image_generation_negative_prompt"></textarea></label></div><p>使用火山方舟 API Key。输出固定为 16:9、2848×1600、PNG、无明水印和 Base64 本地持久化；请求串行执行，仅对连接未建立或明确拒绝的限流请求重试，结果不确定时不自动重发。</p><p>TubeAiFolw 已禁用本地图片模型，图片只能通过用户配置的云端 API 生成。</p><div v-if="settings.seedream_api_key_configured" class="ai-danger-row"><span>密钥不会写入项目文件、任务快照或日志。</span><button type="button" :disabled="saving" @click="clearKey('seedream')">清除密钥</button></div></article>
       </div>
 
       <div v-else class="setting-stack diagnostics-stack">

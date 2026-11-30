@@ -131,19 +131,28 @@ export interface MediaBatch {
   elapsed_ms: number
   merge_elapsed_ms: number | null
   duration_ms: number | null
+  has_narration: boolean
 }
 interface BatchStage { status: string; error: string; elapsed_ms: number | null }
 export interface MediaBatchDetails extends MediaBatch {
   items: { shot_id: string; image: BatchStage | null; video: BatchStage | null }[]
 }
-export const createMediaBatch = async (book: string, input: ShotImageRequest & { shot_ids?: string[] }) =>
+export const createMediaBatch = async (book: string, input: ShotImageRequest & { shot_ids?: string[]; narration_id?: string }) =>
   unwrap<MediaBatch>(await apiClient.post(mediaBatches(book), input, { timeout: 120000 }))
+export const uploadBatchNarration = async (book: string, file: File, batchId?: string) => {
+  const form = new FormData()
+  form.append('file', file)
+  return unwrap<{ id: string; duration_ms: number }>(await apiClient.post(`${mediaBatches(book)}/narration`, form, {
+    params: { batch_id: batchId }, timeout: 600000,
+  }))
+}
 export const listMediaBatches = async (book: string) =>
   unwrap<MediaBatch[]>(await apiClient.get(mediaBatches(book)))
 export const getMediaBatch = async (book: string, id: string) =>
   unwrap<MediaBatchDetails>(await apiClient.get(`${mediaBatches(book)}/${encodeURIComponent(id)}`))
-export const updateMediaBatch = async (book: string, id: string, action: 'pause' | 'resume' | 'merge') =>
-  unwrap<MediaBatch>(await apiClient.post(`${mediaBatches(book)}/${encodeURIComponent(id)}/${action}`))
+export const updateMediaBatch = async (book: string, id: string, action: 'pause' | 'resume' | 'merge',
+  input?: { narration_id?: string; use_latest_videos?: boolean }) =>
+  unwrap<MediaBatch>(await apiClient.post(`${mediaBatches(book)}/${encodeURIComponent(id)}/${action}`, input))
 export const mediaBatchVideoUrl = (book: string, id: string) =>
   `${API_BASE_URL}${mediaBatches(book)}/${encodeURIComponent(id)}/video`
 export interface ShotImageConnection extends Partial<SavedImageWorkflow & SavedVideoWorkflow> {

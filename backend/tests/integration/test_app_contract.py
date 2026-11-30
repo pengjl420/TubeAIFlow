@@ -17,9 +17,6 @@ class ProductionAppContractTests(unittest.TestCase):
             "/api/voices",
             "/api/compute/connections",
             "/api/compute/connections/{connection_id}/instances",
-            "/api/visual-styles",
-            "/api/visual-styles/{style_id}/tests",
-            "/api/visual-styles/tests/{run_id}",
             "/api/settings",
             "/api/settings/hardware/status",
             "/api/providers",
@@ -35,7 +32,6 @@ class ProductionAppContractTests(unittest.TestCase):
             "/api/tools/select-directory",
             "/api/voices",
             "/api/compute/connections",
-            "/api/visual-styles",
             "/api/settings",
             "/api/providers",
         )
@@ -44,7 +40,6 @@ class ProductionAppContractTests(unittest.TestCase):
             if not any(path == prefix or path.startswith(f"{prefix}/") for prefix in active_prefixes)
         }
         self.assertEqual(unexpected, set())
-        self.assertNotIn("/api/visual-styles/projects/{project_id}", paths)
         self.assertNotIn("/api/settings/premiere/status", paths)
 
     def test_brand_and_development_mode_are_exposed_by_health(self) -> None:

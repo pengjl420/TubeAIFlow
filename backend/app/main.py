@@ -18,7 +18,6 @@ from app.api import (
     video_plans,
     voices,
     voice_generation,
-    visual_styles,
 )
 from app.database import create_db_and_tables, engine
 from app.integrations.ssh_tunnel import tunnels
@@ -27,7 +26,6 @@ from app.services import compute_power_scheduler, shot_image_queue
 from app.services.narration import voice_generation_queue, voice_profile_service
 from app.services.settings import system_settings_service
 from app.services.settings import cleanup_service
-from app.services.visual_styles import style_test_queue
 
 
 logger = logging.getLogger(__name__)
@@ -42,7 +40,6 @@ async def lifespan(_app: FastAPI):
         voice_profile_service.migrate_profile_directories(session)
         voice_profile_service.migrate_profile_language_engines(session)
     voice_generation_queue.recover_and_start_worker()
-    style_test_queue.recover_and_start_worker()
     cleanup_stop, cleanup_thread = cleanup_service.start_worker()
     compute_stop, compute_thread = compute_power_scheduler.start_worker(compute.execute_schedule)
     image_stop, image_thread = shot_image_queue.start_worker()
@@ -135,4 +132,3 @@ app.include_router(video_plans.router, prefix="/api")
 app.include_router(shot_books.router, prefix="/api")
 app.include_router(shot_images.router, prefix="/api")
 app.include_router(standard_prompts.router, prefix="/api")
-app.include_router(visual_styles.router, prefix="/api")

@@ -236,7 +236,7 @@ def probe_media(media_path: Path) -> dict:
         "-show_entries",
         "format=duration,format_name:stream=index,codec_type,codec_name,width,height,"
         "sample_aspect_ratio,display_aspect_ratio,pix_fmt,r_frame_rate,avg_frame_rate,"
-        "time_base,duration_ts,nb_frames",
+        "time_base,duration,duration_ts,nb_frames",
         "-of",
         "json",
         str(media_path),
@@ -266,6 +266,7 @@ def probe_media(media_path: Path) -> dict:
     )
     raw_duration = data.get("format", {}).get("duration")
     frame_rate = video_stream.get("avg_frame_rate") or video_stream.get("r_frame_rate")
+    audio_duration = audio_streams[0].get("duration") if audio_streams else None
     return {
         "duration_ms": round(float(raw_duration) * 1000) if raw_duration else None,
         "width": video_stream.get("width"),
@@ -281,6 +282,7 @@ def probe_media(media_path: Path) -> dict:
         "frame_count": _parse_optional_int(video_stream.get("nb_frames")),
         "video_stream_count": len(video_streams),
         "audio_stream_count": len(audio_streams),
+        "audio_duration_ms": round(float(audio_duration) * 1000) if audio_duration not in (None, "N/A") else None,
         "format_name": data.get("format", {}).get("format_name"),
     }
 

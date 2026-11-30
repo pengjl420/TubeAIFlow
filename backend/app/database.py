@@ -12,7 +12,7 @@ from sqlmodel import Session, SQLModel, create_engine
 from app.config import DATABASE_PATH
 
 
-LATEST_SCHEMA_VERSION = 41
+LATEST_SCHEMA_VERSION = 42
 logger = logging.getLogger(__name__)
 
 
@@ -769,6 +769,7 @@ def _apply_migrations() -> None:
     migrations[39] = []
     migrations[40] = []
     migrations[41] = []
+    migrations[42] = []
     with engine.begin() as connection:
         connection.exec_driver_sql(
             "CREATE TABLE IF NOT EXISTS schema_migrations "
@@ -877,6 +878,10 @@ def _apply_migrations() -> None:
                     "INSERT OR IGNORE INTO shot_generation_defaults (id, port) "
                     "SELECT 1, MIN(port) FROM shot_image_connections HAVING COUNT(*) = 1"
                 )
+            if version == 42:
+                columns = connection.exec_driver_sql("PRAGMA table_info(shot_media_batches)")
+                if not any(column[1] == "narration_id" for column in columns):
+                    connection.exec_driver_sql("ALTER TABLE shot_media_batches ADD COLUMN narration_id VARCHAR")
             connection.exec_driver_sql(
                 "INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)",
                 (version, utc_now_iso()),

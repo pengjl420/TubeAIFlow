@@ -96,6 +96,7 @@ class ShotMediaBatch(SQLModel, table=True):
     status: str = "images"
     paused: bool = Field(default=False, sa_column_kwargs={"server_default": "0"})
     items_json: str = "[]"
+    narration_id: str | None = None
     error: str = ""
     created_at: float
     finished_at: float = 0

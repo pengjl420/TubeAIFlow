@@ -5,6 +5,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from app.config import PROJECT_MODELS_DIR
 from app.providers.tts import TTSInput, TTSSegment
 from app.services.narration import tts_service
 from app.integrations.tts.cosyvoice_runner import (
@@ -176,11 +177,15 @@ class TtsEngineTests(unittest.TestCase):
             env = run.call_args.kwargs["env"]
             self.assertEqual(
                 env["MODELSCOPE_CACHE"],
-                str(cosyvoice_root / "model_cache" / "modelscope"),
+                str(PROJECT_MODELS_DIR / "CosyVoice-cache" / "modelscope"),
             )
             self.assertEqual(
                 env["HF_HOME"],
-                str(cosyvoice_root / "model_cache" / "huggingface"),
+                str(PROJECT_MODELS_DIR / "CosyVoice-cache" / "huggingface"),
+            )
+            self.assertEqual(
+                env["NUMBA_CACHE_DIR"],
+                str(PROJECT_MODELS_DIR / ".cache" / "cosyvoice" / "numba"),
             )
 
     def test_cosyvoice_runtime_preflight_reports_unsupported_gpu(self) -> None:

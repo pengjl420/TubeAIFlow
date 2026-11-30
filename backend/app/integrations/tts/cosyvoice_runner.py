@@ -1,6 +1,7 @@
 """Run a CosyVoice zero-shot voice-clone batch in its own Python environment."""
 
 import argparse
+import os
 import hashlib
 import json
 import statistics
@@ -156,9 +157,9 @@ def initialization_failure_results(tasks: list[dict], error: Exception) -> list[
     ]
 
 
-def use_cached_wetext(cosyvoice_root: Path) -> bool:
+def use_cached_wetext(modelscope_cache: Path) -> bool:
     """Route WeText to its complete local cache without a ModelScope API call."""
-    model_dir = cosyvoice_root / "model_cache" / "modelscope" / "hub" / "pengzhendong" / "wetext"
+    model_dir = modelscope_cache / "hub" / "pengzhendong" / "wetext"
     required_files = (
         model_dir / "en" / "tn" / "tagger.fst",
         model_dir / "en" / "tn" / "verbalizer.fst",
@@ -219,12 +220,16 @@ def main() -> int:
         import torch
         import torchaudio
 
-        use_cached_wetext(cosyvoice_root)
+        model_dir = Path(args.model_dir).resolve()
+        modelscope_cache = Path(
+            os.environ.get("MODELSCOPE_CACHE")
+            or model_dir.parent / "CosyVoice-cache" / "modelscope"
+        )
+        use_cached_wetext(modelscope_cache)
         from cosyvoice.cli.cosyvoice import AutoModel
         from cosyvoice.utils.common import set_all_random_seed
 
         validate_runtime(torch, onnxruntime)
-        model_dir = Path(args.model_dir).resolve()
         model = AutoModel(model_dir=str(model_dir), fp16=args.fp16)
         prompt_text = cosyvoice_prompt_text(
             model_dir, args.reference_text.strip(), args.instruction

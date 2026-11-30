@@ -11,6 +11,14 @@ from sqlalchemy.exc import OperationalError
 
 
 BASE_DIR = Path(__file__).resolve().parents[1]
+PROJECT_MODELS_DIR = BASE_DIR.parent / "models"
+TTS_MODEL_PATHS = {
+    "index_tts_model_dir": PROJECT_MODELS_DIR / "IndexTTS",
+    "moss_tts_model_dir": PROJECT_MODELS_DIR / "MOSS-TTS-Local-Transformer-v1.5",
+    "moss_tts_codec_dir": PROJECT_MODELS_DIR / "MOSS-Audio-Tokenizer-v2",
+    "cosyvoice_model_dir": PROJECT_MODELS_DIR / "Cosyvoice2-Yue-ZoengJyutGaai",
+    "qwen_tts_model_dir": PROJECT_MODELS_DIR / "Qwen3-TTS-12Hz-1.7B-Base",
+}
 DEFAULT_WORKSPACE_DIR = (BASE_DIR / "workspace").resolve()
 DATABASE_PATH = DEFAULT_WORKSPACE_DIR / "app.db"
 _SETTINGS_OVERRIDE: ContextVar[dict | None] = ContextVar(
@@ -83,14 +91,14 @@ class Settings(BaseModel):
     seedream_api_key: str = ""
     qwen_tts_root: Path | None = None
     qwen_tts_python: Path | None = None
-    qwen_tts_model_dir: Path | None = None
+    qwen_tts_model_dir: Path | None = TTS_MODEL_PATHS["qwen_tts_model_dir"]
     qwen_tts_device: str = "cuda:0"
     qwen_tts_dtype: str = "bfloat16"
     qwen_tts_language: str = "Chinese"
     qwen_tts_max_new_tokens: int = Field(default=2048, ge=128, le=16384)
     cosyvoice_root: Path | None = None
     cosyvoice_python: Path | None = None
-    cosyvoice_model_dir: Path | None = None
+    cosyvoice_model_dir: Path | None = TTS_MODEL_PATHS["cosyvoice_model_dir"]
     cosyvoice_fp16: bool = True
     cosyvoice_instruction: str = "You are a helpful assistant."
     cosyvoice_max_attempts: int = Field(default=5, ge=1, le=5)
@@ -99,16 +107,13 @@ class Settings(BaseModel):
     cosyvoice_duration_outlier_ratio: float = Field(default=1.45, gt=1, le=3)
     index_tts_root: Path | None = Path(r"D:\index-tts")
     index_tts_python: Path | None = Path(r"D:\index-tts\python310\python.exe")
-    index_tts_model_dir: Path | None = Path(r"D:\index-tts\checkpoints")
+    index_tts_model_dir: Path | None = TTS_MODEL_PATHS["index_tts_model_dir"]
     index_tts_device: str = "cuda:0"
     index_tts_max_text_tokens_per_sentence: int = Field(default=120, ge=20, le=400)
     moss_tts_root: Path | None = Path(r"D:\MOSS-TTS")
     moss_tts_python: Path | None = Path(r"D:\MOSS-TTS\.venv\Scripts\python.exe")
-    moss_tts_model_dir: Path | None = Path(r"D:\MOSS-TTS\models\MOSS-TTS-Local-Transformer-v1.5")
-    moss_tts_codec_dir: Path | None = Path(
-        r"D:\MOSS-TTS\models\cache\hub\models--OpenMOSS-Team--MOSS-Audio-Tokenizer-v2"
-        r"\snapshots\f6e20e543b33d2c252a7ef71bdf8aa71e5ff9169"
-    )
+    moss_tts_model_dir: Path | None = TTS_MODEL_PATHS["moss_tts_model_dir"]
+    moss_tts_codec_dir: Path | None = TTS_MODEL_PATHS["moss_tts_codec_dir"]
     moss_tts_device: str = "cuda:0"
     moss_tts_dtype: str = "bfloat16"
     moss_tts_max_new_tokens: int = Field(default=7500, ge=128, le=12000)
@@ -292,7 +297,8 @@ def _get_live_settings() -> Settings:
                                 credential_id, str
                             ):
                                 data[field_name] = load_secret(credential_id)
-                    settings = Settings.model_validate(data)
+                    # Saved paths from older installations must not redirect TTS weights.
+                    settings = Settings.model_validate({**data, **TTS_MODEL_PATHS})
     except (ImportError, json.JSONDecodeError, OperationalError, ValidationError):
         # Defaults allow database initialization before the settings table exists.
         settings = Settings()
@@ -314,6 +320,7 @@ def get_settings() -> Settings:
         return live
     data = live.model_dump(mode="python")
     data.update(override)
+    data.update(TTS_MODEL_PATHS)
     for field_name in data:
         if field_name.lower().endswith(("_api_key", "_token", "_secret", "_password")):
             data[field_name] = getattr(live, field_name, data[field_name])

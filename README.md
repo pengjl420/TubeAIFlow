@@ -117,7 +117,9 @@ npm run dev
 
 - **Qwen3-TTS**：提供准确参考文本时克隆效果通常更好；缺失时使用仅 Speaker Embedding 模式。
 - **CosyVoice**：Zero-shot 克隆需要准确的参考音频逐字稿。
-- **IndexTTS / MOSS-TTS**：使用各自隔离的本地环境，路径在系统设置中配置。
+- **IndexTTS / MOSS-TTS**：使用各自隔离的本地环境，运行环境路径在系统设置中配置。
+
+四个 TTS 引擎统一从项目的 `models/` 目录加载模型权重和 Tokenizer。系统设置中的模型路径为只读，模型文件保存在本机，随项目迁移时需要一并复制。
 
 **配音生成**页面的使用步骤如下。
 

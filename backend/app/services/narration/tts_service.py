@@ -5,7 +5,7 @@ import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
 
-from app.config import Settings, get_settings
+from app.config import PROJECT_MODELS_DIR, Settings, get_settings
 from app.integrations.tts.runner_io import write_json
 from app.providers import TTSProviderRuntime, provider_registry
 from app.providers.tts import TTSInput, TTSSegment
@@ -249,7 +249,13 @@ def _run_qwen3_tts_batch(
         str(settings.qwen_tts_max_new_tokens),
     ]
     _execute_batch_runner(
-        voice.task_id, command, settings.qwen_tts_root, logs_dir, result_path, "Qwen3-TTS"
+        voice.task_id,
+        command,
+        settings.qwen_tts_root,
+        logs_dir,
+        result_path,
+        "Qwen3-TTS",
+        env_overrides={"HF_HUB_OFFLINE": "1"},
     )
 
 
@@ -300,7 +306,7 @@ def _run_cosyvoice_batch(
     ]
     if settings.cosyvoice_fp16:
         command.append("--fp16")
-    cosyvoice_cache = settings.cosyvoice_root / "model_cache"
+    cosyvoice_cache = PROJECT_MODELS_DIR / "CosyVoice-cache"
     _execute_batch_runner(
         voice.task_id,
         command,
@@ -311,6 +317,7 @@ def _run_cosyvoice_batch(
         env_overrides={
             "MODELSCOPE_CACHE": str(cosyvoice_cache / "modelscope"),
             "HF_HOME": str(cosyvoice_cache / "huggingface"),
+            "NUMBA_CACHE_DIR": str(PROJECT_MODELS_DIR / ".cache" / "cosyvoice" / "numba"),
         },
     )
 
@@ -403,7 +410,7 @@ def _run_moss_tts_batch(
         result_path,
         "MOSS-TTS",
         env_overrides={
-            "HF_HOME": str(settings.moss_tts_root / "models" / "cache"),
+            "HF_MODULES_CACHE": str(PROJECT_MODELS_DIR / ".cache" / "moss_tts" / "modules"),
             "HF_HUB_OFFLINE": "1",
             "HF_HUB_DISABLE_XET": "1",
         },

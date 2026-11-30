@@ -4,7 +4,7 @@ import uuid
 
 from sqlmodel import Session
 
-from app.config import Settings, clear_settings_cache, get_settings
+from app.config import TTS_MODEL_PATHS, Settings, clear_settings_cache, get_settings
 from app.infrastructure.credential_store import delete_secret, store_secret
 from app.models.settings import SystemSetting
 from app.shared.time import utc_now_iso
@@ -34,6 +34,7 @@ def save_settings(session: Session, values: dict) -> dict:
             current[field_name] = value
             pending_secrets[field_name] = value
     current.update(values)
+    current.update(TTS_MODEL_PATHS)
     settings = Settings.model_validate(current)
     _validate_paths(settings)
 
@@ -108,14 +109,9 @@ def _validate_paths(settings: Settings) -> None:
         raise ValueError("Workspace path is not a directory")
     for field_name in (
         "qwen_tts_root",
-        "qwen_tts_model_dir",
         "cosyvoice_root",
-        "cosyvoice_model_dir",
         "index_tts_root",
-        "index_tts_model_dir",
         "moss_tts_root",
-        "moss_tts_model_dir",
-        "moss_tts_codec_dir",
     ):
         path: Path | None = getattr(settings, field_name)
         if path is not None and not path.is_dir():

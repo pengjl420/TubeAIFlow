@@ -11,7 +11,7 @@ from app.config import get_settings
 from app.models.narration import Segment, VoiceProfile
 from app.providers import ProviderCategory, provider_registry
 from app.models.project import Project
-from app.infrastructure.project_layout import load_project_config
+from app.infrastructure.serialization import load_json_object
 from app.shared.time import utc_now_iso
 
 
@@ -38,7 +38,7 @@ def list_profiles(session: Session) -> list[dict]:
     projects = list(session.exec(select(Project)).all())
     usage: dict[str, dict[str, int]] = {}
     for project in projects:
-        profile_id = str(load_project_config(project).get("voice_profile_id") or "")
+        profile_id = str(load_json_object(project.config_json).get("voice_profile_id") or "")
         if not profile_id:
             continue
         counts = usage.setdefault(profile_id, {"usage_count": 0, "running_project_count": 0})
@@ -156,7 +156,7 @@ def delete_profile(session: Session, profile: VoiceProfile) -> None:
     assigned_projects = [
         project
         for project in session.exec(select(Project)).all()
-        if str(load_project_config(project).get("voice_profile_id") or "") == profile.id
+        if str(load_json_object(project.config_json).get("voice_profile_id") or "") == profile.id
     ]
     if assigned_projects:
         raise ValueError(
@@ -234,7 +234,7 @@ def apply_profile_to_project(session: Session, project: Project, profile_id: str
     if not audio_path.is_file():
         raise ValueError("所选系统音色的参考音频文件不存在")
     profile_config = load_profile_config(profile)
-    config = load_project_config(project)
+    config = load_json_object(project.config_json)
     config["voice_profile_id"] = profile.id
     config["voice_profile_name"] = profile.name
     config["tts_engine"] = str(profile_config.get("tts_engine") or "qwen3_tts")
@@ -307,7 +307,7 @@ def _synchronize_projects(
     session: Session, profile: VoiceProfile, force_reset: bool = False
 ) -> None:
     for project in session.exec(select(Project)).all():
-        config = load_project_config(project)
+        config = load_json_object(project.config_json)
         if str(config.get("voice_profile_id") or "") != profile.id:
             continue
         previous_tts_config = (

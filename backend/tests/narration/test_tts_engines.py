@@ -5,8 +5,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from app.models.project import Project
-from app.models.narration import Segment
+from app.providers.tts import TTSInput, TTSSegment
 from app.services.narration import tts_service
 from app.integrations.tts.cosyvoice_runner import (
     cosyvoice_prompt_text,
@@ -19,10 +18,10 @@ from app.integrations.tts.cosyvoice_runner import (
 
 
 class TtsEngineTests(unittest.TestCase):
-    def test_missing_project_engine_defaults_to_qwen3_tts(self) -> None:
-        project = Project(id="p1", name="Qwen default", config_json="{}")
+    def test_missing_engine_defaults_to_qwen3_tts(self) -> None:
+        voice = TTSInput("p1", Path("reference.wav"))
 
-        self.assertEqual(tts_service._project_tts_engine(project), "qwen3_tts")
+        self.assertEqual(voice.engine, "qwen3_tts")
 
     def test_qwen_configuration_accepts_local_base_model(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -45,22 +44,11 @@ class TtsEngineTests(unittest.TestCase):
                 qwen_tts_python=python_path,
                 qwen_tts_model_dir=model_dir,
             )
-            project = Project(
-                id="p1",
-                name="Qwen",
-                reference_audio_path=str(reference_audio),
-                config_json='{"tts_engine": "qwen3_tts"}',
-            )
-            segment = Segment(
-                id="p1_0001",
-                project_id="p1",
-                segment_id="0001",
-                segment_index=1,
-                text="测试",
-            )
+            voice = TTSInput("p1", reference_audio)
+            segment = TTSSegment("0001", "测试")
 
             with patch.object(tts_service, "get_settings", return_value=settings):
-                engine, audio_path = tts_service._validate_configuration(project, [segment])
+                engine, audio_path = tts_service._validate_configuration(voice, [segment])
 
             self.assertEqual(engine, "qwen3_tts")
             self.assertEqual(audio_path, reference_audio.resolve())
@@ -88,21 +76,8 @@ class TtsEngineTests(unittest.TestCase):
                 qwen_tts_language="Chinese",
                 qwen_tts_max_new_tokens=2048,
             )
-            project = Project(
-                id="p1",
-                name="Qwen",
-                config_json=json.dumps(
-                    {"tts_engine": "qwen3_tts", "reference_audio_text": "参考文本"},
-                    ensure_ascii=False,
-                ),
-            )
-            segment = Segment(
-                id="p1_0001",
-                project_id="p1",
-                segment_id="0001",
-                segment_index=1,
-                text="需要合成的文本",
-            )
+            voice = TTSInput("p1", reference_audio, reference_text="参考文本")
+            segment = TTSSegment("0001", "需要合成的文本")
 
             completed = SimpleNamespace(returncode=0, stdout="ok", stderr="")
             with (
@@ -110,7 +85,7 @@ class TtsEngineTests(unittest.TestCase):
                 patch.object(tts_service.subprocess, "run", return_value=completed) as run,
             ):
                 tts_service._run_qwen3_tts_batch(
-                    project,
+                    voice,
                     reference_audio,
                     [segment],
                     audio_dir,
@@ -125,9 +100,9 @@ class TtsEngineTests(unittest.TestCase):
             self.assertEqual(batch[0]["text"], "需要合成的文本")
 
     def test_index_engine_is_preserved(self) -> None:
-        project = Project(id="p1", name="Chinese", config_json='{"tts_engine": "index_tts"}')
+        voice = TTSInput("p1", Path("reference.wav"), engine="index_tts")
 
-        self.assertEqual(tts_service._project_tts_engine(project), "index_tts")
+        self.assertEqual(voice.engine, "index_tts")
 
     def test_cosyvoice_requires_reference_transcript(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -146,25 +121,14 @@ class TtsEngineTests(unittest.TestCase):
                 cosyvoice_python=python_path,
                 cosyvoice_model_dir=model_dir,
             )
-            project = Project(
-                id="p1",
-                name="CosyVoice",
-                reference_audio_path=str(reference_audio),
-                config_json='{"tts_engine": "cosyvoice"}',
-            )
-            segment = Segment(
-                id="p1_0001",
-                project_id="p1",
-                segment_id="0001",
-                segment_index=1,
-                text="测试",
-            )
+            voice = TTSInput("p1", reference_audio, engine="cosyvoice")
+            segment = TTSSegment("0001", "测试")
 
             with (
                 patch.object(tts_service, "get_settings", return_value=settings),
                 self.assertRaisesRegex(ValueError, "requires the reference audio transcript"),
             ):
-                tts_service._validate_configuration(project, [segment])
+                tts_service._validate_configuration(voice, [segment])
 
     def test_cosyvoice_runner_command_contains_zero_shot_settings(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -188,21 +152,11 @@ class TtsEngineTests(unittest.TestCase):
                 cosyvoice_duration_slack_seconds=2.0,
                 cosyvoice_duration_outlier_ratio=1.45,
             )
-            project = Project(
-                id="cosyvoice-project",
-                name="CosyVoice",
-                config_json=json.dumps(
-                    {"reference_audio_text": "参考文本", "cosyvoice_speed": 1.1},
-                    ensure_ascii=False,
-                ),
+            voice = TTSInput(
+                "cosyvoice-task", reference_audio, engine="cosyvoice",
+                reference_text="参考文本", cosyvoice_speed=1.1,
             )
-            segment = Segment(
-                id="cosyvoice-project_0001",
-                project_id="cosyvoice-project",
-                segment_id="0001",
-                segment_index=1,
-                text="需要合成的文本",
-            )
+            segment = TTSSegment("0001", "需要合成的文本")
             completed = SimpleNamespace(returncode=0, stdout="ok", stderr="")
 
             with (
@@ -210,7 +164,7 @@ class TtsEngineTests(unittest.TestCase):
                 patch.object(tts_service.subprocess, "run", return_value=completed) as run,
             ):
                 tts_service._run_cosyvoice_batch(
-                    project, reference_audio, [segment], root / "audio", root / "logs"
+                    voice, reference_audio, [segment], root / "audio", root / "logs"
                 )
 
             command = run.call_args.args[0]

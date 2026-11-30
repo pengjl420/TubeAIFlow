@@ -5,12 +5,13 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
+from uuid import uuid4
 
 from sqlmodel import Session, SQLModel, create_engine
 
 from app.models.narration import Segment
 from app.services.narration import voice_profile_service
-from app.services.projects import project_service
+from app.models.project import Project
 
 
 class VoiceProfileTests(unittest.TestCase):
@@ -24,14 +25,9 @@ class VoiceProfileTests(unittest.TestCase):
         self.voice_settings_patch = patch.object(
             voice_profile_service, "get_settings", return_value=settings
         )
-        self.project_settings_patch = patch.object(
-            project_service, "get_settings", return_value=settings
-        )
         self.voice_settings_patch.start()
-        self.project_settings_patch.start()
 
     def tearDown(self) -> None:
-        self.project_settings_patch.stop()
         self.voice_settings_patch.stop()
         self.engine.dispose()
         self.temp_dir.cleanup()
@@ -47,16 +43,11 @@ class VoiceProfileTests(unittest.TestCase):
                 original_filename="voice.wav",
             )
             self.assertEqual(Path(voice.reference_audio_path).parent.name, "纪录片男声")
-            project = project_service.create_project(session, "人物故事")
-            project = project_service.update_project_settings(
-                session,
-                project,
-                "人物故事",
-                str(self.root / "output"),
-                "story",
-                "",
-                voice_profile_id=voice.id,
+            project = Project(id=uuid4().hex, name="人物故事")
+            project.config_json = json.dumps(
+                voice_profile_service.apply_profile_to_project(session, project, voice.id)
             )
+            session.add(project)
             config = json.loads(project.config_json or "{}")
             self.assertEqual(config["voice_profile_id"], voice.id)
             self.assertEqual(config["reference_audio_text"], "原始参考文字")
@@ -106,16 +97,11 @@ class VoiceProfileTests(unittest.TestCase):
                 original_filename="voice.wav",
             )
             old_path = Path(voice.reference_audio_path)
-            project = project_service.create_project(session, "测试项目")
-            project_service.update_project_settings(
-                session,
-                project,
-                "测试项目",
-                str(self.root / "output"),
-                "story",
-                "",
-                voice_profile_id=voice.id,
+            project = Project(id=uuid4().hex, name="测试项目")
+            project.config_json = json.dumps(
+                voice_profile_service.apply_profile_to_project(session, project, voice.id)
             )
+            session.add(project)
             segment = Segment(
                 id=f"{project.id}_0001",
                 project_id=project.id,
@@ -160,16 +146,11 @@ class VoiceProfileTests(unittest.TestCase):
             serialized = voice_profile_service.serialize_profile(voice)
             self.assertEqual(serialized["cosyvoice_speed"], 1.25)
 
-            project = project_service.create_project(session, "语速测试")
-            project_service.update_project_settings(
-                session,
-                project,
-                "语速测试",
-                str(self.root / "output"),
-                "story",
-                "",
-                voice_profile_id=voice.id,
+            project = Project(id=uuid4().hex, name="语速测试")
+            project.config_json = json.dumps(
+                voice_profile_service.apply_profile_to_project(session, project, voice.id)
             )
+            session.add(project)
 
             config = json.loads(project.config_json or "{}")
             self.assertEqual(config["cosyvoice_speed"], 1.25)
@@ -199,16 +180,11 @@ class VoiceProfileTests(unittest.TestCase):
                 source=io.BytesIO(b"reference-audio"),
                 original_filename="voice.wav",
             )
-            project = project_service.create_project(session, "人物项目")
-            project_service.update_project_settings(
-                session,
-                project,
-                "人物项目",
-                str(self.root / "output"),
-                "story",
-                "",
-                voice_profile_id=voice.id,
+            project = Project(id=uuid4().hex, name="人物项目")
+            project.config_json = json.dumps(
+                voice_profile_service.apply_profile_to_project(session, project, voice.id)
             )
+            session.add(project)
             project.status = "narration_in_progress"
             session.add(project)
             session.commit()

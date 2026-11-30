@@ -129,34 +129,5 @@ def _register_builtin_providers() -> None:
     for provider in providers:
         provider_registry.register(provider)
 
-    llm_providers = (
-        ProviderMetadata(
-            id="llm.deepseek",
-            category=ProviderCategory.LLM,
-            display_name="DeepSeek",
-            model_id="deepseek-v4-flash",
-            local=False,
-            capabilities=frozenset(
-                {ProviderCapability.STRUCTURED_OUTPUT, ProviderCapability.LONG_CONTEXT}
-            ),
-            configuration_fields=("deepseek_base_url", "deepseek_model", "deepseek_api_key"),
-        ),
-    )
-    for provider in llm_providers:
-        provider_registry.register(provider)
-
-    provider_registry.register(
-        ProviderMetadata(
-            id="image.seedream_5_flash",
-            category=ProviderCategory.IMAGE,
-            display_name="Doubao Seedream 5.0 Flash",
-            model_id="doubao-seedream-5-0-flash-260915",
-            model_version="5.0-flash",
-            local=False,
-            capabilities=frozenset(),
-            configuration_fields=("seedream_api_key",),
-        )
-    )
-
 
 _register_builtin_providers()

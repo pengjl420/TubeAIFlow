@@ -1,19 +1,13 @@
 import unittest
-import tempfile
-from pathlib import Path
-from unittest.mock import Mock
 
 from app.providers import (
     ProviderCapability,
     ProviderCategory,
-    ImageProviderRuntime,
-    ImageBatchRequest,
     ProviderBillingMode,
     TTSProviderRuntime,
     provider_registry,
 )
 from app.services.narration import tts_service  # noqa: F401 - binds executable adapters
-from app.services.image_generation import image_generation_service  # noqa: F401
 
 
 class ProviderRegistryTests(unittest.TestCase):
@@ -47,23 +41,6 @@ class ProviderRegistryTests(unittest.TestCase):
                 TTSProviderRuntime,
             )
 
-    def test_cloud_image_provider_has_executable_runtime_adapter(self) -> None:
-        image_generation_service.bind_builtin_provider_runtimes()
-        providers = provider_registry.list(ProviderCategory.IMAGE)
-        self.assertEqual(
-            [item.id for item in providers],
-            ["image.seedream_5_flash"],
-        )
-        for provider in providers:
-            self.assertIsInstance(
-                provider_registry.runtime(provider.id, ImageProviderRuntime),
-                ImageProviderRuntime,
-            )
-
-        flash = provider_registry.get("image.seedream_5_flash")
-        self.assertEqual(flash.model_id, "doubao-seedream-5-0-flash-260915")
-        self.assertFalse(flash.local)
-
     def test_local_provider_cost_contract_does_not_invent_cloud_cost(self) -> None:
         tts = provider_registry.runtime("tts.cosyvoice", TTSProviderRuntime)
         estimate = tts.estimate_cost(character_count=1234)
@@ -71,26 +48,6 @@ class ProviderRegistryTests(unittest.TestCase):
         self.assertEqual(estimate.billing, ProviderBillingMode.LOCAL)
         self.assertEqual(estimate.estimated_usd, 0)
         self.assertEqual(estimate.usage, {"characters": 1234})
-
-    def test_image_provider_uses_external_billing_contract(self) -> None:
-        runtime = ImageProviderRuntime(generate_batch=Mock())
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            request = ImageBatchRequest(
-                project_id="p1",
-                jobs=({}, {}),
-                batch_path=root / "batch.json",
-                result_path=root / "result.json",
-                progress_path=root / "progress.json",
-            )
-
-            health = runtime.health_check(request)
-            estimate = runtime.estimate_cost(request)
-
-        self.assertTrue(health.available)
-        self.assertEqual(estimate.billing, ProviderBillingMode.EXTERNAL)
-        self.assertEqual(estimate.usage, {"images": 2})
-
 
 if __name__ == "__main__":
     unittest.main()

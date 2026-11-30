@@ -4,7 +4,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
-from app.models.project import Project
+from app.providers.tts import TTSInput
 from app.services.narration import tts_service
 
 
@@ -21,7 +21,6 @@ class TtsGpuGuardTests(unittest.TestCase):
         def fake_runner(*_args) -> None:
             events.append(("runner", "qwen3_tts"))
 
-        project = Project(id="gpu-project", name="GPU project")
         with (
             tempfile.TemporaryDirectory() as root,
             patch.object(tts_service.gpu_resource, "exclusive_gpu", new=fake_exclusive),
@@ -30,7 +29,7 @@ class TtsGpuGuardTests(unittest.TestCase):
             directory = Path(root)
             tts_service._run_tts_batch(
                 "qwen3_tts",
-                project,
+                TTSInput("gpu-task", directory / "reference.wav"),
                 directory / "reference.wav",
                 [],
                 directory / "audio",
@@ -40,9 +39,9 @@ class TtsGpuGuardTests(unittest.TestCase):
         self.assertEqual(
             events,
             [
-                ("acquired", "tts:qwen3_tts:project:gpu-project"),
+                ("acquired", "tts:qwen3_tts:task:gpu-task"),
                 ("runner", "qwen3_tts"),
-                ("released", "tts:qwen3_tts:project:gpu-project"),
+                ("released", "tts:qwen3_tts:task:gpu-task"),
             ],
         )
 

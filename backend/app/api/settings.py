@@ -5,7 +5,7 @@ from sqlmodel import Session
 from app.config import Settings
 from app.database import get_session
 from app.services.settings import system_settings_service
-from app.services.projects import native_dialog_service
+from app.infrastructure import native_dialog_service
 
 
 router = APIRouter(tags=["settings"])

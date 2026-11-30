@@ -31,11 +31,6 @@ export interface ComputeInstance {
   is_spot: boolean
 }
 export interface InstancePage { total: number; instances: ComputeInstance[] }
-export interface ConnectionCheck {
-  instance: ComputeInstance
-  worker_ready: boolean
-  management_mode: string
-}
 export interface PowerSchedule {
   id: string
   action: 'start' | 'stop'
@@ -57,13 +52,6 @@ export async function createComputeConnection(input: ConnectionInput): Promise<C
 export async function listComputeInstances(id: string, offset = 0, limit = 20): Promise<InstancePage> {
   return unwrap(await apiClient.get(`${path(id)}/instances`, { ...queryOptions, params: { offset, limit } }))
 }
-export async function bindComputeInstance(id: string, instanceId: string): Promise<ComputeConnection> {
-  return unwrap(await apiClient.put(`${path(id)}/instance`, { instance_id: instanceId }, queryOptions))
-}
-export async function checkComputeConnection(id: string): Promise<ConnectionCheck> {
-  return unwrap(await apiClient.post(`${path(id)}/check`, undefined, queryOptions))
-}
-
 export async function powerComputeInstance(id: string, instanceId: string, action: 'start' | 'stop'): Promise<{ accepted: boolean; expected_state: string }> {
   return unwrap(await apiClient.post(`${path(id)}/${action}`, { instance_id: instanceId }, { timeout: 90000 }))
 }

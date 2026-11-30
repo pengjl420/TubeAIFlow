@@ -794,98 +794,103 @@ def _apply_migrations() -> None:
                 _install_referential_integrity_triggers(connection)
             if version == 28:
                 _migrate_video_plans(connection)
-            if version == 31:
-                from app.models.shot_book import BOOK_TABLES
-
-                for model in BOOK_TABLES:
-                    model.__table__.create(connection, checkfirst=True)
-            if version == 32:
-                from app.models.shot_image import ShotImageConnection, ShotImageJob
-
-                for model in (ShotImageConnection, ShotImageJob):
-                    model.__table__.create(connection, checkfirst=True)
-            if version == 33:
-                columns = connection.exec_driver_sql("PRAGMA table_info(shot_image_connections)").fetchall()
-                if not any(column[1] == "ssh_password_credential_id" for column in columns):
-                    connection.exec_driver_sql(
-                        "ALTER TABLE shot_image_connections ADD COLUMN "
-                        "ssh_password_credential_id VARCHAR NOT NULL DEFAULT ''"
-                    )
-            if version == 34:
-                with connection.begin_nested():
-                    _migrate_shot_references(connection)
-            if version == 35:
-                from app.models.shot_image import ShotImageJob
-
-                with connection.begin_nested():
-                    connection.exec_driver_sql("DROP INDEX IF EXISTS ix_shot_image_job_active_shot")
-                    index = next(index for index in ShotImageJob.__table__.indexes
-                                 if index.name == "ix_shot_image_job_active_shot")
-                    index.create(connection)
-            if version == 36:
-                for table, additions in (
-                    ("shot_image_connections", {"video_workflow_json": ""}),
-                    ("shot_image_jobs", {"media_kind": "image", "video_json": "{}"}),
-                ):
-                    columns = connection.exec_driver_sql(f"PRAGMA table_info({table})").fetchall()
-                    for name, default in additions.items():
-                        if not any(column[1] == name for column in columns):
-                            connection.exec_driver_sql(
-                                f"ALTER TABLE {table} ADD COLUMN {name} VARCHAR NOT NULL DEFAULT '{default}'"
-                            )
-            if version == 38:
-                columns = connection.exec_driver_sql("PRAGMA table_info(shot_image_connections)")
-                if not any(column[1] == "image_workflow_json" for column in columns):
-                    connection.exec_driver_sql(
-                        "ALTER TABLE shot_image_connections ADD COLUMN image_workflow_json VARCHAR NOT NULL DEFAULT ''"
-                    )
-            if version == 39:
-                columns = connection.exec_driver_sql("PRAGMA table_info(shot_media_batches)")
-                if not any(column[1] == "paused" for column in columns):
-                    connection.exec_driver_sql(
-                        "ALTER TABLE shot_media_batches ADD COLUMN paused BOOLEAN NOT NULL DEFAULT 0"
-                    )
-            if version == 37:
-                from app.models.shot_image import ShotMediaBatch
-
-                ShotMediaBatch.__table__.create(connection, checkfirst=True)
-                columns = {column[1] for column in connection.exec_driver_sql(
-                    "PRAGMA table_info(shot_image_jobs)"
-                )}
-                for name, definition in (
-                    ("batch_id", "VARCHAR"),
-                    ("started_at", "FLOAT NOT NULL DEFAULT 0"),
-                    ("finished_at", "FLOAT NOT NULL DEFAULT 0"),
-                ):
-                    if name not in columns:
-                        connection.exec_driver_sql(f"ALTER TABLE shot_image_jobs ADD COLUMN {name} {definition}")
-                connection.exec_driver_sql(
-                    "CREATE INDEX IF NOT EXISTS ix_shot_image_jobs_batch_id ON shot_image_jobs (batch_id)"
-                )
-            if version == 40:
-                from app.models.shot_image import ShotImageJob
-
-                with connection.begin_nested():
-                    connection.exec_driver_sql("DROP INDEX IF EXISTS ix_shot_image_job_remote_port")
-                    index = next(index for index in ShotImageJob.__table__.indexes
-                                 if index.name == "ix_shot_image_job_inflight_port")
-                    index.create(connection, checkfirst=True)
-            if version == 41:
-                from app.models.shot_image import ShotGenerationDefaults
-
-                ShotGenerationDefaults.__table__.create(connection, checkfirst=True)
-                connection.exec_driver_sql(
-                    "INSERT OR IGNORE INTO shot_generation_defaults (id, port) "
-                    "SELECT 1, MIN(port) FROM shot_image_connections HAVING COUNT(*) = 1"
-                )
-            if version == 42:
-                columns = connection.exec_driver_sql("PRAGMA table_info(shot_media_batches)")
-                if not any(column[1] == "narration_id" for column in columns):
-                    connection.exec_driver_sql("ALTER TABLE shot_media_batches ADD COLUMN narration_id VARCHAR")
+            if version >= 31:
+                _apply_shot_migration(connection, version)
             connection.exec_driver_sql(
                 "INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)",
                 (version, utc_now_iso()),
             )
+
+
+def _apply_shot_migration(connection, version: int) -> None:
+    if version == 31:
+        from app.models.shot_book import BOOK_TABLES
+
+        for model in BOOK_TABLES:
+            model.__table__.create(connection, checkfirst=True)
+    if version == 32:
+        from app.models.shot_image import ShotImageConnection, ShotImageJob
+
+        for model in (ShotImageConnection, ShotImageJob):
+            model.__table__.create(connection, checkfirst=True)
+    if version == 33:
+        columns = connection.exec_driver_sql("PRAGMA table_info(shot_image_connections)").fetchall()
+        if not any(column[1] == "ssh_password_credential_id" for column in columns):
+            connection.exec_driver_sql(
+                "ALTER TABLE shot_image_connections ADD COLUMN "
+                "ssh_password_credential_id VARCHAR NOT NULL DEFAULT ''"
+            )
+    if version == 34:
+        with connection.begin_nested():
+            _migrate_shot_references(connection)
+    if version == 35:
+        from app.models.shot_image import ShotImageJob
+
+        with connection.begin_nested():
+            connection.exec_driver_sql("DROP INDEX IF EXISTS ix_shot_image_job_active_shot")
+            index = next(index for index in ShotImageJob.__table__.indexes
+                         if index.name == "ix_shot_image_job_active_shot")
+            index.create(connection)
+    if version == 36:
+        for table, additions in (
+            ("shot_image_connections", {"video_workflow_json": ""}),
+            ("shot_image_jobs", {"media_kind": "image", "video_json": "{}"}),
+        ):
+            columns = connection.exec_driver_sql(f"PRAGMA table_info({table})").fetchall()
+            for name, default in additions.items():
+                if not any(column[1] == name for column in columns):
+                    connection.exec_driver_sql(
+                        f"ALTER TABLE {table} ADD COLUMN {name} VARCHAR NOT NULL DEFAULT '{default}'"
+                    )
+    if version == 38:
+        columns = connection.exec_driver_sql("PRAGMA table_info(shot_image_connections)")
+        if not any(column[1] == "image_workflow_json" for column in columns):
+            connection.exec_driver_sql(
+                "ALTER TABLE shot_image_connections ADD COLUMN image_workflow_json VARCHAR NOT NULL DEFAULT ''"
+            )
+    if version == 39:
+        columns = connection.exec_driver_sql("PRAGMA table_info(shot_media_batches)")
+        if not any(column[1] == "paused" for column in columns):
+            connection.exec_driver_sql(
+                "ALTER TABLE shot_media_batches ADD COLUMN paused BOOLEAN NOT NULL DEFAULT 0"
+            )
+    if version == 37:
+        from app.models.shot_image import ShotMediaBatch
+
+        ShotMediaBatch.__table__.create(connection, checkfirst=True)
+        columns = {column[1] for column in connection.exec_driver_sql(
+            "PRAGMA table_info(shot_image_jobs)"
+        )}
+        for name, definition in (
+            ("batch_id", "VARCHAR"),
+            ("started_at", "FLOAT NOT NULL DEFAULT 0"),
+            ("finished_at", "FLOAT NOT NULL DEFAULT 0"),
+        ):
+            if name not in columns:
+                connection.exec_driver_sql(f"ALTER TABLE shot_image_jobs ADD COLUMN {name} {definition}")
+        connection.exec_driver_sql(
+            "CREATE INDEX IF NOT EXISTS ix_shot_image_jobs_batch_id ON shot_image_jobs (batch_id)"
+        )
+    if version == 40:
+        from app.models.shot_image import ShotImageJob
+
+        with connection.begin_nested():
+            connection.exec_driver_sql("DROP INDEX IF EXISTS ix_shot_image_job_remote_port")
+            index = next(index for index in ShotImageJob.__table__.indexes
+                         if index.name == "ix_shot_image_job_inflight_port")
+            index.create(connection, checkfirst=True)
+    if version == 41:
+        from app.models.shot_image import ShotGenerationDefaults
+
+        ShotGenerationDefaults.__table__.create(connection, checkfirst=True)
+        connection.exec_driver_sql(
+            "INSERT OR IGNORE INTO shot_generation_defaults (id, port) "
+            "SELECT 1, MIN(port) FROM shot_image_connections HAVING COUNT(*) = 1"
+        )
+    if version == 42:
+        columns = connection.exec_driver_sql("PRAGMA table_info(shot_media_batches)")
+        if not any(column[1] == "narration_id" for column in columns):
+            connection.exec_driver_sql("ALTER TABLE shot_media_batches ADD COLUMN narration_id VARCHAR")
 
 
 def _migrate_shot_references(connection) -> None:

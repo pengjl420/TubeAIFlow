@@ -1,5 +1,4 @@
 import { apiClient, unwrap } from './client'
-import type { VoiceLanguage } from './voices'
 
 export type SubtitleMode = 'original' | 'spoken'
 export interface SubtitleFile {
@@ -16,15 +15,6 @@ export async function generateTaskSubtitles(taskId: string, mode: SubtitleMode) 
   return unwrap<SubtitleFile>(await apiClient.post(
     `/tools/voice-generation/tasks/${encodeURIComponent(taskId)}/subtitles`, { mode }, { timeout: 0 },
   ))
-}
-
-export async function testSubtitles(audio: File, text: string, language: VoiceLanguage, mode: SubtitleMode) {
-  const form = new FormData()
-  form.set('audio', audio)
-  form.set('text', text)
-  form.set('language', language)
-  form.set('mode', mode)
-  return unwrap<SubtitleFile>(await apiClient.post('/tools/voice-generation/subtitle-test', form, { timeout: 0 }))
 }
 
 export function downloadSubtitles(file: SubtitleFile) {

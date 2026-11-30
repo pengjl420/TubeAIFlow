@@ -95,12 +95,6 @@ def get_ffmpeg_status() -> dict:
     return get_status()
 
 
-def get_premiere_status() -> dict:
-    from app.services.projects.prproj_export_service import get_premiere_status as get_status
-
-    return get_status()
-
-
 def install_ffmpeg(session: Session) -> dict:
     from app.services.settings.ffmpeg_installer_service import install_ffmpeg as install
 

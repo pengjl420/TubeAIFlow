@@ -22,8 +22,6 @@ from app.shared.time import elapsed_seconds, utc_now_iso
 
 
 logger = logging.getLogger(__name__)
-_worker_thread: threading.Thread | None = None
-_worker_lock = threading.Lock()
 _queue_state_lock = threading.Lock()
 _wake_event = threading.Event()
 _INVALID_FILENAME = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
@@ -383,32 +381,31 @@ def process_next_task() -> bool:
 
 
 def wake_worker() -> None:
-    global _worker_thread
-    with _worker_lock:
-        if not _worker_thread or not _worker_thread.is_alive():
-            _worker_thread = threading.Thread(
-                target=_worker_loop, name="voice-generation-worker", daemon=True
-            )
-            _worker_thread.start()
     _wake_event.set()
 
 
-def recover_and_start_worker() -> None:
+def start_worker() -> tuple[threading.Event, threading.Thread]:
     with Session(engine) as session:
         recover_interrupted_tasks(session)
+    stop = threading.Event()
+    worker = threading.Thread(
+        target=_worker_loop, args=(stop,), name="voice-generation-worker", daemon=True
+    )
     wake_worker()
+    worker.start()
+    return stop, worker
 
 
 def _runtime_id(task_id: str) -> str:
     return f"voice-generation-{task_id}"
 
 
-def _worker_loop() -> None:
-    while True:
+def _worker_loop(stop: threading.Event) -> None:
+    while not stop.is_set():
         _wake_event.wait(timeout=2)
         _wake_event.clear()
         try:
-            while process_next_task():
+            while not stop.is_set() and process_next_task():
                 pass
         except Exception:
             logger.exception("Voice generation queue failed; it will retry")

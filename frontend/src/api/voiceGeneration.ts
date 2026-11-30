@@ -36,16 +36,6 @@ export interface VoiceGenerationSegment {
   audio_url: string | null
 }
 
-export interface VoiceGenerationInput {
-  voice_profile_id: string
-  text: string
-  output_filename: string
-}
-
-export async function createVoiceGenerationTask(input: VoiceGenerationInput) {
-  return unwrap<VoiceGenerationTask>(await apiClient.post('/tools/voice-generation/tasks', input))
-}
-
 export async function listVoiceGenerationTasks(limit = 100) {
   return unwrap<VoiceGenerationTask[]>(
     await apiClient.get('/tools/voice-generation/tasks', { params: { limit } }),

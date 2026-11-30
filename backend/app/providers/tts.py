@@ -5,15 +5,29 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from app.config import Settings
-from app.models.narration import Segment
-from app.models.project import Project
 from app.providers.runtime import ProviderRuntime
 from app.providers.types import ProviderBillingMode, ProviderCostEstimate, ProviderHealth
 
 
+@dataclass(frozen=True, slots=True)
+class TTSInput:
+    task_id: str
+    reference_audio_path: Path
+    engine: str = "qwen3_tts"
+    language: str = "zh-CN"
+    reference_text: str = ""
+    cosyvoice_speed: float = 1.0
+
+
+@dataclass(frozen=True, slots=True)
+class TTSSegment:
+    segment_id: str
+    text: str
+
+
 RequiredPaths = Callable[[Settings], dict[str, Path | None]]
-ValidateAssets = Callable[[Settings, Project], None]
-SynthesizeBatch = Callable[[Project, Path, list[Segment], Path, Path], None]
+ValidateAssets = Callable[[Settings, TTSInput], None]
+SynthesizeBatch = Callable[[TTSInput, Path, list[TTSSegment], Path, Path], None]
 
 
 @dataclass(frozen=True, slots=True)
@@ -29,9 +43,9 @@ class TTSProviderRuntime(ProviderRuntime):
     validate_assets: ValidateAssets
     synthesize_batch: SynthesizeBatch
 
-    def health_check(self, settings: Settings, project: Project) -> ProviderHealth:
+    def health_check(self, settings: Settings, voice: TTSInput) -> ProviderHealth:
         try:
-            self.validate_assets(settings, project)
+            self.validate_assets(settings, voice)
         except (OSError, RuntimeError, ValueError) as exc:
             return ProviderHealth(available=False, error=str(exc))
         return ProviderHealth(available=True)

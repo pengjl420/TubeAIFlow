@@ -1,13 +1,11 @@
 from pathlib import Path
-from tempfile import TemporaryDirectory
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
+from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import FileResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel
 from sqlmodel import Session
 
 from app.database import get_session
-from app.infrastructure.ffmpeg import run_ffmpeg
 from app.models.voice_generation import VoiceGenerationTask
 from app.services.narration import forced_subtitles, voice_generation_queue
 
@@ -15,68 +13,8 @@ from app.services.narration import forced_subtitles, voice_generation_queue
 router = APIRouter(prefix="/tools/voice-generation", tags=["voice-generation"])
 
 
-class VoiceGenerationRequest(BaseModel):
-    voice_profile_id: str = Field(min_length=1)
-    text: str = Field(min_length=1, max_length=50000)
-    output_filename: str = Field(min_length=1, max_length=200)
-
-
 class SubtitleRequest(BaseModel):
     mode: forced_subtitles.SubtitleMode
-
-
-@router.post("/subtitle-test")
-def test_subtitles(
-    audio: UploadFile = File(...),
-    text: str = Form(..., min_length=1, max_length=50000),
-    mode: forced_subtitles.SubtitleMode = Form(...),
-    language: str = Form(...),
-) -> dict:
-    if language not in forced_subtitles.LANGUAGES:
-        raise HTTPException(status_code=422, detail="请选择普通话、英语或粤语")
-    if audio.size is not None and audio.size > 100 * 1024 * 1024:
-        raise HTTPException(status_code=413, detail="测试音频不能超过 100 MB")
-    try:
-        with forced_subtitles.alignment_slot(), TemporaryDirectory(prefix="tubeaifolw-subtitles-") as folder:
-            input_path = Path(folder) / "input.audio"
-            wav_path = Path(folder) / "audio.wav"
-            with input_path.open("wb") as target:
-                while chunk := audio.file.read(1024 * 1024):
-                    target.write(chunk)
-            try:
-                run_ffmpeg([
-                    "-nostdin", "-v", "error", "-y", "-protocol_whitelist", "file",
-                    "-i", str(input_path),
-                    "-map", "0:a:0", "-t", str(forced_subtitles.MAX_AUDIO_SECONDS + 1),
-                    "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", str(wav_path),
-                ])
-            except RuntimeError as exc:
-                raise ValueError("无法解码测试音频，请确认 FFmpeg 可用且音频文件可播放") from exc
-            content = forced_subtitles.generate_srt(
-                [(wav_path, text)], mode, forced_subtitles.LANGUAGES[language]
-            )
-    except forced_subtitles.AlignmentBusy as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
-    except (OSError, RuntimeError, ValueError) as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    filename = f"{Path(audio.filename or 'subtitles').stem}.{mode}.srt"
-    return {"success": True, "data": {"filename": filename, "content": content}}
-
-
-@router.post("/tasks")
-def create_task(payload: VoiceGenerationRequest, session: Session = Depends(get_session)) -> dict:
-    try:
-        task = voice_generation_queue.enqueue(
-            session,
-            voice_profile_id=payload.voice_profile_id,
-            text=payload.text,
-            output_filename=payload.output_filename,
-        )
-        data = voice_generation_queue.serialize_task(session, task)
-        voice_generation_queue.wake_worker()
-        return {"success": True, "data": data}
-    except (OSError, RuntimeError, ValueError) as exc:
-        raise HTTPException(status_code=400, detail={"success": False, "error": str(exc)}) from exc
 
 
 @router.get("/tasks")

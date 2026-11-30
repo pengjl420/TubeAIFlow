@@ -10,7 +10,6 @@ const mainContent = ref<HTMLElement>()
 const navigation = [
   { label: '独立工具', items: [
     { to: '/voice-generation', label: '配音生成', icon: Mic2 },
-    { to: '/subtitle-test', label: '字幕对齐测试', icon: FileText },
     { to: '/shot-books', label: '分镜管理', icon: Clapperboard },
   ] },
   { label: '资源与系统', items: [

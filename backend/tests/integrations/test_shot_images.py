@@ -18,7 +18,9 @@ from sqlalchemy import event
 from sqlmodel import Session, create_engine
 
 from app import database
-from app.api import shot_books, shot_images
+from app.api import shot_books, shot_connections, shot_images, shot_media_batches
+from app.services import shot_media_delivery as delivery
+from app.services import shot_workflows
 from app.database import get_session
 from app.infrastructure import ffmpeg
 from app.integrations import comfyui, ssh_password, ssh_tunnel
@@ -51,6 +53,7 @@ def setup(tmp_path, monkeypatch):
 
     secrets = {}
     monkeypatch.setattr(shot_images, "get_settings", lambda: SimpleNamespace(workspace_dir=tmp_path))
+    monkeypatch.setattr(shot_media_batches, "get_settings", lambda: SimpleNamespace(workspace_dir=tmp_path))
     monkeypatch.setattr(shot_books, "get_settings", lambda: SimpleNamespace(workspace_dir=tmp_path))
     monkeypatch.setattr(queue.credential_store, "store_secret", secrets.__setitem__)
     monkeypatch.setattr(queue.credential_store, "load_secret", lambda key: secrets.get(key, ""))
@@ -207,12 +210,12 @@ def test_terminate_and_delete_book_signals_running_merge(setup, monkeypatch, tmp
         book_url = "/api/shot-books/book"
         assert api.delete(book_url).json()["code"] == "SHOT_DELETE_REQUIRES_TERMINATION"
         assert api.delete(book_url, params={"terminate_tasks": True}).json()["data"] == {"unconfirmed_remote": 0}
-        queue.process_runner.check_cancelled(process_id)
+        delivery.process_runner.check_cancelled(process_id)
         pytest.fail("Merge did not receive the cancellation signal")
 
-    monkeypatch.setattr(queue, "_merge_clips", merge)
+    monkeypatch.setattr(delivery, "_merge_clips", merge)
     with Session(engine) as session:
-        assert queue._process_merge(session)
+        assert delivery._process_merge(session)
         assert session.get(ShotBook, "book") is None
         assert session.get(ShotMediaBatch, "batch") is None
         assert session.get(ShotImageJob, "video") is None
@@ -322,7 +325,7 @@ def image_workflow_spec(reference_count=0):
     for node in nodes:
         workflow[node] = {"class_type": "LoadImage", "inputs": {"image": "default.png"}}
         workflow["9"]["inputs"][f"reference_{node}"] = [node, 0]
-    return shot_images.SavedImageWorkflow(
+    return shot_workflows.SavedImageWorkflow(
         workflow=json.dumps(workflow), remote_path="selected.api.json",
         positive_node="1", output_node="9", reference_nodes=nodes,
     )
@@ -797,7 +800,8 @@ def test_select_remote_image_workflow_and_snapshot_for_new_jobs(setup, monkeypat
     assert response.status_code == 200
     saved = response.json()["data"]
     assert saved == {"image_workflow_path": path, "image_output_node": "5",
-                     "image_positive_node": "1", "image_negative_node": "2", "image_reference_nodes": []}
+                     "image_positive_node": "1", "image_negative_node": "2",
+                     "image_reference_nodes": [], "image_sampling": None}
     public = api.get("/api/shot-image-connections").json()["data"][0]
     assert {key: public[key] for key in saved} == saved
     assert "image_workflow_json" not in public
@@ -819,7 +823,7 @@ def test_select_remote_image_workflow_and_snapshot_for_new_jobs(setup, monkeypat
 def test_flux3_template_submits_only_mapped_reference_inputs(count):
     path = Path(__file__).resolve().parents[3] / "examples" / "image_flux3_klein_base_1280x720_api.json"
     raw = path.read_text(encoding="utf-8")
-    output, = shot_images._workflow_node_choices(json.loads(raw), image=True)
+    output, = shot_connections._workflow_node_choices(json.loads(raw), image=True)
     assert (output["id"], output["suggested_prompt"], output["suggested_negative"]) == ("9", "18:17", "18:5")
     nodes = [str(index) for index in range(101, 105)]
     assert [item["id"] for item in output["inputs"]] == nodes
@@ -827,11 +831,11 @@ def test_flux3_template_submits_only_mapped_reference_inputs(count):
         {"display_name": f"Asset {index}", "variant_key": "main", "usage_note": "Match the subject"}
         for index in range(count)
     ]
-    request = shot_images.ImageRequest(
+    request = shot_workflows.ImageRequest(
         port=8189, request_id=uuid4(), workflow=raw, positive_node="18:17", negative_node="18:5",
         output_node="9", reference_nodes=nodes, use_saved_workflow=True,
     )
-    compiled, _, _ = shot_images.compile_workflow(
+    compiled, _, _ = shot_workflows.compile_workflow(
         request, SimpleNamespace(style_prompt="", style_negative_prompt=""),
         shot_images.ShotFields(visual_description="Shot", image_prompt="Lighthouse", negative_prompt="Blur"),
         "job", references,
@@ -852,7 +856,7 @@ FLUX_PRODUCTION_PATH = Path(__file__).resolve().parents[3] / "examples" / "flux3
 
 def test_saved_flux_sampling_defaults_and_overrides_reach_comfyui(setup, monkeypatch):
     _, engine = setup
-    spec = shot_images.SavedImageWorkflow(
+    spec = shot_workflows.SavedImageWorkflow(
         workflow=FLUX_PRODUCTION_PATH.read_text(encoding="utf-8"),
         remote_path=FLUX_PRODUCTION_PATH.name, positive_node="4", negative_node="5", output_node="9",
     )
@@ -862,19 +866,19 @@ def test_saved_flux_sampling_defaults_and_overrides_reach_comfyui(setup, monkeyp
         )
         session.add(connection)
         session.commit()
-        assert shot_images._public_image_workflow(connection)["image_sampling"] == {"cfg": 1.0, "steps": 8}
+        assert shot_connections._public_image_workflow(connection)["image_sampling"] == {"cfg": 1.0, "steps": 8}
 
         monkeypatch.setattr(queue.credential_store, "load_secret", lambda _: TOKEN)
-        request = shot_images.ImageRequest(port=8189, request_id=uuid4(), use_saved_workflow=True)
+        request = shot_workflows.ImageRequest(port=8189, request_id=uuid4(), use_saved_workflow=True)
         result = shot_images.enqueue_shot("book", "s1", request, session)["data"]
         job = session.get(ShotImageJob, result["id"])
 
-        saved = shot_images.save_image_sampling(8189, shot_images.ImageSampling(cfg=1.5, steps=12), session)
+        saved = shot_connections.save_image_sampling(8189, shot_workflows.ImageSampling(cfg=1.5, steps=12), session)
         assert saved["data"]["image_sampling"] == {"cfg": 1.5, "steps": 12}
         assert json.loads(job.workflow_json)["7"]["inputs"]["steps"] == 8
 
-        resolved = shot_images._resolve_image_workflow(request, connection)
-        new_graph, _, _ = shot_images.compile_workflow(
+        resolved = shot_workflows._resolve_image_workflow(request, connection)
+        new_graph, _, _ = shot_workflows.compile_workflow(
             resolved, session.get(ShotBook, "book"), session.get(BookShot, ("book", "s1")), "new-job", [],
         )
         sampler = json.loads(new_graph)["7"]["inputs"]
@@ -901,14 +905,14 @@ def test_flux_production_compiles_reference_slots_and_sampling_defaults(count, m
         assert bits == 63
         return 2**62
 
-    monkeypatch.setattr(shot_images.secrets, "randbits", seed)
+    monkeypatch.setattr(shot_workflows.secrets, "randbits", seed)
     raw = FLUX_PRODUCTION_PATH.read_text(encoding="utf-8")
-    payload = shot_images.ImageRequest(port=8189, request_id=uuid4(), workflow=raw)
+    payload = shot_workflows.ImageRequest(port=8189, request_id=uuid4(), workflow=raw)
     references = [
         {"display_name": f"Asset {index}", "variant_key": "main", "usage_note": "Match subject"}
         for index in range(count)
     ]
-    compiled, output, template_hash = shot_images.compile_workflow(
+    compiled, output, template_hash = shot_workflows.compile_workflow(
         payload, SimpleNamespace(style_prompt="Film grain", style_negative_prompt=""),
         shot_images.ShotFields(visual_description="Shot", image_prompt="Lighthouse",
                                negative_prompt="Blur" if count else ""),
@@ -1011,9 +1015,9 @@ def test_media_batch_waits_for_every_image_and_preserves_order_through_merge(set
         session.add(BookAsset(book_id="book", asset_id="ref", entity_id="tower", asset_type="object",
                               display_name="Tower", variant_key="default", reference_mode="generate"))
         session.add(BookShotAsset(book_id="book", shot_id="s1", asset_id="ref", ref_order=1, usage_note="Background"))
-        spec = shot_images.VideoWorkflow(workflow=json.dumps(workflow), input_node="1",
+        spec = shot_workflows.VideoWorkflow(workflow=json.dumps(workflow), input_node="1",
                                          positive_node="2", output_node="3")
-        image = shot_images.SavedImageWorkflow(
+        image = shot_workflows.SavedImageWorkflow(
             workflow=json.dumps({
                 "1": {"class_type": "LoadImage", "inputs": {"image": "placeholder.png"}},
                 "2": {"class_type": "CLIPTextEncode", "inputs": {"text": "placeholder"}},
@@ -1106,15 +1110,15 @@ def test_media_batch_waits_for_every_image_and_preserves_order_through_merge(set
     assert calls == [("ref", "reference"), ("s2", "image"), ("s1", "image"), ("s2", "video"), ("s1", "video")]
     assert api.post(f"{batch_url}/pause").json()["data"]["status"] == "merge_pending"
     with Session(engine) as session:
-        assert not queue._process_merge(session)
+        assert not delivery._process_merge(session)
     assert api.post(f"{batch_url}/resume").status_code == 200
 
     def failed_merge(_paths, _output, _process_id, **_timing):
         raise RuntimeError("test merge error")
 
-    monkeypatch.setattr(queue, "_merge_clips", failed_merge)
+    monkeypatch.setattr(delivery, "_merge_clips", failed_merge)
     with Session(engine) as session:
-        assert queue._process_merge(session)
+        assert delivery._process_merge(session)
     assert api.get(f"{url}/{batch_id}").json()["data"]["status"] == "merge_failed"
     assert api.post(f"{url}/{batch_id}/merge").status_code == 200
 
@@ -1126,23 +1130,23 @@ def test_media_batch_waits_for_every_image_and_preserves_order_through_merge(set
         output.write_bytes(b"merged mp4")
         return 2000
 
-    monkeypatch.setattr(queue, "_merge_clips", merge)
+    monkeypatch.setattr(delivery, "_merge_clips", merge)
     with Session(engine) as session:
-        assert queue._process_merge(session)
+        assert delivery._process_merge(session)
     details = api.get(f"{url}/{batch_id}").json()["data"]
     assert details["status"] == "succeeded" and details["duration_ms"] == 2000
     assert api.post(f"{batch_url}/pause").status_code == 409
     assert details["elapsed_ms"] >= details["merge_elapsed_ms"] >= 0
     assert all(item[kind]["elapsed_ms"] >= 0 for item in details["items"] for kind in ("image", "video"))
     assert api.get(f"{url}/{batch_id}/video").content == b"merged mp4"
-    monkeypatch.setattr(queue, "narration_duration", lambda _: 2000)
+    monkeypatch.setattr(delivery, "narration_duration", lambda _: 2000)
     audio = api.post(f"{url}/narration", params={"batch_id": batch_id},
                      files={"file": ("voice.wav", b"complete narration", "audio/wav")})
     assert audio.status_code == 201
     remerge = api.post(f"{batch_url}/merge", json={"narration_id": audio.json()["data"]["id"]})
     assert remerge.status_code == 200 and remerge.json()["data"]["has_narration"]
     with Session(engine) as session:
-        assert queue._process_merge(session)
+        assert delivery._process_merge(session)
     assert api.get(f"{batch_url}/video").content == b"merged mp4"
 
 
@@ -1150,12 +1154,12 @@ def test_merge_timing_quantizes_boundaries_and_rejects_discontinuous_narration()
     items = [{"shot_id": "a", "start_ms": 0, "end_ms": 1017},
              {"shot_id": "b", "start_ms": 1017, "end_ms": 2034},
              {"shot_id": "c", "start_ms": 2034, "end_ms": 3051}]
-    assert queue.merge_timing(items, 3251) == ([31, 30, 31], 6)
-    assert queue.merge_timing(items[::2]) == ([31, 30], 0)
+    assert delivery.merge_timing(items, 3251) == ([31, 30, 31], 6)
+    assert delivery.merge_timing(items[::2]) == ([31, 30], 0)
     with pytest.raises(ValueError, match="时间轴"):
-        queue.merge_timing(items[::2], 3251)
+        delivery.merge_timing(items[::2], 3251)
     with pytest.raises(ValueError, match="差异过大"):
-        queue.merge_timing(items, 4100)
+        delivery.merge_timing(items, 4100)
 
 
 def test_merge_clips_preserves_frame_boundaries_and_full_narration(tmp_path, monkeypatch):
@@ -1169,22 +1173,22 @@ def test_merge_clips_preserves_frame_boundaries_and_full_narration(tmp_path, mon
     ffmpeg.run_ffmpeg(["-f", "lavfi", "-i", "sine=frequency=440:duration=2.117", str(narration)])
     items = [{"shot_id": "a", "start_ms": 0, "end_ms": 1017},
              {"shot_id": "b", "start_ms": 1017, "end_ms": 2034}]
-    monkeypatch.setattr(queue.process_runner, "check_cancelled", lambda _: None)
+    monkeypatch.setattr(delivery.process_runner, "check_cancelled", lambda _: None)
     silent = tmp_path / "silent.mp4"
-    assert queue._merge_clips(paths, silent, "test", items=items) == 2033
+    assert delivery._merge_clips(paths, silent, "test", items=items) == 2033
     assert ffmpeg.probe_media(silent)["frame_count"] == 61
     output = tmp_path / "video.mp4"
-    assert queue._merge_clips(paths, output, "test", items=items, narration=narration) == 2133
+    assert delivery._merge_clips(paths, output, "test", items=items, narration=narration) == 2133
     media = ffmpeg.probe_media(output)
     assert media["frame_count"] == 64
     assert abs(media["audio_duration_ms"] - 2117) <= 2
     padded = [{**items[0], "end_ms": 2333}]
     padded_output = tmp_path / "padded.mp4"
-    assert queue._merge_clips(paths[:1], padded_output, "test", items=padded) == 2333
+    assert delivery._merge_clips(paths[:1], padded_output, "test", items=padded) == 2333
     assert ffmpeg.probe_media(padded_output)["frame_count"] == 70
     short = [{**items[0], "end_ms": 2367}]
     with pytest.raises(ValueError, match="镜头 a 的归档视频偏短"):
-        queue._merge_clips(paths[:1], output, "test", items=short)
+        delivery._merge_clips(paths[:1], output, "test", items=short)
     assert ffmpeg.probe_media(output)["frame_count"] == 64
 
 

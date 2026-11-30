@@ -1,0 +1,250 @@
+import json
+import time
+from pathlib import Path
+from uuid import UUID, uuid4
+
+from fastapi import APIRouter, Depends, HTTPException, UploadFile
+from fastapi.responses import FileResponse
+from pydantic import BaseModel, Field
+from sqlalchemy import update
+from sqlalchemy.exc import IntegrityError
+from sqlmodel import Session, select
+
+from app.config import get_settings
+from app.database import get_session
+from app.infrastructure.atomic_files import atomic_output_path
+from app.models.shot_book import BookShot, ShotBook
+from app.models.shot_image import (
+    ACTIVE_ASSET_STATUSES, ShotImageJob, ShotMediaBatch,
+)
+from app.services import shot_image_queue, shot_media_delivery
+
+from app.api.shot_connections import generation_connection
+from app.api.shot_images import enqueue
+from app.services.shot_workflows import ImageRequest
+
+router = APIRouter(tags=["shot-media-batches"])
+BATCHES = "/shot-books/{book_id}/media-batches"
+
+class MediaBatchRequest(ImageRequest):
+    shot_ids: list[str] | None = Field(default=None, min_length=1)
+    narration_id: UUID | None = None
+
+
+class MediaMergeRequest(BaseModel):
+    narration_id: UUID | None = None
+    use_latest_videos: bool = False
+
+
+def _batch_summary(batch: ShotMediaBatch) -> dict:
+    return {"id": batch.id, "port": batch.port, "status": batch.status, "error": batch.error,
+            "paused": batch.paused,
+            "created_at": batch.created_at, "elapsed_ms": shot_image_queue.elapsed_ms(
+                batch.created_at, batch.finished_at),
+            "merge_elapsed_ms": shot_image_queue.elapsed_ms(batch.merge_started_at, batch.finished_at),
+            "duration_ms": batch.duration_ms, "has_narration": bool(batch.narration_id)}
+
+
+def _require_batch(session: Session, book_id: str, batch_id: str) -> ShotMediaBatch:
+    batch = session.get(ShotMediaBatch, batch_id)
+    if batch is None or batch.book_id != book_id:
+        raise HTTPException(404, "批量任务不存在。")
+    return batch
+
+
+@router.post(BATCHES + "/narration", status_code=201)
+def upload_batch_narration(book_id: str, file: UploadFile, batch_id: str | None = None,
+                           session: Session = Depends(get_session)):
+    if session.get(ShotBook, book_id) is None:
+        raise HTTPException(404, "视频不存在。")
+    workspace = (Path(_require_batch(session, book_id, batch_id).workspace) if batch_id else
+                 get_settings().workspace_dir.resolve())
+    narration_id = uuid4().hex
+    path = shot_media_delivery.narration_path(workspace, book_id, narration_id)
+    try:
+        with atomic_output_path(path) as temporary:
+            size = 0
+            with temporary.open("wb") as stream:
+                while chunk := file.file.read(1024 * 1024):
+                    size += len(chunk)
+                    if size > 1024 ** 3:
+                        raise HTTPException(413, "完整配音文件不能超过 1 GB。")
+                    stream.write(chunk)
+            duration = shot_media_delivery.narration_duration(temporary)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(422, "无法读取配音，请检查音频文件及本地 ffprobe 配置。") from exc
+    except OSError as exc:
+        raise HTTPException(500, "无法保存配音，请检查工作目录。") from exc
+    return {"success": True, "data": {"id": narration_id, "duration_ms": duration}}
+
+
+def _validate_batch_timing(session: Session, batch: ShotMediaBatch, items: list[dict]) -> None:
+    try:
+        audio_ms = None
+        if batch.narration_id:
+            all_shots = set(session.exec(select(BookShot.shot_id).where(BookShot.book_id == batch.book_id)))
+            if all_shots != {item["shot_id"] for item in items}:
+                raise ValueError("完整配音只能用于包含文档全部镜头的批次。")
+            audio_ms = shot_media_delivery.narration_duration(
+                shot_media_delivery.narration_path(Path(batch.workspace), batch.book_id, batch.narration_id)
+            )
+        shot_media_delivery.merge_timing(items, audio_ms)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(422, "无法读取配音，请检查音频文件及本地 ffprobe 配置。") from exc
+
+
+@router.post(BATCHES, status_code=202)
+def create_media_batch(book_id: str, payload: MediaBatchRequest, session: Session = Depends(get_session)):
+    batch_id = payload.request_id.hex
+    existing = session.get(ShotMediaBatch, batch_id)
+    if existing is not None:
+        return {"success": True, "data": _batch_summary(_require_batch(session, book_id, batch_id))}
+    if session.get(ShotBook, book_id) is None:
+        raise HTTPException(404, "视频不存在。")
+    connection = generation_connection(session, payload.port)
+    if not connection.video_workflow_json:
+        raise HTTPException(422, "请先为云端连接保存图生视频工作流。")
+    query = select(BookShot).where(BookShot.book_id == book_id).order_by(BookShot.shot_order)
+    wanted = set(payload.shot_ids or [])
+    shots = [shot for shot in session.exec(query) if not wanted or shot.shot_id in wanted]
+    if not shots or (wanted and len(wanted) != len(shots)):
+        raise HTTPException(422, "批量范围内没有可用镜头，或包含不存在的镜头。")
+    missing = [shot.shot_id for shot in shots if not shot.image_prompt.strip() or not shot.motion_prompt.strip()]
+    if missing:
+        raise HTTPException(422, "请先补齐图片和视频提示词：" + "、".join(missing[:10])
+                            + (f" 等 {len(missing)} 镜" if len(missing) > 10 else ""))
+    batch = ShotMediaBatch(id=batch_id, book_id=book_id, port=connection.port,
+                           workspace=str(get_settings().workspace_dir.resolve()), created_at=time.time(),
+                           narration_id=payload.narration_id.hex if payload.narration_id else None)
+    items = [{"shot_id": shot.shot_id, "start_ms": shot.start_ms, "end_ms": shot.end_ms} for shot in shots]
+    _validate_batch_timing(session, batch, items)
+    try:
+        session.add(batch)
+        session.flush()
+        if session.exec(select(ShotImageJob.id).where(
+            ShotImageJob.status.in_((*ACTIVE_ASSET_STATUSES, "waiting_references")),
+            (ShotImageJob.port == batch.port) | (ShotImageJob.book_id == book_id),
+        )).first():
+            raise HTTPException(409, "请先完成或处理此视频和云端连接上的现有生成任务。")
+        for shot, item in zip(shots, items, strict=True):
+            image_payload = payload.model_copy(update={
+                "port": connection.port, "generate_video": True, "request_id": uuid4(),
+            })
+            try:
+                image_id = enqueue(book_id, "shots", shot.shot_id, image_payload, session, batch=batch)["data"]["id"]
+            except HTTPException as exc:
+                raise HTTPException(exc.status_code, f"{shot.shot_id} · {exc.detail}") from exc
+            image = session.get(ShotImageJob, image_id)
+            item.update(image_id=image_id, video_id=json.loads(image.video_json)["id"])
+        batch.items_json = json.dumps(items, ensure_ascii=False)
+        session.commit()
+    except IntegrityError as exc:
+        session.rollback()
+        if session.get(ShotMediaBatch, batch_id) is not None:
+            return {"success": True, "data": _batch_summary(_require_batch(session, book_id, batch_id))}
+        raise HTTPException(409, "此视频或云端连接已有批量任务。") from exc
+    except HTTPException:
+        session.rollback()
+        raise
+    return {"success": True, "data": _batch_summary(batch)}
+
+
+@router.get(BATCHES)
+def list_media_batches(book_id: str, session: Session = Depends(get_session)):
+    batches = session.exec(select(ShotMediaBatch).where(ShotMediaBatch.book_id == book_id)
+                           .order_by(ShotMediaBatch.created_at.desc()))
+    return {"success": True, "data": [_batch_summary(batch) for batch in batches]}
+
+
+@router.get(BATCHES + "/{batch_id}")
+def get_media_batch(book_id: str, batch_id: str, session: Session = Depends(get_session)):
+    batch = _require_batch(session, book_id, batch_id)
+    jobs = {row.id: row for row in session.exec(select(
+        ShotImageJob.id, ShotImageJob.status, ShotImageJob.error, ShotImageJob.started_at, ShotImageJob.finished_at,
+    ).where(ShotImageJob.batch_id == batch.id))}
+    items = []
+    for item in json.loads(batch.items_json):
+        shot = {"shot_id": item["shot_id"]}
+        for kind in ("image", "video"):
+            job = jobs.get(item[f"{kind}_id"])
+            shot[kind] = None if job is None else {
+                "status": job.status, "error": job.error,
+                "elapsed_ms": shot_image_queue.elapsed_ms(job.started_at, job.finished_at),
+            }
+        items.append(shot)
+    return {"success": True, "data": {**_batch_summary(batch), "items": items}}
+
+
+@router.post(BATCHES + "/{batch_id}/pause")
+def pause_media_batch(book_id: str, batch_id: str, session: Session = Depends(get_session)):
+    return _set_media_batch_paused(book_id, batch_id, True, session)
+
+
+@router.post(BATCHES + "/{batch_id}/resume")
+def resume_media_batch(book_id: str, batch_id: str, session: Session = Depends(get_session)):
+    return _set_media_batch_paused(book_id, batch_id, False, session)
+
+
+def _set_media_batch_paused(book_id: str, batch_id: str, paused: bool, session: Session):
+    batch = _require_batch(session, book_id, batch_id)
+    result = session.exec(update(ShotMediaBatch).where(
+        ShotMediaBatch.id == batch.id, ShotMediaBatch.status.in_(("images", "videos", "merge_pending")),
+    ).values(paused=paused))
+    if not result.rowcount:
+        session.rollback()
+        raise HTTPException(409, "当前阶段无法暂停或继续。")
+    session.commit()
+    return {"success": True, "data": _batch_summary(batch)}
+
+
+@router.post(BATCHES + "/{batch_id}/merge")
+def retry_media_merge(book_id: str, batch_id: str, payload: MediaMergeRequest | None = None,
+                      session: Session = Depends(get_session)):
+    session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+    batch = _require_batch(session, book_id, batch_id)
+    try:
+        if batch.status not in ("succeeded", "merge_failed"):
+            raise HTTPException(409, "当前任务无法重新合并。")
+        items = shot_media_delivery.batch_timing(session, book_id, json.loads(batch.items_json))
+        if payload and payload.narration_id:
+            batch.narration_id = payload.narration_id.hex
+        _validate_batch_timing(session, batch, items)
+        if payload and payload.use_latest_videos:
+            for item in items:
+                candidates = session.exec(select(ShotImageJob).where(
+                    ShotImageJob.book_id == book_id, ShotImageJob.shot_id == item["shot_id"],
+                    ShotImageJob.media_kind == "video", ShotImageJob.status == "succeeded",
+                ).order_by(ShotImageJob.finished_at.desc(), ShotImageJob.created_at.desc(), ShotImageJob.id.desc()))
+                latest = next((job for job in candidates if shot_image_queue.image_path(job, "01.mp4").is_file()), None)
+                if latest is not None:
+                    item["video_id"] = latest.id
+        batch.items_json = json.dumps(items, ensure_ascii=False)
+        batch.status = "merge_pending"
+        batch.error = ""
+        batch.paused = False
+        batch.finished_at = batch.merge_started_at = 0
+        batch.duration_ms = None
+        session.commit()
+    except ValueError as exc:
+        session.rollback()
+        raise HTTPException(422, str(exc)) from exc
+    except HTTPException:
+        session.rollback()
+        raise
+    except IntegrityError as exc:
+        session.rollback()
+        raise HTTPException(409, "请先等待此视频的当前批量任务完成。") from exc
+    return {"success": True, "data": _batch_summary(batch)}
+
+
+@router.get(BATCHES + "/{batch_id}/video")
+def get_media_batch_video(book_id: str, batch_id: str, session: Session = Depends(get_session)):
+    batch = _require_batch(session, book_id, batch_id)
+    path = shot_media_delivery.batch_video_path(batch)
+    if batch.status != "succeeded" or not path.is_file():
+        raise HTTPException(404, "合并视频不可用。")
+    return FileResponse(path, media_type="video/mp4", filename=f"TubeAiFolw-{batch.id}.mp4")

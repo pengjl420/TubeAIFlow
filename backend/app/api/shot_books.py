@@ -17,7 +17,8 @@ from app.models.shot_book import (
     BookAsset, BookAssetImage, BookCue, BookIssue, BookShot, BookShotAsset, BookShotCue, ShotBook, ShotFields,
 )
 from app.models.shot_image import ACTIVE_ASSET_STATUSES, ShotImageJob, ShotMediaBatch
-from app.services.shot_image_queue import cancel_remote, image_path, inspect_image, merge_process_id
+from app.services.shot_image_queue import cancel_remote, image_path, inspect_image
+from app.services.shot_media_delivery import merge_process_id
 from app.services.shot_references import describe_asset, image_status, load_references, reference_path, store_reference
 from app.services.shot_book_import import MAX_FILE_SIZE, parse_shot_book
 

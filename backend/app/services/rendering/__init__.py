@@ -1,1 +1,0 @@
-"""Video rendering services."""

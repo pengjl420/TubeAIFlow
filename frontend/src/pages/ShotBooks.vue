@@ -1,16 +1,18 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { ArrowDownToLine, ChevronLeft, ChevronRight, Clapperboard, FileSpreadsheet, Images, ListChecks, Plus, Search, Workflow } from 'lucide-vue-next'
+import { ArrowDownToLine, ChevronLeft, ChevronRight, Clapperboard, Images, ListChecks, Plus, Search, Workflow } from 'lucide-vue-next'
 import { onBeforeRouteLeave, onBeforeRouteUpdate, useRoute, useRouter } from 'vue-router'
+import ShotBookLibrary from '../components/common/ShotBookLibrary.vue'
 import ShotCloudTest from '../components/common/ShotCloudTest.vue'
+import { useShotMediaBatches } from '../workflows/useShotMediaBatches'
 import { ApiError } from '../api/client'
 import { confirmAction } from '../services/feedback'
 import {
-  createMediaBatch, deleteBook, deleteShot, getBook, getDefaultShotConnection, getMediaBatch, getShot, listBookAssets, listBooks,
-  listMediaBatches, mediaBatchVideoUrl, referenceImageUrl,
-  saveShot, setReferenceRequirement, updateMediaBatch, uploadBatchNarration, uploadReference, type AssetWithDependencies, type BookAsset,
-  type BookDetails, type MediaBatch, type MediaBatchDetails, type Reference, type ShotBook,
-  type ShotDetails, type ShotFields, type ShotImageConnection,
+  deleteBook, deleteShot, getBook, getShot, listBookAssets, listBooks,
+  mediaBatchVideoUrl, referenceImageUrl,
+  saveShot, setReferenceRequirement, uploadReference, type AssetWithDependencies, type BookAsset,
+  type BookDetails, type Reference, type ShotBook,
+  type ShotDetails, type ShotFields,
 } from '../api/shotBooks'
 
 const sources = { generate_image: '生成图片', source_asset: '外部素材', reuse_shot: '复用镜头' }
@@ -28,11 +30,6 @@ const book = ref<BookDetails>()
 const bookQuery = ref('')
 const pageHeading = ref<HTMLElement>()
 const bookId = computed(() => typeof route.query.book === 'string' ? route.query.book : '')
-const matchingBooks = computed(() => {
-  const term = bookQuery.value.trim().toLowerCase()
-  return books.value.filter(item => [item.project_title, item.workbook_name, item.source_name]
-    .some(value => value.toLowerCase().includes(term)))
-})
 const assets = ref<AssetWithDependencies[]>([])
 const assetId = ref('')
 const assetBusy = ref(false)
@@ -46,66 +43,6 @@ const assetStatus = { missing: '缺少参考图', review: '已有参考图', app
 const view = ref<'shots' | 'assets' | 'batch' | 'issues'>('shots')
 const shotTab = ref<'prompts' | 'context'>('prompts')
 const batchMode = computed(() => view.value === 'batch')
-const batchQuery = ref('')
-const batchMatches = computed(() => {
-  const term = batchQuery.value.trim().toLowerCase()
-  return (book.value?.shots || []).filter(shot =>
-    [shot.shot_id, shot.visual_description].some(value => value.toLowerCase().includes(term)))
-})
-const batchSelection = computed(() => new Set(batchShots.value))
-const allBatchMatchesSelected = computed(() => !!batchMatches.value.length &&
-  batchMatches.value.every(shot => batchSelection.value.has(shot.shot_id)))
-
-function toggleBatchMatches() {
-  const ids = batchMatches.value.map(shot => shot.shot_id)
-  if (allBatchMatchesSelected.value) {
-    const matches = new Set(ids)
-    batchShots.value = batchShots.value.filter(id => !matches.has(id))
-  } else {
-    batchShots.value = [...new Set([...batchShots.value, ...ids])]
-  }
-}
-const batchBusy = ref(false)
-const batchConnection = ref<ShotImageConnection | null>(null)
-const batchConfigLoading = ref(false)
-const batchConfigError = ref('')
-let batchConfigRequest = 0
-const batchScope = ref<'all' | 'selected'>('all')
-const batchShots = ref<string[]>([])
-const batchNarrationFile = ref<File>()
-const mergeNarrationFile = ref<File>()
-const useLatestVideos = ref(false)
-let uploadedNarration: { bookId: string; batchId?: string; file: File; id: string } | undefined
-const batchHistory = ref<MediaBatch[]>([])
-const batchId = ref('')
-const batchDetails = ref<MediaBatchDetails>()
-const batchRefreshError = ref('')
-const batchResult = ref('')
-const activeBatch = computed(() => batchHistory.value.find(item =>
-  ['images', 'videos', 'merge_pending', 'merging'].includes(item.status)))
-const canPauseBatch = computed(() => ['images', 'videos', 'merge_pending'].includes(batchDetails.value?.status || ''))
-const batchCount = computed(() => batchScope.value === 'all' ? book.value?.shots.length || 0 : batchShots.value.length)
-const canAddBatchNarration = computed(() => batchCount.value > 0 && batchCount.value === book.value?.shots.length)
-const canAddMergeNarration = computed(() => !!batchDetails.value?.items.length &&
-  batchDetails.value.items.length === book.value?.shots.length &&
-  batchDetails.value.items.every(item => shotIds.value.has(item.shot_id)))
-const batchCompleted = computed(() => (batchDetails.value?.items || []).reduce((counts, item) => ({
-  images: counts.images + Number(item.image?.status === 'succeeded'),
-  videos: counts.videos + Number(item.video?.status === 'succeeded'),
-}), { images: 0, videos: 0 }))
-const batchLabels: Record<string, string> = {
-  images: '生成图片', videos: '生成视频', merge_pending: '等待合并', merging: '正在合并',
-  succeeded: '已完成', failed: '失败', merge_failed: '合并失败', batch_skipped: '已停止', cancelled: '已终止',
-  pending: '排队中', waiting_references: '准备参考图', submitting: '提交中', remote: '云端生成中',
-  downloading: '归档中', waiting_remote: '等待恢复查询', waiting_download: '等待恢复下载',
-  submission_unknown: '提交状态未知', closed: '已人工结束',
-}
-function batchStatus(batch: MediaBatch) {
-  return batch.paused ? '已暂停' : batchLabels[batch.status]
-}
-let batchRequestId = ''
-let batchTimer: number | undefined
-let batchRefresh = 0
 let disposed = false
 const detail = ref<ShotDetails>()
 const draft = ref<ShotFields>()
@@ -120,8 +57,6 @@ const loading = ref(false)
 const fetchingShot = ref(false)
 const saving = ref(false)
 const deleting = ref(false)
-const deleteBlocked = computed(() => loading.value || fetchingShot.value || saving.value
-  || assetBusy.value || batchBusy.value || deleting.value)
 const deleteFeedback = ref('')
 const feedback = ref('')
 const error = ref('')
@@ -133,20 +68,6 @@ const issueCounts = computed(() => {
   return counts
 })
 const issueFilter = ref(false)
-const shotIds = computed(() => new Set(book.value?.shots.map(shot => shot.shot_id)))
-const batchBlock = computed(() => {
-  if (activeBatch.value) return activeBatch.value.paused
-    ? '已有暂停的批次，可在生成记录中继续。'
-    : '已有批次正在运行，请在生成记录中查看进度。'
-  if (dirty.value) return '请先回到镜头工作台保存修改。'
-  if (batchConfigLoading.value) return '正在读取云端生成配置…'
-  if (batchConfigError.value) return '无法读取云端生成配置。'
-  if (!batchConnection.value?.image_workflow_path || !batchConnection.value.video_configured)
-    return '批量生成需要默认连接及其图片和视频工作流。'
-  if (!batchCount.value) return '请选择要生成的镜头。'
-  return ''
-})
-const batchHasLoaded = ref(false)
 let detailRequest = 0
 let inventoryRequest = 0
 
@@ -181,12 +102,23 @@ const filtered = computed(() => {
 const pages = computed(() => Math.max(1, Math.ceil(filtered.value.length / pageSize)))
 const visible = computed(() => filtered.value.slice((page.value - 1) * pageSize, page.value * pageSize))
 const dirty = computed(() => fields.some(({ key }) => draft.value?.[key] !== detail.value?.shot[key]))
+const {
+  batchQuery, batchMatches, allBatchMatchesSelected, toggleBatchMatches, batchBusy,
+  batchConnection, batchConfigLoading, batchConfigError, batchScope, batchShots,
+  batchNarrationFile, mergeNarrationFile, useLatestVideos, batchHistory, batchId,
+  batchDetails, batchRefreshError, batchResult, activeBatch, canPauseBatch,
+  batchCount, canAddBatchNarration, canAddMergeNarration, batchCompleted, batchLabels,
+  batchStatus, batchBlock, batchHasLoaded, refreshBatchConfig, refreshBatches,
+  startBatchPolling, resetBatchState, selectedFile, submitBatch, changeBatch,
+  batchTime,
+} = useShotMediaBatches({ book, batchMode, dirty, assetBusy, deleting })
+const deleteBlocked = computed(() => loading.value || fetchingShot.value || saving.value
+  || assetBusy.value || batchBusy.value || deleting.value)
+const shotIds = computed(() => new Set(book.value?.shots.map(shot => shot.shot_id)))
 const shotIssues = computed(() => book.value?.issues.filter(issue => issue.object_id === selected.value) || [])
 
 watch([query, source, issueFilter], () => { page.value = 1 }, { flush: 'sync' })
 watch(pages, count => { page.value = Math.min(page.value, count) })
-watch(canAddBatchNarration, allowed => { if (!allowed) batchNarrationFile.value = undefined })
-watch(batchId, () => { mergeNarrationFile.value = undefined; useLatestVideos.value = false })
 watch([page, selected], async () => {
   await nextTick()
   const list = shotRows.value
@@ -225,11 +157,10 @@ watch(bookId, async id => {
 })
 onMounted(async () => {
   await refresh()
-  if (!disposed) void pollBatches()
+  if (!disposed) startBatchPolling()
 })
 onBeforeUnmount(() => {
   disposed = true
-  window.clearTimeout(batchTimer)
 })
 
 function confirmDiscard() {
@@ -273,18 +204,7 @@ async function openBook(id: string) {
     assetId.value = orderedAssets.value[0]?.asset_id || ''
     assetError.value = ''
     view.value = 'shots'
-    batchHasLoaded.value = false
-    batchQuery.value = ''
-    batchScope.value = 'all'
-    batchShots.value = []
-    batchNarrationFile.value = undefined
-    uploadedNarration = undefined
-    batchHistory.value = []
-    batchDetails.value = undefined
-    batchId.value = ''
-    batchRequestId = ''
-    batchRefreshError.value = ''
-    batchResult.value = ''
+    resetBatchState()
     query.value = ''
     source.value = ''
     issueFilter.value = false
@@ -309,117 +229,6 @@ function resetFilters() {
 function moveShot(offset: number) {
   const shot = filtered.value[shotIndex.value + offset]
   if (shot) void openShot(shot.shot_id)
-}
-
-async function refreshBatchConfig() {
-  const request = ++batchConfigRequest
-  batchConfigLoading.value = true
-  batchConfigError.value = ''
-  try {
-    const connection = await getDefaultShotConnection()
-    if (!disposed && request === batchConfigRequest) batchConnection.value = connection
-  } catch (reason) {
-    if (!disposed && request === batchConfigRequest) batchConfigError.value = (reason as Error).message
-  } finally {
-    if (request === batchConfigRequest) batchConfigLoading.value = false
-  }
-}
-
-async function refreshBatches() {
-  const bookId = book.value?.book.id
-  if (!bookId) return
-  const request = ++batchRefresh
-  const current = () => !disposed && request === batchRefresh && book.value?.book.id === bookId
-  try {
-    const history = await listMediaBatches(bookId)
-    if (!current()) return
-    batchHistory.value = history
-    const id = batchId.value || history[0]?.id
-    batchHasLoaded.value = true
-    batchRefreshError.value = ''
-    if (id && batchMode.value) {
-      batchId.value = id
-      const result = await getMediaBatch(bookId, id)
-      if (current() && batchId.value === id) batchDetails.value = result
-    }
-  } catch (reason) {
-    if (current()) batchRefreshError.value = (reason as Error).message
-  }
-}
-
-async function pollBatches() {
-  await refreshBatches()
-  if (!disposed) batchTimer = window.setTimeout(() => void pollBatches(), 3000)
-}
-
-function selectedFile(event: Event) {
-  return (event.target as HTMLInputElement).files?.[0]
-}
-
-async function narrationId(bookId: string, file?: File, batchId?: string) {
-  if (!file) return undefined
-  if (uploadedNarration?.bookId === bookId && uploadedNarration.file === file && uploadedNarration.batchId === batchId) {
-    return uploadedNarration.id
-  }
-  const { id } = await uploadBatchNarration(bookId, file, batchId)
-  uploadedNarration = { bookId, batchId, file, id }
-  return id
-}
-
-async function submitBatch() {
-  if (!book.value || deleting.value || batchBusy.value || assetBusy.value || !batchHasLoaded.value || batchRefreshError.value || batchBlock.value) return
-  const bookId = book.value.book.id
-  batchBusy.value = true
-  batchResult.value = ''
-  try {
-    batchRequestId ||= crypto.randomUUID()
-    const batch = await createMediaBatch(bookId, {
-      request_id: batchRequestId,
-      shot_ids: batchScope.value === 'selected' ? batchShots.value : undefined,
-      narration_id: await narrationId(bookId, batchNarrationFile.value),
-    })
-    if (book.value?.book.id !== bookId) return
-    batchRequestId = ''
-    batchId.value = batch.id
-    batchDetails.value = undefined
-    await refreshBatches()
-  } catch (reason) {
-    batchResult.value = (reason as Error).message
-  } finally {
-    batchBusy.value = false
-  }
-}
-
-async function changeBatch(action: 'pause' | 'resume' | 'merge') {
-  if (!book.value || !batchDetails.value || batchBusy.value || deleting.value) return
-  batchBusy.value = true
-  batchResult.value = ''
-  try {
-    const bookId = book.value.book.id
-    const id = batchDetails.value.id
-    const useLatest = useLatestVideos.value
-    const input = action === 'merge' ? {
-      narration_id: await narrationId(bookId, mergeNarrationFile.value, id),
-      use_latest_videos: useLatest,
-    } : undefined
-    const updated = await updateMediaBatch(bookId, id, action, input)
-    if (book.value?.book.id !== bookId) return
-    if (action === 'merge' && batchId.value === id) {
-      mergeNarrationFile.value = undefined
-      useLatestVideos.value = false
-    }
-    batchHistory.value = batchHistory.value.map(item => item.id === updated.id ? updated : item)
-    if (batchDetails.value?.id === updated.id) batchDetails.value = { ...batchDetails.value, ...updated }
-    await refreshBatches()
-  } catch (reason) {
-    batchResult.value = (reason as Error).message
-  } finally {
-    batchBusy.value = false
-  }
-}
-
-function batchTime(ms: number | null) {
-  return ms == null ? '—' : time(Math.floor(ms / 100) * 100).slice(0, -2)
 }
 
 function showAsset(id: string) {
@@ -652,38 +461,7 @@ async function remove(shotId?: string) {
     <p v-if="deleting || deleteFeedback" class="notice" role="status">{{ deleting ? '正在删除…' : deleteFeedback }}</p>
     <p v-if="error" role="alert" class="shot-error">{{ error }}</p>
     <button v-if="error && !book && !loading" @click="refresh">重新读取</button>
-    <section v-if="!bookId && !loading && !error && !books.length" class="panel empty-library">
-      <FileSpreadsheet :size="32" />
-      <h2>还没有分镜文档</h2>
-      <p>导入 Excel 工作簿后，即可逐镜编辑提示词和生成素材。</p>
-    </section>
-
-    <section v-if="!bookId && books.length" class="panel book-library" aria-labelledby="book-library-title">
-      <div class="heading">
-        <h2 id="book-library-title">分镜文档 <small>{{ matchingBooks.length }} / {{ books.length }}</small></h2>
-        <label class="book-search">
-          <Search :size="16" aria-hidden="true" />
-          <input v-model="bookQuery" type="search" aria-label="搜索分镜文档" placeholder="搜索标题、文件名或来源">
-        </label>
-      </div>
-      <ul v-if="matchingBooks.length" class="book-list">
-        <li v-for="item in matchingBooks" :key="item.id">
-          <RouterLink class="book-row" :to="{ path: '/shot-books', query: { book: item.id } }">
-            <FileSpreadsheet class="book-icon" :size="20" aria-hidden="true" />
-            <span class="book-row-text">
-              <strong>{{ item.project_title }}</strong>
-              <small class="book-meta">
-                <span>{{ item.workbook_name }}</span>
-                <span v-if="item.source_name">{{ item.source_name }}</span>
-                <span v-if="item.aspect_ratio">{{ item.aspect_ratio }}</span>
-              </small>
-            </span>
-            <ChevronRight class="book-chevron" :size="18" aria-hidden="true" />
-          </RouterLink>
-        </li>
-      </ul>
-      <p v-else class="empty" role="status">没有匹配的分镜文档。</p>
-    </section>
+    <ShotBookLibrary v-if="!bookId" v-model="bookQuery" :books="books" :loading="loading" :has-error="!!error" />
 
     <nav v-if="book" class="workspace-nav" aria-label="分镜工作区">
       <button :aria-pressed="view === 'shots'" @click="setView('shots')"><Clapperboard :size="17" /> 镜头工作台</button>
@@ -994,17 +772,6 @@ p { line-height: 1.6; }
 .book-back { display: inline-flex; align-items: center; gap: 4px; margin-bottom: 12px; color: var(--primary); text-decoration: none; }
 .book-back:hover { text-decoration: underline; }
 .book-meta { gap: 4px 12px; font-size: 12px; }
-.book-library h2 small { margin-left: 5px; font-weight: 400; }
-.book-search { display: flex; position: relative; align-items: center; flex: 0 1 280px; }
-.book-search svg { position: absolute; left: 10px; color: var(--ink-soft); pointer-events: none; }
-.book-search input[type=search] { padding-left: 33px; }
-.book-list { list-style: none; padding: 0; margin: 12px 0 0; }
-.book-list li { border-top: 1px solid var(--line); }
-.book-row { display: flex; align-items: center; gap: 12px; padding: 12px 8px; border-radius: 8px; color: var(--ink); text-decoration: none; }
-.book-row:hover { background: var(--surface-soft); }
-.book-row-text { display: grid; gap: 4px; flex: 1; min-width: 0; overflow-wrap: anywhere; }
-.book-icon, .book-chevron { flex: none; color: var(--ink-soft); }
-.book-icon { color: var(--primary); }
 button, .shot-primary, summary { cursor: pointer; }
 button, .shot-primary { display: inline-flex; justify-content: center; align-items: center; gap: 6px; min-height: 36px; padding: 6px 11px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); color: inherit; }
 button:hover:not(:disabled) { background: var(--surface-soft); border-color: var(--line-strong); }
@@ -1086,9 +853,6 @@ progress { width: 100%; accent-color: var(--primary); }
 .notice { background: var(--primary-soft); }
 .shot-error, .batch-result { color: #a42335; background: #fff0f2; }
 .empty { padding: 10px; color: var(--ink-soft); }
-.empty-library { display: grid; justify-items: center; text-align: center; padding: 40px 14px; gap: 12px; }
-.empty-library > svg { color: var(--primary); }
-.empty-library p { margin: 0; color: var(--ink-soft); }
 @container (min-width: 740px) { .shot-detail-grid { grid-template-columns: minmax(0, 1.05fr) minmax(0, 1fr); } }
 @container (min-width: 691px) { .shot-list { position: sticky; top: 12px; } }
 @container (max-width: 690px) {

@@ -17,12 +17,14 @@
 
 | Module | Purpose |
 | --- | --- |
-| Voice Generation | Queue local TTS jobs and download a complete WAV or individual segments |
-| Cloud GPU | List and manually start or stop CompShare instances |
+| Voice Generation | Save a segmented transcript, queue local TTS, and download WAV, audio segments, or either SRT format |
+| Storyboards | Import Excel shot books, edit prompts and references, generate shot media, and merge an MP4 with optional narration |
+| Cloud GPU | Manage CompShare instances and power schedules, ComfyUI connections, and image and video workflows |
 | Voice Center | Manage voice profiles, reference audio, and engine settings |
-| System Settings | Manage storage, cleanup, service credentials, local TTS paths, and diagnostics |
+| Standard Prompts | Edit the transcript segmentation prompt used by Voice Generation |
+| System Settings | Manage storage, cleanup, cloud connections, local TTS paths, and diagnostics |
 
-Projects and Batch Production have been removed from the running app. Historical project files and database records are retained. CompShare manages infrastructure. Remote inference workers, automatic GPU scheduling, and remote TTS are future phases. [Architecture and migration plan (Chinese)](docs/architecture/cloud-first-refactor.md)
+The legacy project pipeline, style center, and Premiere project export are retired. Historical project files, SQLite records, and migrations are retained. [Current architecture and compatibility (Chinese)](docs/architecture/cloud-first-refactor.md)
 
 ## Requirements
 

@@ -28,7 +28,7 @@ TubeAiFolw 在本机管理任务、配置和归档文件。本地模型生成配
 | 标准提示词 | 编辑配音页可复制的逐字稿分段提示词 |
 | 系统设置 | 管理工作目录、清理计划、云端连接、配音环境和诊断 |
 
-旧项目流水线、风格中心和 Premiere 工程导出已退役。历史工程、SQLite 数据和迁移链留存。[当前架构与兼容边界](docs/architecture/cloud-first-refactor.md)
+旧项目流水线、风格中心和 Premiere 工程导出已退役。历史文件和迁移链留存。Schema v43 已从运行库移除停用表，历史记录保存在升级前的 SQLite 备份中。[当前架构与兼容边界](docs/architecture/cloud-first-refactor.md)
 
 ## 环境
 
@@ -132,23 +132,25 @@ Windows 配音服务和独立 TTS WebUI 会识别以下项目内运行时。每�
 
 **配音生成**页面的使用步骤如下。
 
-1. 选择 Voice Profile。
-2. 输入输出 WAV 文件名。
-3. 每行粘贴一个期望的 TTS 段落。
-4. 提交任务并等待逐段生成与合并。
-5. 下载完整 WAV 或任意分段 WAV。
+1. 在「音色中心」上传参考音频并保存音色。
+2. 在「配音生成 → 新建视频计划」填写视频标题、选择参考音色并粘贴逐字稿。每个非空行生成一段。可预览分段和指定输出文件名，留空时使用视频标题。
+3. 点击「保存计划」，在「提交配音」确认已选计划、音色和输出文件名，再点击「生成配音」。
+4. 在「生成记录」查看进度。任务完成后可试听或下载完整 WAV 和分段 WAV，也可按需生成两种 SRT。
 
-每个任务拥有 32 位十六进制 UUID。可在生成历史复制 ID，或使用以下格式搜索日志：
+新配音任务使用 10 位内部 ID，历史 ID 仍可读取。可在「生成记录」复制任务 ID，或用以下格式搜索日志。
 
 ```text
 [task_id=<任务 ID>]
 ```
 
-默认产物结构：
+新任务默认保存到以下目录。SRT 在用户请求生成后写入，历史产物沿用已有路径。
 
 ```text
-backend/workspace/voice_generations/{task_id}/
+backend/workspace/voice_generations/{输出文件名去掉扩展名}__{task_id}/
+  输出文件.txt
   输出文件.wav
+  输出文件.original.srt
+  输出文件.spoken.srt
   segments/
     输出文件_0001.wav
     输出文件_0002.wav
@@ -170,6 +172,19 @@ backend\.venv\Scripts\python.exe -m pip install -r backend\requirements-alignmen
 
 ## 开发验证
 
-在 `backend` 执行 `python -m pytest -q`。在 `frontend` 执行 `npm test` 和 `npm run build`。旧项目服务的兼容测试仍可独立执行。
+在 `backend` 执行 `python -m pytest -q`。在 `frontend` 执行 `npm test` 和 `npm run build`。后端也包含历史 SQLite 迁移测试。
+
+### Windows 浏览器回归
+
+浏览器回归需要 Node.js 20 或更高版本。准备一份可用于测试的短 WAV 参考音频、可用的 Qwen3-TTS 运行环境与模型、字幕对齐依赖和模型，以及 FFmpeg / ffprobe。路径相对于 `frontend` 解析，也可传入绝对路径。
+
+```powershell
+cd frontend
+npm ci
+npx playwright install chromium
+npm run test:e2e -- "D:\test-audio\reference.wav"
+```
+
+测试会启动独立的本地引擎和浏览器，用页面操作创建音色、保存计划、提交两段配音，并校验完整 WAV、分段 WAV 和两种 SRT 的下载及刷新后的任务记录。测试数据库、产物、下载文件和后端日志保存在 `backend/.test-tmp/browser-voice-*/`。也可用环境变量 `TUBEAIFOLW_E2E_BROWSER` 指定已安装的 Chrome 或其他 Chromium 浏览器，用 `TUBEAIFOLW_E2E_PYTHON` 指定后端 Python。
 
 默认工作目录为 `backend/workspace`。备份时应同时保留 SQLite 数据、工作目录与 Windows 凭证所依赖的用户环境。优云智算连接和启停说明见 [云 GPU 平台文档](docs/providers/compshare-control-plane.md)。

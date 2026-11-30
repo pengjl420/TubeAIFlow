@@ -12,6 +12,33 @@ from sqlalchemy.exc import OperationalError
 
 BASE_DIR = Path(__file__).resolve().parents[1]
 PROJECT_MODELS_DIR = BASE_DIR.parent / "models"
+PROJECT_RUNTIMES_DIR = BASE_DIR.parent / "runtimes"
+TTS_RUNTIME_LAYOUT = {
+    "qwen_tts": (
+        "qwen3-tts",
+        "qwen_tts/__init__.py",
+        Path(r"D:\Qwen3-TTS"),
+        BASE_DIR / ".venv/Scripts/python.exe",
+    ),
+    "cosyvoice": (
+        "cosyvoice",
+        "cosyvoice/cli/cosyvoice.py",
+        Path(r"D:\CosyVoice"),
+        Path(r"D:\CosyVoice\.venv\Scripts\python.exe"),
+    ),
+    "index_tts": (
+        "index-tts",
+        "indextts/infer.py",
+        Path(r"D:\index-tts"),
+        Path(r"D:\index-tts\python310\python.exe"),
+    ),
+    "moss_tts": (
+        "moss-tts",
+        "moss_tts_local_v1.5/streaming.py",
+        Path(r"D:\MOSS-TTS"),
+        Path(r"D:\MOSS-TTS\.venv\Scripts\python.exe"),
+    ),
+}
 TTS_MODEL_PATHS = {
     "index_tts_model_dir": PROJECT_MODELS_DIR / "IndexTTS",
     "moss_tts_model_dir": PROJECT_MODELS_DIR / "MOSS-TTS-Local-Transformer-v1.5",
@@ -247,6 +274,19 @@ def _normalize_paths(settings: Settings) -> Settings:
     settings.workspace_dir = (
         (BASE_DIR / workspace).resolve() if not workspace.is_absolute() else workspace.resolve()
     )
+    for engine, (directory, entrypoint, legacy_root, legacy_python) in TTS_RUNTIME_LAYOUT.items():
+        root_field = f"{engine}_root"
+        python_field = f"{engine}_python"
+        configured = (getattr(settings, root_field), getattr(settings, python_field))
+        # Adopt the bundled pair once both files are present and preserve explicit custom installs.
+        if configured not in ((None, None), (legacy_root, legacy_python)):
+            continue
+        runtime = PROJECT_RUNTIMES_DIR / directory
+        root = runtime / "engine"
+        python = runtime / "python" / "python.exe"
+        if (root / entrypoint).is_file() and python.is_file():
+            setattr(settings, root_field, root)
+            setattr(settings, python_field, python)
     for field_name in (
         "qwen_tts_root",
         "qwen_tts_python",

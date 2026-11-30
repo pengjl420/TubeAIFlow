@@ -5,7 +5,7 @@ import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
 
-from app.config import PROJECT_MODELS_DIR, Settings, get_settings
+from app.config import PROJECT_MODELS_DIR, PROJECT_RUNTIMES_DIR, Settings, get_settings
 from app.integrations.tts.runner_io import write_json
 from app.providers import TTSProviderRuntime, provider_registry
 from app.providers.tts import TTSInput, TTSSegment
@@ -462,6 +462,14 @@ def _execute_batch_runner(
 
     env = os.environ.copy()
     env["PYTHONUTF8"] = "1"
+    python = Path(command[0])
+    if python.is_relative_to(PROJECT_RUNTIMES_DIR):
+        env.pop("PYTHONHOME", None)
+        env.pop("PYTHONPATH", None)
+        env["PYTHONNOUSERSITE"] = "1"
+        library_bin = python.parent / "Library" / "bin"
+        if library_bin.is_dir():
+            env["PATH"] = os.pathsep.join((str(library_bin), env.get("PATH", "")))
     if env_overrides:
         env.update(env_overrides)
     if current_task_id():

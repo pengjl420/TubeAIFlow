@@ -21,6 +21,7 @@ dist/
 /backend/workspace/
 /workspace/
 /runtime/
+/runtimes/
 /data/
 *.db
 *.sqlite

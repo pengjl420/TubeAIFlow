@@ -117,7 +117,16 @@ npm run dev
 
 - **Qwen3-TTS**：提供准确参考文本时克隆效果通常更好；缺失时使用仅 Speaker Embedding 模式。
 - **CosyVoice**：Zero-shot 克隆需要准确的参考音频逐字稿。
-- **IndexTTS / MOSS-TTS**：使用各自隔离的本地环境，运行环境路径在系统设置中配置。
+- **IndexTTS / MOSS-TTS**：使用各自隔离的本地环境。
+
+Windows 配音服务和独立 TTS WebUI 会识别以下项目内运行时。每套运行时包含 `engine/` 引擎源码和 `python/python.exe` 及其依赖。`runtimes/` 由本机或安装包提供，Git 忽略该目录。配音服务优先采用完整的项目内运行时，系统设置中手动指定的非默认路径仍可使用。
+
+| 引擎 | 运行时目录 |
+| --- | --- |
+| IndexTTS | `runtimes/index-tts/` |
+| MOSS-TTS | `runtimes/moss-tts/` |
+| CosyVoice | `runtimes/cosyvoice/` |
+| Qwen3-TTS | `runtimes/qwen3-tts/` |
 
 四个 TTS 引擎统一从项目的 `models/` 目录加载模型权重和 Tokenizer。系统设置中的模型路径为只读，模型文件保存在本机，随项目迁移时需要一并复制。
 

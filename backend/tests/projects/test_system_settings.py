@@ -1,10 +1,11 @@
 import unittest
 import json
+from tempfile import TemporaryDirectory
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from app.config import Settings
+from app.config import TTS_RUNTIME_LAYOUT, Settings, _normalize_paths
 from app.services.settings.system_settings_service import (
     SECRET_FIELDS,
     _serialize_settings,
@@ -14,6 +15,32 @@ from app.services.settings.system_settings_service import (
 
 
 class SettingsModelTests(unittest.TestCase):
+    def test_bundled_tts_replaces_only_complete_legacy_or_unconfigured_pairs(self) -> None:
+        with TemporaryDirectory() as directory:
+            runtimes = Path(directory).resolve()
+            with patch("app.config.PROJECT_RUNTIMES_DIR", runtimes):
+                for engine, (name, entrypoint, legacy_root, legacy_python) in TTS_RUNTIME_LAYOUT.items():
+                    with self.subTest(engine=engine):
+                        root_field = f"{engine}_root"
+                        python_field = f"{engine}_python"
+                        root = runtimes / name / "engine"
+                        source = root / entrypoint
+                        source.parent.mkdir(parents=True)
+                        source.touch()
+                        legacy = {root_field: legacy_root, python_field: legacy_python}
+                        incomplete = _normalize_paths(Settings(**legacy))
+                        self.assertEqual(getattr(incomplete, root_field), legacy_root.resolve())
+                        python = runtimes / name / "python" / "python.exe"
+                        python.parent.mkdir()
+                        python.touch()
+                        for configured in (legacy, {root_field: None, python_field: None}):
+                            settings = _normalize_paths(Settings(**configured))
+                            self.assertEqual(getattr(settings, root_field), root)
+                            self.assertEqual(getattr(settings, python_field), python)
+                        custom = runtimes / "custom"
+                        settings = _normalize_paths(Settings(**{**legacy, root_field: custom}))
+                        self.assertEqual(getattr(settings, root_field), custom)
+
     def test_pro_settings_migrate_to_flash(self) -> None:
         self.assertEqual(Settings(image_generation_provider_id="image.seedream_5").image_generation_provider_id, "image.seedream_5_flash")
         self.assertEqual(Settings().image_generation_provider_id, "image.seedream_5_flash")

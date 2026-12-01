@@ -1,133 +1,76 @@
-<p align="center">
-  <img src="frontend/public/brand/tubeaifolw-logo.png" alt="TubeAiFolw Logo" width="128" />
-</p>
-
+<p align="center"><img src="frontend/public/brand/tubeaifolw-logo.png" alt="TubeAiFolw logo" width="96"></p>
 <h1 align="center">TubeAiFolw</h1>
-
-<p align="center">
-  A local-first AI production workflow for YouTube, faceless, and long-form video creators
-</p>
-
+<p align="center">A local-first AI production workflow for YouTube, faceless, and long-form video creators</p>
 <p align="center"><a href="README.md">简体中文</a> · <strong>English</strong></p>
 
-> [!IMPORTANT]
-> TubeAiFolw is under active development. It currently runs as a Vue 3 web UI backed by a local FastAPI engine. A desktop shell and production installer are not available yet.
+TubeAiFolw brings segmented narration, subtitles, Excel storyboards, and shot generation into a workflow with persistent tasks and progress tracking. Local models generate narration and align subtitles. Your cloud ComfyUI instance generates images and video, and local FFmpeg assembles the final MP4.
 
-## Current modules
+The current version runs a Vue 3 interface in your browser alongside a local FastAPI service. Windows 10 and 11 are the primary platforms.
 
-| Module | Purpose |
-| --- | --- |
-| Voice Generation | Save a segmented transcript, queue local TTS, and download WAV, audio segments, or either SRT format |
-| Storyboards | Import Excel shot books, edit prompts and references, generate shot media, and merge an MP4 with optional narration |
-| Cloud GPU | Manage CompShare instances and power schedules, ComfyUI connections, and image and video workflows |
-| Voice Center | Manage voice profiles, reference audio, and engine settings |
-| Standard Prompts | Edit the transcript segmentation prompt used by Voice Generation |
-| System Settings | Manage storage, cleanup, cloud connections, local TTS paths, and diagnostics |
+## Screenshots
 
-The legacy project pipeline, style center, and Premiere project export are retired. Historical files and migration support remain available. Schema v43 removed retired tables from the active database, with older records retained in the pre-upgrade SQLite backup. [Current architecture and compatibility (Chinese)](docs/architecture/cloud-first-refactor.md)
+These screenshots show the current application with demo data.
 
-## Requirements
+### Voice Generation
 
-The control plane runs locally with Python 3.12+ and Node.js / npm. Local TTS also needs a configured model environment and FFmpeg / ffprobe. Cloud features use your own provider credentials, stored with Windows DPAPI.
+Track queued and running jobs, preview narration, and download WAV and SRT files.
+
+![Voice Generation showing queued, running, and completed narration jobs](docs/screenshots/voice-generation.png)
+
+### Storyboard Workspace
+
+Review shot timing, edit image and video prompts, preview outputs, and manage reference assets.
+
+![Storyboard Workspace with the shot list, prompt fields, and generation preview](docs/screenshots/storyboard-workspace.png)
+
+### Voice Center
+
+Manage reference audio and transcripts and filter voice profiles by engine or language.
+
+![Voice Center showing voice profiles, engines, languages, and audio controls](docs/screenshots/voice-center.png)
 
 ## Quick start on Windows
 
-Double-click `Start_TubeAIFlow.bat` in the repository root. The first run creates `backend/.venv`, installs core dependencies, starts both services, and opens the browser. Later runs skip unchanged installation steps.
+Install **Python 3.12+** and **Node.js / npm**, then double-click [Start_TubeAIFlow.bat](Start_TubeAIFlow.bat) in the repository root. The first launch downloads core dependencies and opens the browser when the local services are ready. Prepare the model files and engine environments for the features you use.
 
 ```powershell
-# Start
 .\Start_TubeAIFlow.bat
-
-# Restart / stop
-.\Start_TubeAIFlow.bat --restart
-.\Start_TubeAIFlow.bat --stop
-
-# Read-only check / repair dependencies
 .\Start_TubeAIFlow.bat --check
 .\Start_TubeAIFlow.bat --repair
+.\Start_TubeAIFlow.bat --restart
+.\Start_TubeAIFlow.bat --stop
 ```
 
-`Restart_TubeAIFlow.bat` is also available. Shared launcher logic lives in `scripts/Launch_TubeAiFolw.ps1`.
+- Default frontend [127.0.0.1:5173](http://127.0.0.1:5173)
+- Default backend API docs [127.0.0.1:18080/docs](http://127.0.0.1:18080/docs), with a health check at `/api/health`. The launcher selects a free backend port if needed.
+- On macOS, [Start_TubeAiFolw_Mac.command](Start_TubeAiFolw_Mac.command) launches the basic web interface. TTS runtimes and cloud credential support depend on the platform.
 
-Local URLs:
+## Production workflow
 
-- Frontend: <http://127.0.0.1:5173>
-- Backend health: <http://127.0.0.1:18080/api/health>
-- FastAPI documentation: <http://127.0.0.1:18080/docs>
+### Local narration and subtitles
 
-If the default backend port is unavailable, the launcher selects an open port and configures the frontend.
+1. In Voice Center, upload reference audio and choose a language and engine. CosyVoice requires a transcript matching the reference audio.
+2. In Voice Generation, create a video plan, select a voice, and paste the script. Each nonempty line becomes one segment. You can edit the segmentation prompt in Standard Prompts.
+3. Submit the plan to the queue. Preview or download the full WAV from the completed task and access individual segments in its details.
+4. With local alignment configured, completed jobs automatically generate a spoken SRT. Cue breaks follow the script punctuation and the exported text omits it. The WAV remains available if alignment fails.
 
-Create a desktop shortcut:
+Supported engines include **IndexTTS, MOSS-TTS, CosyVoice, and Qwen3-TTS**. The app reads model weights and tokenizers from `models/`. Configure each engine's source and Python environment in System Settings or place them in the corresponding `runtimes/` subdirectory. Audio processing uses FFmpeg and ffprobe.
+
+Subtitle alignment uses the local model at `models/Qwen3-ForcedAligner-0.6B`. Prepare the model separately, install the alignment dependencies from the repository root, and restart the service.
 
 ```powershell
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/Create_DesktopShortcut.ps1
+.\backend\.venv\Scripts\python.exe -m pip install -r backend\requirements-alignment.txt
 ```
 
-Run the command again after moving the repository.
+### Storyboards, cloud generation, and MP4 output
 
-## Manual development setup
+1. Prepare a workbook with the [Excel storyboard template](outputs/srt-storyboard-v1/TubeAiFolw_SRT分镜生产模板_v1.xlsx), then upload, preview, and import it in Storyboards.
+2. Review shot timing, subtitles, and reference assets. Edit the image, video, and negative prompts as needed.
+3. In System Settings → Cloud GPU, save the default ComfyUI connection and the API-format workflows you need. Use the built-in SSH connection or an existing local tunnel. The CompShare integration supports manual and one-time scheduled power actions. [ComfyUI connection guide (Chinese)](docs/providers/comfyui-ssh.md) · [CompShare setup (Chinese)](docs/providers/compshare-control-plane.md)
+4. Generate individual shots or run a batch. Batches prepare reference assets and archive images before generating videos and assembling the MP4 locally. You can pause and resume a batch or supply a full narration track for a batch that covers the entire storyboard.
 
-### Backend
+## Data and development
 
-```powershell
-cd backend
-python -m venv .venv
-.\.venv\Scripts\Activate.ps1
-python -m pip install -r requirements-core.txt
-python -m app.run
-```
+The default workspace is `backend/workspace/`. Each narration task keeps its transcript, full WAV, audio segments, and SRT together. Each storyboard keeps its source Excel workbook, reference assets, shot media, and batch outputs together. Back up the SQLite database alongside the workspace. Windows uses DPAPI to encrypt cloud credentials.
 
-Dependency groups:
-
-- `requirements-core.txt`: engine and cloud-provider fundamentals.
-- `requirements-tts.txt`: local TTS integrations.
-- `requirements-alignment.txt`: optional local subtitle alignment dependencies.
-- `requirements-local-ai-cu128.txt`: local CUDA AI dependencies.
-- `requirements.txt`: complete Windows local-AI environment.
-- `requirements-dev.txt`: tests and static analysis.
-
-### Frontend
-
-```powershell
-cd frontend
-npm install
-npm run dev
-```
-
-## Voice generation
-
-1. Add a voice profile with reference audio in Voice Center.
-2. In Voice Generation, enter a video title, select the voice profile, and paste the transcript. Each nonblank line becomes one segment. The output filename defaults to the video title.
-3. Save the plan. In the submission panel, confirm the saved plan, voice profile, and filename, then start generation.
-4. Track the job in the generation history. Completed jobs offer playback and downloads for the full WAV and individual segments.
-
-New voice jobs use a 10-character internal ID. The default output directory is `backend/workspace/voice_generations/{output-stem}__{task-id}/`. It contains the original transcript, the merged WAV, individual WAVs under `segments/`, `segments.json`, and logs. Older jobs retain their existing IDs and paths.
-
-### Local subtitle alignment
-
-From the repository root, install the optional alignment dependencies and restart the backend.
-
-```powershell
-backend\.venv\Scripts\python.exe -m pip install -r backend\requirements-alignment.txt
-```
-
-The model is loaded from `models/Qwen3-ForcedAligner-0.6B`. On a completed job, choose original segmentation for one cue per nonblank transcript line, or spoken segmentation to split at punctuation and omit punctuation from the cue text. The browser downloads the SRT and the engine saves a copy alongside the full WAV.
-
-## Validation
-
-Run `python -m pytest -q` in `backend`, and `npm test` plus `npm run build` in `frontend`.
-
-### Windows browser regression
-
-The browser test requires Node.js 20 or later. Prepare a short WAV recording suitable for testing, a working Qwen3-TTS runtime and model, the subtitle alignment dependencies and model, and FFmpeg / ffprobe. The reference path can be absolute or relative to `frontend`.
-
-```powershell
-cd frontend
-npm ci
-npx playwright install chromium
-npm run test:e2e -- "D:\test-audio\reference.wav"
-```
-
-The test starts an isolated local engine and browser. It creates a voice profile and plan through the UI, generates two voice segments, verifies the merged and individual WAV and both SRT downloads, and checks job history after reload. The test database, outputs, downloads, and logs are saved under `backend/.test-tmp/browser-voice-*/`. Set `TUBEAIFOLW_E2E_BROWSER` to use an installed Chromium browser, or `TUBEAIFOLW_E2E_PYTHON` to select a backend Python executable.
-
-Back up the SQLite database and workspace together. [CompShare configuration (Chinese)](docs/providers/compshare-control-plane.md)
+The frontend uses Vue 3, TypeScript, and Vite. The local engine uses FastAPI, SQLite, and FFmpeg. Run `python -m pytest -q` in `backend/` and `npm test` and `npm run build` in `frontend/`. Backend test dependencies are listed in [requirements-dev.txt](backend/requirements-dev.txt), and [AGENTS.md](AGENTS.md) describes the current project scope.

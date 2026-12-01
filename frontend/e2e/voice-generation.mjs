@@ -69,7 +69,7 @@ async function run(page, url) {
   await page.getByLabel('音色名称').fill('浏览器回归音色')
   await page.locator('.voice-drawer').getByLabel('配音引擎').selectOption('qwen3_tts')
   await page.getByLabel('选择参考音频文件', { exact: true }).setInputFiles(resolve(reference))
-  await page.getByRole('button', { name: '保存', exact: true }).click()
+  await page.getByRole('button', { name: '保存音色', exact: true }).click()
   await page.getByText('浏览器回归音色', { exact: true }).waitFor()
   await page.getByRole('button', { name: '关闭音色编辑' }).click()
 
@@ -103,7 +103,8 @@ async function run(page, url) {
   assert(wav.length > 44)
 
   await task.getByRole('button', { name: '分段音频', exact: true }).click()
-  const segments = task.getByRole('link', { name: '下载本段' })
+  const taskDrawer = page.getByRole('dialog', { name: '浏览器配音回归' })
+  const segments = taskDrawer.getByRole('link', { name: '下载本段' })
   await segments.nth(1).waitFor()
   assert.equal(await segments.count(), 2)
   for (const [index, filename] of ['browser-voice_0001.wav', 'browser-voice_0002.wav'].entries()) {
@@ -111,6 +112,9 @@ async function run(page, url) {
     assert.equal(segment.toString('ascii', 8, 12), 'WAVE')
     assert(segment.length > 44)
   }
+  await taskDrawer.getByRole('button', { name: '任务详情与逐字稿' }).click()
+  await taskDrawer.getByText('这是配音测试。', { exact: false }).waitFor()
+  await taskDrawer.getByRole('button', { name: '关闭任务详情' }).click()
 
   console.log('Merged and segmented WAV downloads checked. Waiting for subtitle alignment.')
   const subtitle = task.getByRole('link', { name: '下载 SRT', exact: true })
@@ -129,6 +133,9 @@ async function run(page, url) {
   await page.reload()
   await subtitle.waitFor()
   await task.getByRole('link', { name: '下载 WAV' }).waitFor()
+  await page.getByRole('button', { name: '已保存计划' }).click()
+  await page.getByRole('button', { name: '查看配音任务' }).waitFor()
+  await page.getByRole('button', { name: '关闭视频计划' }).click()
   await page.getByRole('button', { name: '新建视频计划' }).click()
   await page.getByRole('button', { name: '使用已有计划' }).click()
   await page.getByRole('button', { name: '查看配音任务' }).waitFor()

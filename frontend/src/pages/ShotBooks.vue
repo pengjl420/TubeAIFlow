@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { ArrowDownToLine, ChevronLeft, ChevronRight, Clapperboard, Images, ListChecks, Plus, Search, Workflow } from 'lucide-vue-next'
+import { ArrowDownToLine, ChevronLeft, ChevronRight, Clapperboard, Images, ListChecks, MoreHorizontal, Plus, Search, Upload, Workflow, X } from 'lucide-vue-next'
 import { onBeforeRouteLeave, onBeforeRouteUpdate, useRoute, useRouter } from 'vue-router'
 import ShotBookLibrary from '../components/common/ShotBookLibrary.vue'
 import ShotBookImportDrawer from '../components/common/ShotBookImportDrawer.vue'
@@ -11,7 +11,7 @@ import { confirmAction } from '../services/feedback'
 import {
   deleteBook, deleteShot, getBook, getShot, listBookAssets, listBooks,
   mediaBatchVideoUrl, referenceImageUrl,
-  saveShot, setReferenceRequirement, uploadReference, type AssetWithDependencies, type BookAsset,
+  saveShot, selectGeneratedReference, setReferenceRequirement, uploadReference, type AssetWithDependencies, type BookAsset,
   type BookDetails, type Reference, type ShotBook,
   type ShotDetails, type ShotFields,
 } from '../api/shotBooks'
@@ -24,6 +24,7 @@ const fields: { key: keyof ShotFields; label: string; rows: number; empty?: stri
   { key: 'visual_description', label: '画面描述', rows: 3 },
   { key: 'review_note', label: '审核备注', rows: 3 },
 ]
+const promptFields = fields.filter(field => field.key !== 'review_note')
 const route = useRoute()
 const router = useRouter()
 const books = ref<ShotBook[]>([])
@@ -36,12 +37,22 @@ const workspaceHeadingHeight = ref(0)
 const bookId = computed(() => typeof route.query.book === 'string' ? route.query.book : '')
 const assets = ref<AssetWithDependencies[]>([])
 const assetId = ref('')
+const assetQuery = ref('')
+const assetFilter = ref<'all' | 'ready' | 'missing'>('all')
+const issueQuery = ref('')
+const issueFilterType = ref<'all' | 'shots' | 'cues' | 'other'>('all')
 const assetBusy = ref(false)
 const assetError = ref('')
 const currentAsset = computed(() => assets.value.find(asset => asset.asset_id === assetId.value))
 const orderedAssets = computed(() => [...assets.value].sort((left, right) =>
   Number(left.image_status !== 'missing') - Number(right.image_status !== 'missing') ||
   right.required_by.length - left.required_by.length))
+const matchingAssets = computed(() => {
+  const term = assetQuery.value.trim().toLowerCase()
+  return orderedAssets.value.filter(asset =>
+    (assetFilter.value === 'all' || (assetFilter.value === 'missing') === (asset.image_status === 'missing')) &&
+    [asset.display_name, asset.variant_key, asset.asset_id].some(value => value.toLowerCase().includes(term)))
+})
 const availableCount = computed(() => assets.value.filter(asset => asset.image_status !== 'missing').length)
 const assetStatus = { missing: '缺少参考图', review: '已有参考图', approved: '已有参考图' }
 const workspaceTabs = [
@@ -70,7 +81,7 @@ const deleting = ref(false)
 const deleteFeedback = ref('')
 const feedback = ref('')
 const error = ref('')
-const pageSize = 25
+const pageSize = 8
 const shotIndex = computed(() => filtered.value.findIndex(shot => shot.shot_id === selected.value))
 const issueCounts = computed(() => {
   const counts = new Map<string, number>()
@@ -122,9 +133,67 @@ const {
   startBatchPolling, resetBatchState, selectedFile, submitBatch, changeBatch,
   batchTime,
 } = useShotMediaBatches({ book, batchMode, dirty, assetBusy, deleting })
+const batchDialog = ref<HTMLDialogElement>()
+const batchDrawerOpen = ref(false)
+const batchPage = ref(1)
+const batchPageSize = 5
+const batchPageCount = computed(() => Math.max(1, Math.ceil((batchDetails.value?.items.length || 0) / batchPageSize)))
+const batchPageItems = computed(() => batchDetails.value?.items.slice((batchPage.value - 1) * batchPageSize, batchPage.value * batchPageSize) || [])
+const mergeStatus = computed(() => {
+  const status = batchDetails.value?.status
+  return status && ['merge_pending', 'merging', 'succeeded', 'merge_failed'].includes(status) ? batchLabels[status] : '未开始'
+})
+
+watch(batchId, () => { batchPage.value = 1 })
+watch(batchPageCount, count => { batchPage.value = Math.min(batchPage.value, count) })
+
+async function selectBatch(id: string) {
+  if (batchId.value === id) return
+  batchId.value = id
+  batchDetails.value = undefined
+  batchResult.value = ''
+  await refreshBatches()
+}
+
+function openBatchDrawer() {
+  batchResult.value = ''
+  batchDrawerOpen.value = true
+  batchDialog.value?.showModal()
+}
+
+function closeBatchDrawer() {
+  if (!batchBusy.value) batchDialog.value?.close()
+}
+
+async function createBatch() {
+  if (await submitBatch()) closeBatchDrawer()
+}
+
 const deleteBlocked = computed(() => loading.value || fetchingShot.value || saving.value
   || assetBusy.value || batchBusy.value || deleting.value)
 const shotIds = computed(() => new Set(book.value?.shots.map(shot => shot.shot_id)))
+const issueGroups = computed(() => {
+  const groups: Record<'shots' | 'cues' | 'other', BookDetails['issues']> = { shots: [], cues: [], other: [] }
+  for (const issue of book.value?.issues || []) {
+    const isCue = issue.is_cue ?? /^C\d+$/i.test(issue.object_id)
+    const group = shotIds.value.has(issue.object_id) ? 'shots' : isCue ? 'cues' : 'other'
+    groups[group].push(issue)
+  }
+  return groups
+})
+const issueTabs = [
+  { id: 'all', label: '全部' }, { id: 'shots', label: '镜头提醒' },
+  { id: 'cues', label: '字幕提醒' }, { id: 'other', label: '其他提醒' },
+] as const
+const matchingIssueGroups = computed(() => {
+  const term = issueQuery.value.trim().toLowerCase()
+  const matches = (issue: BookDetails['issues'][number]) =>
+    [issue.object_id, issue.code, issue.detail].some(value => value.toLowerCase().includes(term))
+  return (['shots', 'cues', 'other'] as const)
+    .filter(id => issueFilterType.value === 'all' || issueFilterType.value === id)
+    .map(id => ({ id, label: issueTabs.find(tab => tab.id === id)?.label, items: issueGroups.value[id].filter(matches) }))
+    .filter(group => group.items.length)
+})
 const shotIssues = computed(() => book.value?.issues.filter(issue => issue.object_id === selected.value) || [])
 
 watch(workspaceHeading, (heading, _, onCleanup) => {
@@ -238,6 +307,10 @@ async function openBook(id: string) {
     assets.value = inventory
     assetId.value = orderedAssets.value[0]?.asset_id || ''
     assetError.value = ''
+    assetQuery.value = ''
+    assetFilter.value = 'all'
+    issueQuery.value = ''
+    issueFilterType.value = 'all'
     view.value = 'shots'
     resetBatchState()
     query.value = ''
@@ -285,10 +358,22 @@ function moveShot(offset: number) {
   if (shot) void openShot(shot.shot_id)
 }
 
-function showAsset(id: string) {
+function selectAsset(id: string) {
   assetId.value = id
   assetError.value = ''
-  view.value = 'assets'
+}
+
+function showAsset(id: string) {
+  assetQuery.value = ''
+  assetFilter.value = 'all'
+  selectAsset(id)
+  void setView('assets')
+}
+
+function resetDraft() {
+  if (!detail.value || saving.value || deleting.value) return
+  draft.value = { ...detail.value.shot }
+  feedback.value = ''
 }
 
 function updateAsset(state: BookAsset) {
@@ -298,15 +383,12 @@ function updateAsset(state: BookAsset) {
   if (reference) Object.assign(reference, state)
 }
 
-async function pickReferenceFile(event: Event) {
-  const input = event.target as HTMLInputElement
-  const file = input.files?.[0]
-  input.value = ''
-  if (!file || !book.value || !currentAsset.value || assetBusy.value || deleting.value) return
+async function replaceReference(saveImage: (bookId: string, assetId: string) => Promise<BookAsset>) {
+  if (!book.value || !currentAsset.value || assetBusy.value || deleting.value) return
   assetBusy.value = true
   assetError.value = ''
   try {
-    const asset = await uploadReference(book.value.book.id, currentAsset.value.asset_id, file)
+    const asset = await saveImage(book.value.book.id, currentAsset.value.asset_id)
     inventoryRequest++
     updateAsset(asset)
   } catch (reason) {
@@ -314,6 +396,17 @@ async function pickReferenceFile(event: Event) {
   } finally {
     assetBusy.value = false
   }
+}
+
+function pickReferenceFile(event: Event) {
+  const input = event.target as HTMLInputElement
+  const file = input.files?.[0]
+  input.value = ''
+  if (file) void replaceReference((bookId, assetId) => uploadReference(bookId, assetId, file))
+}
+
+function useGeneratedReference(jobId: string, filename: string) {
+  void replaceReference((bookId, assetId) => selectGeneratedReference(bookId, assetId, jobId, filename))
 }
 
 async function toggleRequired(reference: Reference) {
@@ -491,12 +584,12 @@ async function remove(shotId?: string) {
   <div class="shot-workspace" :style="{ '--workspace-heading-height': `${workspaceHeadingHeight}px` }">
     <header ref="workspaceHeading" class="heading page-heading taf-view-heading" :class="{ 'book-workspace-heading': bookId }">
       <div class="book-heading">
-        <RouterLink v-if="bookId" class="book-back" :to="{ path: '/shot-books' }" aria-label="返回分镜文档列表" title="返回分镜文档列表">
-          <ChevronLeft :size="20" aria-hidden="true" />
-        </RouterLink>
         <div class="book-heading-text">
+          <RouterLink v-if="bookId" class="book-back" :to="{ path: '/shot-books' }">
+            <ChevronLeft :size="15" aria-hidden="true" /> 分镜文档
+          </RouterLink>
           <h1 ref="pageHeading" tabindex="-1">{{ book?.book.project_title || (bookId ? '分镜文档' : '分镜管理') }}</h1>
-          <p v-if="!bookId">导入分镜工作簿，逐镜编辑提示词并生成素材。</p>
+          <p v-if="!bookId">分镜文档</p>
           <p v-if="book" class="book-meta">
             <span>{{ book.book.workbook_name }}</span>
             <span v-if="book.book.source_name">{{ book.book.source_name }}</span>
@@ -508,7 +601,10 @@ async function remove(shotId?: string) {
       <button v-if="!bookId" type="button" class="shot-primary" aria-haspopup="dialog" @click="importOpen = true">
         <Plus :size="17" /> 导入分镜
       </button>
-      <button v-if="book" type="button" class="shot-danger" :disabled="deleteBlocked" @click="remove()">删除分镜文档</button>
+      <details v-if="book" :key="book.book.id" class="document-actions">
+        <summary class="action-trigger" aria-label="文档操作" title="文档操作"><MoreHorizontal :size="19" /></summary>
+        <button type="button" class="shot-danger" :disabled="deleteBlocked" @click="remove()">删除分镜文档</button>
+      </details>
       <div v-if="book" role="tablist" aria-label="分镜工作区" class="workspace-nav">
         <button v-for="(tab, index) in workspaceTabs" :id="`workspace-tab-${tab.id}`" :key="tab.id"
           type="button" role="tab" :aria-selected="view === tab.id" :tabindex="view === tab.id ? 0 : -1"
@@ -528,74 +624,238 @@ async function remove(shotId?: string) {
     <ShotBookLibrary v-if="!bookId" v-model="bookQuery" :books="books" :loading="loading" :has-error="!!error" />
     <ShotBookImportDrawer v-if="importOpen && !bookId" @close="closeImport" @imported="openImportedBook" />
 
-    <section v-if="book && view === 'assets'" id="workspace-panel-assets" role="tabpanel" tabindex="0" class="panel asset-panel" aria-labelledby="workspace-tab-assets">
-      <h2 id="asset-title">参考资产</h2>
+    <section v-if="book && view === 'assets'" id="workspace-panel-assets" role="tabpanel" tabindex="0" aria-labelledby="workspace-tab-assets">
+      <header class="section-heading">
+        <h2>参考资产</h2>
+        <p>{{ availableCount }} / {{ assets.length }} 个资产已准备参考图</p>
+      </header>
       <p v-if="assetError" class="shot-error" role="alert">{{ assetError }}</p>
-      <p v-if="!assets.length" class="empty">此文档没有参考资产。</p>
-      <template v-else>
-        <label class="editor">资产版本
-          <select v-model="assetId" :disabled="assetBusy || loading" @change="assetError = ''">
-            <option v-for="asset in orderedAssets" :key="asset.asset_id" :value="asset.asset_id">
-              {{ asset.display_name }} · {{ asset.variant_key }} · {{ assetStatus[asset.image_status] }} · {{ asset.required_by.length }} 镜必需
-            </option>
-          </select>
-        </label>
-        <div v-if="currentAsset" class="asset-content">
-          <a v-if="currentAsset.image_status !== 'missing'" :href="referenceImageUrl(book.book.id, currentAsset)" target="_blank" rel="noopener">
-            <img class="asset-preview" :src="referenceImageUrl(book.book.id, currentAsset)" :alt="currentAsset.display_name">
-          </a>
-          <div v-else class="asset-preview empty-media"><Images :size="28" /> 缺少参考图</div>
-          <div>
-            <h3>{{ currentAsset.display_name }} · {{ currentAsset.variant_key }}</h3>
-            <p v-if="currentAsset.reference_prompt || currentAsset.source_note">{{ currentAsset.reference_prompt || currentAsset.source_note }}</p>
-            <label class="editor">{{ currentAsset.image_status === 'missing' ? '导入参考图' : '替换参考图' }}
-              <input type="file" accept="image/png,image/jpeg,image/webp" :disabled="assetBusy || loading || deleting" @change="pickReferenceFile">
+      <p v-if="!assets.length" class="panel empty">此文档没有参考资产。</p>
+      <div v-else class="asset-layout">
+        <div class="panel asset-list">
+          <div class="asset-filters">
+            <label class="shot-search"><Search :size="16" aria-hidden="true" />
+              <input v-model="assetQuery" type="search" aria-label="搜索参考资产" placeholder="搜索资产名称或版本">
             </label>
-            <p v-if="assetBusy" role="status">正在处理参考图…</p>
-            <details v-if="currentAsset.required_by.length" class="disclosure">
-              <summary>必需参考的镜头（{{ currentAsset.required_by.length }}）</summary>
-              <div class="links">
-                <button v-for="id in currentAsset.required_by" :key="id" @click="openShot(id)">{{ id }}</button>
-              </div>
-            </details>
+            <select v-model="assetFilter" aria-label="参考图状态">
+              <option value="all">全部状态</option><option value="ready">已有参考图</option><option value="missing">缺少参考图</option>
+            </select>
           </div>
+          <p v-if="!matchingAssets.length" class="empty" role="status">没有匹配的参考资产。</p>
+          <ul v-else class="asset-rows">
+            <li v-for="asset in matchingAssets" :key="asset.asset_id">
+              <button type="button" class="asset-row" :aria-pressed="assetId === asset.asset_id"
+                :disabled="assetBusy || loading || deleting" @click="selectAsset(asset.asset_id)">
+                <span class="asset-thumb">
+                  <img v-if="asset.image_status !== 'missing'" :src="referenceImageUrl(book.book.id, asset)" alt="" loading="lazy">
+                  <Images v-else :size="20" aria-hidden="true" />
+                </span>
+                <span class="asset-row-text">
+                  <strong>{{ asset.display_name }}</strong>
+                  <small>{{ asset.variant_key }}</small>
+                  <span class="asset-row-meta"><small>{{ asset.required_by.length }} 镜必需</small>
+                    <small class="badge" :class="asset.image_status === 'missing' ? 'status-warning' : 'status-success'">{{ assetStatus[asset.image_status] }}</small>
+                  </span>
+                </span>
+              </button>
+            </li>
+          </ul>
         </div>
-        <ShotCloudTest v-if="currentAsset" :key="`${book.book.id}/asset/${currentAsset.asset_id}`"
-          :book-id="book.book.id" :shot-id="currentAsset.asset_id" :disabled="loading || assetBusy || deleting"
-          asset @references-changed="refreshReferences" />
-      </template>
+        <article v-if="currentAsset" class="panel asset-detail">
+          <header class="heading">
+            <div><h3>{{ currentAsset.display_name }}</h3><small>{{ currentAsset.variant_key }}</small></div>
+            <small class="badge" :class="currentAsset.image_status === 'missing' ? 'status-warning' : 'status-success'">{{ assetStatus[currentAsset.image_status] }}</small>
+          </header>
+          <div class="asset-content">
+            <a v-if="currentAsset.image_status !== 'missing'" :href="referenceImageUrl(book.book.id, currentAsset)" target="_blank" rel="noopener">
+              <img class="asset-preview" :src="referenceImageUrl(book.book.id, currentAsset)" :alt="currentAsset.display_name">
+            </a>
+            <div v-else class="asset-preview empty-media"><Images :size="28" /> 缺少参考图</div>
+            <div class="asset-info">
+              <strong>当前参考图</strong>
+              <p>作为 {{ currentAsset.required_by.length }} 个镜头的必需参考。</p>
+              <p v-if="currentAsset.reference_prompt || currentAsset.source_note">{{ currentAsset.reference_prompt || currentAsset.source_note }}</p>
+              <label class="shot-primary asset-upload">
+                <Upload :size="16" /> {{ currentAsset.image_status === 'missing' ? '导入参考图' : '替换参考图' }}
+                <input type="file" accept="image/png,image/jpeg,image/webp" :disabled="assetBusy || loading || deleting" @change="pickReferenceFile">
+              </label>
+              <p v-if="assetBusy" role="status">正在处理参考图…</p>
+            </div>
+          </div>
+          <details v-if="currentAsset.required_by.length" :key="currentAsset.asset_id" class="disclosure" open>
+            <summary>必需参考的镜头（{{ currentAsset.required_by.length }}）</summary>
+            <div class="links">
+              <button v-for="id in currentAsset.required_by" :key="id" type="button"
+                :disabled="assetBusy || deleting" @click="openShot(id)">{{ id }} <ChevronRight :size="14" /></button>
+            </div>
+          </details>
+          <ShotCloudTest :key="`${book.book.id}/asset/${currentAsset.asset_id}`" :book-id="book.book.id"
+            :shot-id="currentAsset.asset_id" :disabled="loading || assetBusy || deleting"
+            :reference-generatable="currentAsset.reference_mode === 'generate' && !!currentAsset.reference_prompt.trim()"
+            :has-reference-image="currentAsset.image_status !== 'missing'" asset @references-changed="refreshReferences" @use-generated-reference="useGeneratedReference" />
+        </article>
+      </div>
     </section>
 
-    <section v-if="book && view === 'issues'" id="workspace-panel-issues" role="tabpanel" tabindex="0" class="panel" aria-labelledby="workspace-tab-issues">
-      <h2 id="issues-title">审核提醒</h2>
-      <p v-if="!book.issues.length" class="empty">此文档没有审核提醒。</p>
-      <ul v-else class="issue-list">
-        <li v-for="issue in book.issues" :key="issue.issue_order">
-          <button v-if="shotIds.has(issue.object_id)" :disabled="loading || saving || deleting"
-            @click="openIssue(issue.object_id)">{{ issue.object_id }} <ChevronRight :size="14" /></button>
-          <strong v-else>{{ issue.object_id }}</strong>
-          <span>{{ issue.detail }}</span>
-        </li>
-      </ul>
+    <section v-if="book && view === 'issues'" id="workspace-panel-issues" role="tabpanel" tabindex="0" aria-labelledby="workspace-tab-issues">
+      <header class="section-heading">
+        <h2>审核提醒</h2><p>按对象查阅工作簿中的提醒，直接定位关联镜头。</p>
+      </header>
+      <div class="panel">
+        <div class="heading issue-toolbar">
+          <div class="subnav" role="group" aria-label="提醒类型">
+            <template v-for="tab in issueTabs" :key="tab.id">
+              <button v-if="tab.id !== 'other' || issueGroups.other.length" type="button"
+                :aria-pressed="issueFilterType === tab.id" @click="issueFilterType = tab.id">
+                {{ tab.label }} {{ tab.id === 'all' ? book.issues.length : issueGroups[tab.id].length }}
+              </button>
+            </template>
+          </div>
+          <label class="shot-search"><Search :size="16" aria-hidden="true" />
+            <input v-model="issueQuery" type="search" aria-label="搜索审核提醒" placeholder="搜索编号或提醒内容">
+          </label>
+        </div>
+        <p v-if="!matchingIssueGroups.length" class="empty" role="status">{{ book.issues.length ? '没有匹配的审核提醒。' : '此文档没有审核提醒。' }}</p>
+        <details v-for="group in matchingIssueGroups" :key="`${issueFilterType}/${group.id}`" class="review-group"
+          :open="group.id === 'shots' || issueFilterType !== 'all' || !!issueQuery.trim()">
+          <summary>{{ group.label }}（{{ group.items.length }}）</summary>
+          <ul class="review-list">
+            <li v-for="issue in group.items" :key="issue.issue_order">
+              <strong>{{ issue.object_id }}</strong><span>{{ issue.detail }}</span>
+              <button v-if="group.id === 'shots'" type="button" :disabled="loading || saving || deleting"
+                @click="openIssue(issue.object_id)">定位镜头 <ChevronRight :size="14" /></button>
+            </li>
+          </ul>
+        </details>
+      </div>
     </section>
 
-    <div v-if="book && batchMode" id="workspace-panel-batch" role="tabpanel" tabindex="0" aria-labelledby="workspace-tab-batch" class="batch-layout" :class="{ 'batch-running': activeBatch }">
-      <section class="panel batch-panel" aria-label="批量生成配置">
-        <form class="batch-controls" @submit.prevent="submitBatch">
-          <h2>创建批次</h2>
+    <section v-if="book && batchMode" id="workspace-panel-batch" role="tabpanel" tabindex="0" aria-labelledby="workspace-tab-batch">
+      <header class="section-heading heading">
+        <div><h2>批量生成</h2><p>跟踪逐镜生成进度，查看并下载合并成片。</p></div>
+        <button class="shot-primary" type="button" aria-haspopup="dialog" :disabled="batchBusy || deleting" @click="openBatchDrawer"><Plus :size="16" /> 创建批次</button>
+      </header>
+      <p v-if="!batchDrawerOpen && (batchResult || batchRefreshError)" role="alert" class="batch-result">
+        {{ batchResult || batchRefreshError }}
+        <button v-if="batchRefreshError" type="button" @click="refreshBatches">重试</button>
+      </p>
+      <div class="batch-layout">
+        <aside class="panel batch-library" aria-label="批量生成记录">
+          <div class="heading"><h3>生成记录</h3><small>{{ batchHistory.length }} 个批次</small></div>
+          <p v-if="!batchHasLoaded && !batchRefreshError" role="status">正在读取批次…</p>
+          <p v-else-if="!batchHistory.length && !batchRefreshError" class="empty">暂无批量生成记录</p>
+          <ul v-else class="batch-history">
+            <li v-for="run in batchHistory" :key="run.id">
+              <button type="button" :aria-pressed="batchId === run.id" :disabled="batchBusy" @click="selectBatch(run.id)">
+                <strong>{{ new Date(run.created_at * 1000).toLocaleString('zh-CN') }}</strong>
+                <span class="badge" :class="{ 'status-success': run.status === 'succeeded', 'status-warning': run.paused || !!run.error }">{{ batchStatus(run) }}</span>
+              </button>
+            </li>
+          </ul>
+        </aside>
+        <article class="panel batch-monitor" aria-label="批次详情">
+          <p v-if="!batchDetails && !batchRefreshError" class="empty" role="status">
+            {{ batchId ? '正在读取批次详情…' : '创建批次后，可在这里查看进度与成片。' }}
+          </p>
+          <template v-if="batchDetails">
+            <div class="heading batch-monitor-heading">
+              <div>
+                <h3>{{ new Date(batchDetails.created_at * 1000).toLocaleString('zh-CN') }}</h3>
+                <small>{{ batchDetails.items.length }} 镜 · <span role="status">{{ batchStatus(batchDetails) }}</span></small>
+              </div>
+              <small>总用时 {{ batchTime(batchDetails.elapsed_ms) }}
+                <span v-if="batchDetails.merge_elapsed_ms != null"> · 合并 {{ batchTime(batchDetails.merge_elapsed_ms) }}</span>
+              </small>
+            </div>
+            <div class="batch-progress">
+              <label><span><strong>图片</strong> {{ batchCompleted.images }} / {{ batchDetails.items.length }}</span>
+                <progress :value="batchCompleted.images" :max="batchDetails.items.length || 1" :class="{ complete: batchCompleted.images === batchDetails.items.length }" />
+              </label>
+              <label><span><strong>视频</strong> {{ batchCompleted.videos }} / {{ batchDetails.items.length }}</span>
+                <progress :value="batchCompleted.videos" :max="batchDetails.items.length || 1" :class="{ complete: batchCompleted.videos === batchDetails.items.length }" />
+              </label>
+              <div class="merge-progress"><span><strong>合并</strong> {{ mergeStatus }}</span>
+                <progress aria-label="合并进度" :value="batchDetails.status === 'merging' ? undefined : Number(batchDetails.status === 'succeeded')" :class="{ complete: batchDetails.status === 'succeeded' }" max="1" />
+              </div>
+            </div>
+            <button v-if="canPauseBatch" type="button" :disabled="batchBusy || deleting"
+              @click="changeBatch(batchDetails.paused ? 'resume' : 'pause')">
+              {{ batchDetails.paused ? '继续生成' : '暂停生成' }}
+            </button>
+            <p v-if="batchDetails.paused" class="notice">已开始提交或在云端运行的任务会继续处理并归档，剩余任务将在继续后执行。</p>
+            <p v-if="batchDetails.error" role="alert">{{ batchDetails.error }}</p>
+            <div v-if="['succeeded', 'merge_failed'].includes(batchDetails.status)" :key="batchDetails.id" class="batch-delivery">
+              <div class="heading delivery-heading">
+                <div><strong>合并成片</strong><small v-if="batchDetails.status === 'succeeded'">MP4 · 片长 {{ batchTime(batchDetails.duration_ms) }}</small>
+                  <small v-else>合并失败，可调整选项后重试。</small></div>
+                <a v-if="batchDetails.status === 'succeeded'" class="shot-primary" :href="mediaBatchVideoUrl(book.book.id, batchDetails.id)" download>
+                  <ArrowDownToLine :size="16" /> 下载 MP4
+                </a>
+              </div>
+              <details class="merge-options">
+                <summary>{{ batchDetails.status === 'merge_failed' ? '重试合并' : '重新合并' }}</summary>
+                <label v-if="canAddMergeNarration">{{ batchDetails.has_narration ? '替换完整配音（可选）' : '添加完整配音（可选）' }}
+                  <input type="file" accept="audio/*,.wav,.mp3,.m4a,.flac,.ogg,.aac" :disabled="batchBusy || !!activeBatch"
+                    @change="mergeNarrationFile = selectedFile($event)">
+                </label>
+                <label><input v-model="useLatestVideos" type="checkbox" :disabled="batchBusy || !!activeBatch"> 使用各镜头最新归档视频</label>
+                <button type="button" :disabled="batchBusy || !!activeBatch || deleting" @click="changeBatch('merge')">
+                  {{ batchDetails.status === 'merge_failed' ? '重试合并' : '重新合并' }}
+                </button>
+              </details>
+            </div>
+            <h3 class="batch-table-title">逐镜明细</h3>
+            <div class="batch-table">
+              <table>
+                <thead><tr><th scope="col">镜头</th><th scope="col">图片状态</th><th scope="col">用时</th><th scope="col">视频状态</th><th scope="col">用时</th></tr></thead>
+                <tbody>
+                  <tr v-for="item in batchPageItems" :key="item.shot_id">
+                    <td>
+                      <button v-if="shotIds.has(item.shot_id)" type="button"
+                        :disabled="deleting || loading || saving || assetBusy" @click="openShot(item.shot_id)">{{ item.shot_id }}</button>
+                      <span v-else>{{ item.shot_id }}（已删除）</span>
+                    </td>
+                    <template v-for="(stage, index) in [item.image, item.video]" :key="index">
+                      <td><span class="badge" :class="{ 'status-success': stage?.status === 'succeeded', 'status-warning': stage?.error }">
+                        {{ stage ? batchLabels[stage.status] || stage.status : '未开始' }}
+                      </span><small v-if="stage?.error">{{ stage.error }}</small></td>
+                      <td>{{ batchTime(stage?.elapsed_ms ?? null) }}</td>
+                    </template>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+            <footer v-if="batchDetails.items.length" class="heading pagination">
+              <small>显示 {{ (batchPage - 1) * batchPageSize + 1 }}–{{ Math.min(batchPage * batchPageSize, batchDetails.items.length) }} / 共 {{ batchDetails.items.length }} 镜</small>
+              <div class="links">
+                <button type="button" aria-label="批次明细上一页" :disabled="batchPage <= 1" @click="batchPage--"><ChevronLeft :size="16" /></button>
+                <button type="button" aria-label="批次明细下一页" :disabled="batchPage >= batchPageCount" @click="batchPage++"><ChevronRight :size="16" /></button>
+              </div>
+            </footer>
+          </template>
+        </article>
+      </div>
+      <dialog ref="batchDialog" class="batch-drawer" aria-labelledby="create-batch-title" @cancel.prevent="closeBatchDrawer" @close="batchDrawerOpen = false">
+        <header class="heading drawer-header">
+          <div><h2 id="create-batch-title">创建批次</h2><p>先生成并归档图片，再生成视频和合并成片。</p></div>
+          <button type="button" aria-label="关闭创建批次" :disabled="batchBusy" autofocus @click="closeBatchDrawer"><X :size="18" /></button>
+        </header>
+        <form v-if="batchDrawerOpen" id="create-shot-batch" class="batch-controls" @submit.prevent="createBatch">
           <fieldset :disabled="batchBusy">
-            <label>生成范围
-              <select v-model="batchScope">
-                <option value="all">全部分镜（{{ book.shots.length }} 镜）</option>
-                <option value="selected">选择镜头（{{ batchShots.length }} 镜）</option>
-              </select>
-            </label>
+            <legend>生成范围</legend>
+            <div class="subnav">
+              <button type="button" :aria-pressed="batchScope === 'all'" @click="batchScope = 'all'">全部 {{ book.shots.length }} 镜</button>
+              <button type="button" :aria-pressed="batchScope === 'selected'" @click="batchScope = 'selected'">选择镜头</button>
+            </div>
           </fieldset>
           <div v-if="batchScope === 'selected'" class="batch-picker">
-            <div class="filters">
+            <label class="shot-search"><Search :size="16" aria-hidden="true" />
               <input v-model="batchQuery" type="search" aria-label="搜索批次镜头" placeholder="搜索编号或画面描述">
+            </label>
+            <div class="filters picker-toolbar">
+              <small>已选 {{ batchShots.length }} / {{ book.shots.length }} 镜</small>
               <button type="button" :disabled="batchBusy || !batchMatches.length" @click="toggleBatchMatches">
-                {{ allBatchMatchesSelected ? '取消选择匹配镜头' : '选择全部匹配镜头' }}
+                {{ allBatchMatchesSelected ? '取消选择筛选结果' : '选择筛选结果' }}
               </button>
               <button type="button" :disabled="batchBusy || !batchShots.length" @click="batchShots = []">清空选择</button>
             </div>
@@ -607,93 +867,43 @@ async function remove(shotId?: string) {
               </label>
             </div>
           </div>
-          <label v-if="canAddBatchNarration">完整配音（可选）
-            <input type="file" accept="audio/*,.wav,.mp3,.m4a,.flac,.ogg,.aac" :disabled="batchBusy"
-              @change="batchNarrationFile = selectedFile($event)">
-          </label>
-          <p>图片全部归档后生成视频。合并时按分镜裁切至 30 fps，上传完整配音后用它作为成片音轨。</p>
-          <p v-if="canAddBatchNarration">配音比末镜最多长 1 秒时，用末帧补齐片尾。</p>
+          <div v-if="canAddBatchNarration" class="narration-picker">
+            <strong>完整配音（可选）</strong>
+            <div class="links">
+              <label class="upload-trigger asset-upload">
+                <Upload :size="16" /> {{ batchNarrationFile ? '更换音频文件' : '选择音频文件' }}
+                <input type="file" aria-label="完整配音" accept="audio/*,.wav,.mp3,.m4a,.flac,.ogg,.aac"
+                  :disabled="batchBusy" @change="batchNarrationFile = selectedFile($event); ($event.target as HTMLInputElement).value = ''">
+              </label>
+              <button v-if="batchNarrationFile" type="button" :disabled="batchBusy" @click="batchNarrationFile = undefined">移除音频</button>
+            </div>
+            <small v-if="batchNarrationFile" role="status">{{ batchNarrationFile.name }}</small>
+          </div>
+          <details class="disclosure">
+            <summary>合并配置与时长规则</summary>
+            <p>图片全部归档后生成视频。合并时按分镜裁切至 30 fps，上传完整配音后用它作为成片音轨。</p>
+            <p v-if="canAddBatchNarration">配音比末镜最多长 1 秒时，用末帧补齐片尾。</p>
+          </details>
           <p v-if="batchBlock" class="notice">
             {{ batchConfigError || batchBlock }}
             <button v-if="batchConfigError" type="button" @click="refreshBatchConfig">重试</button>
             <RouterLink v-else-if="!batchConfigLoading && (!batchConnection?.image_workflow_path || !batchConnection?.video_configured)"
               to="/settings/cloud-gpu#comfyui">前往 ComfyUI 生成配置</RouterLink>
           </p>
-          <button type="submit" class="shot-primary"
-            :disabled="batchBusy || assetBusy || deleting || !batchHasLoaded || !!batchRefreshError || !!batchBlock">
-            开始生成 {{ batchCount }} 镜
-          </button>
+          <p v-if="batchResult || batchRefreshError" class="batch-result" role="alert">
+            {{ batchResult || batchRefreshError }}
+            <button v-if="batchRefreshError" type="button" @click="refreshBatches">重试</button>
+          </p>
         </form>
-        <p v-if="batchResult || batchRefreshError" role="alert" class="batch-result">{{ batchResult || batchRefreshError }}</p>
-      </section>
-      <section class="panel batch-monitor" aria-label="批量生成记录">
-        <h2>生成记录</h2>
-        <p v-if="!batchHasLoaded && !batchRefreshError" role="status">正在读取批次…</p>
-        <p v-else-if="!batchHistory.length && !batchRefreshError" class="empty">暂无批量生成记录</p>
-        <label v-if="batchHistory.length" class="batch-history">批量生成记录
-          <select v-model="batchId" @change="batchDetails = undefined; refreshBatches()">
-            <option v-for="run in batchHistory" :key="run.id" :value="run.id">
-              {{ new Date(run.created_at * 1000).toLocaleString('zh-CN') }} · {{ batchStatus(run) }}
-            </option>
-          </select>
-        </label>
-        <template v-if="batchDetails">
-          <div class="batch-overview">
-            <div class="heading"><strong role="status">{{ batchStatus(batchDetails) }}</strong>
-              <small>总用时 {{ batchTime(batchDetails.elapsed_ms) }}
-                <span v-if="batchDetails.merge_elapsed_ms != null"> · 合并 {{ batchTime(batchDetails.merge_elapsed_ms) }}</span>
-              </small>
-            </div>
-            <div class="batch-progress">
-              <label>图片 {{ batchCompleted.images }} / {{ batchDetails.items.length }}
-                <progress :value="batchCompleted.images" :max="batchDetails.items.length || 1" />
-              </label>
-              <label>视频 {{ batchCompleted.videos }} / {{ batchDetails.items.length }}
-                <progress :value="batchCompleted.videos" :max="batchDetails.items.length || 1" />
-              </label>
-            </div>
-          </div>
-          <button v-if="canPauseBatch" type="button" :disabled="batchBusy || deleting"
-            @click="changeBatch(batchDetails.paused ? 'resume' : 'pause')">
-            {{ batchDetails.paused ? '继续生成' : '暂停生成' }}
+        <footer class="heading drawer-footer">
+          <button type="button" :disabled="batchBusy" @click="closeBatchDrawer">取消</button>
+          <button form="create-shot-batch" type="submit" class="shot-primary"
+            :disabled="batchBusy || assetBusy || deleting || !batchHasLoaded || !!batchRefreshError || !!batchBlock">
+            {{ batchBusy ? '正在提交…' : `开始生成 ${batchCount} 镜` }}
           </button>
-          <p v-if="batchDetails.paused" class="notice">已开始提交或在云端运行的任务会继续处理并归档，剩余任务将在继续后执行。</p>
-          <p v-if="batchDetails.error" role="alert">{{ batchDetails.error }}</p>
-          <div v-if="['succeeded', 'merge_failed'].includes(batchDetails.status)" :key="batchDetails.id">
-            <label v-if="canAddMergeNarration">{{ batchDetails.has_narration ? '替换完整配音（可选）' : '添加完整配音（可选）' }}
-              <input type="file" accept="audio/*,.wav,.mp3,.m4a,.flac,.ogg,.aac" :disabled="batchBusy || !!activeBatch"
-                @change="mergeNarrationFile = selectedFile($event)">
-            </label>
-            <label><input v-model="useLatestVideos" type="checkbox" :disabled="batchBusy || !!activeBatch"> 使用各镜头最新归档视频</label>
-            <button type="button" :disabled="batchBusy || !!activeBatch || deleting" @click="changeBatch('merge')">
-              {{ batchDetails.status === 'merge_failed' ? '重试合并' : '重新合并' }}
-            </button>
-          </div>
-          <a v-if="batchDetails.status === 'succeeded'" class="shot-primary" :href="mediaBatchVideoUrl(book.book.id, batchDetails.id)" download>
-            <ArrowDownToLine :size="16" /> 下载合并 MP4 · 片长 {{ batchTime(batchDetails.duration_ms) }}
-          </a>
-          <div class="batch-table">
-            <table>
-              <thead><tr><th scope="col">镜头</th><th scope="col">图片状态 / 用时</th><th scope="col">视频状态 / 用时</th></tr></thead>
-              <tbody>
-                <tr v-for="item in batchDetails.items" :key="item.shot_id">
-                  <td>
-                    <button v-if="shotIds.has(item.shot_id)" type="button"
-                      :disabled="deleting || loading || saving || assetBusy" @click="openShot(item.shot_id)">{{ item.shot_id }}</button>
-                    <span v-else>{{ item.shot_id }}（已删除）</span>
-                  </td>
-                  <td v-for="(stage, index) in [item.image, item.video]" :key="index">
-                    {{ stage ? batchLabels[stage.status] || stage.status : '未开始' }} · {{ batchTime(stage?.elapsed_ms ?? null) }}
-                    <small v-if="stage?.error">{{ stage.error }}</small>
-                  </td>
-                </tr>
-              </tbody>
-            </table>
-          </div>
-        </template>
-
-      </section>
-    </div>
+        </footer>
+      </dialog>
+    </section>
 
     <div v-if="book" v-show="view === 'shots'" id="workspace-panel-shots" role="tabpanel" tabindex="0" aria-labelledby="workspace-tab-shots" class="workspace-grid">
       <section class="panel shot-list" aria-labelledby="shot-list-title">
@@ -721,9 +931,9 @@ async function remove(shotId?: string) {
               <small v-if="issueCounts.has(shot.shot_id)" class="warning-text">{{ issueCounts.get(shot.shot_id) }} 条提醒</small></span>
           </button>
         </div>
-        <footer v-if="pages > 1" class="heading pagination">
+        <footer v-if="filtered.length" class="heading pagination">
           <button aria-label="上一页" :disabled="page <= 1" @click="page--"><ChevronLeft :size="17" /></button>
-          <span>第 {{ page }} / {{ pages }} 页</span>
+          <span>{{ (page - 1) * pageSize + 1 }}–{{ Math.min(page * pageSize, filtered.length) }} / {{ filtered.length }} 镜</span>
           <button aria-label="下一页" :disabled="page >= pages" @click="page++"><ChevronRight :size="17" /></button>
         </footer>
       </section>
@@ -741,9 +951,10 @@ async function remove(shotId?: string) {
               <div class="links">
                 <button class="back-to-list" @click="returnToShotList">镜头列表</button>
                 <button aria-label="上一镜" :disabled="shotIndex <= 0 || deleteBlocked" @click="moveShot(-1)"><ChevronLeft :size="17" /></button>
+                <small v-if="shotIndex >= 0">{{ shotIndex + 1 }} / {{ filtered.length }}</small>
                 <button aria-label="下一镜" :disabled="shotIndex < 0 || shotIndex >= filtered.length - 1 || deleteBlocked" @click="moveShot(1)"><ChevronRight :size="17" /></button>
-                <details class="document-actions">
-                  <summary>镜头操作</summary>
+                <details :key="detail.shot.shot_id" class="document-actions">
+                  <summary class="action-trigger" aria-label="镜头操作" title="镜头操作"><MoreHorizontal :size="18" /></summary>
                   <button type="button" class="shot-danger" :disabled="deleteBlocked" @click="remove(detail.shot.shot_id)">删除镜头</button>
                 </details>
               </div>
@@ -761,16 +972,18 @@ async function remove(shotId?: string) {
                 <button :aria-pressed="shotTab === 'prompts'" @click="shotTab = 'prompts'">提示词与描述<span v-if="dirty" class="dirty-dot" title="有未保存修改"></span></button>
                 <button :aria-pressed="shotTab === 'context'" @click="shotTab = 'context'">字幕与参考<span v-if="shotIssues.length" class="warning-text"> · {{ shotIssues.length }} 条提醒</span></button>
               </div>
-              <form v-show="shotTab === 'prompts'" @submit.prevent="save">
-                <label v-for="field in fields" :key="field.key" class="editor">
+              <form v-show="shotTab === 'prompts'" id="shot-editor" @submit.prevent="save">
+                <label v-for="field in promptFields" :key="field.key" class="editor">
                   {{ field.label }}
                   <textarea v-model="draft[field.key]" :rows="field.rows" :placeholder="field.empty"
                     maxlength="32767" :disabled="saving || deleting" />
                 </label>
-                <div class="save-bar">
-                  <button class="shot-primary" :disabled="!dirty || saving || loading || deleting">{{ saving ? '保存中…' : '保存更改' }}</button>
-                  <span role="status" :class="{ 'warning-text': dirty }">{{ dirty ? '有未保存的修改' : feedback }}</span>
-                </div>
+                <details :key="detail.shot.shot_id" class="editor-note" :open="!!detail.shot.review_note">
+                  <summary>审核备注</summary>
+                  <label class="editor">
+                    <textarea v-model="draft.review_note" aria-label="审核备注" rows="3" maxlength="32767" :disabled="saving || deleting" />
+                  </label>
+                </details>
               </form>
               <div v-show="shotTab === 'context'" class="shot-context">
                 <button v-if="detail.shot.reuse_shot_id" :disabled="saving || loading" @click="openShot(detail.shot.reuse_shot_id)">
@@ -806,8 +1019,15 @@ async function remove(shotId?: string) {
 
             <ShotCloudTest :key="`${book.book.id}/${selected}`" :book-id="book.book.id" :shot-id="selected"
               :disabled="dirty || saving || loading || assetBusy || batchBusy || deleting" :references="detail.references" :visible="view === 'shots'"
-              @references-changed="refreshReferences" />
+              @references-changed="refreshReferences" @open-reference="showAsset" />
           </div>
+          <footer v-show="shotTab === 'prompts' || dirty" class="save-bar">
+            <span role="status" :class="{ 'warning-text': dirty }">{{ dirty ? '有未保存的修改' : feedback }}</span>
+            <div class="links">
+              <button type="button" :disabled="!dirty || saving || deleting" @click="resetDraft">撤销修改</button>
+              <button form="shot-editor" class="shot-primary" :disabled="!dirty || saving || loading || deleting">{{ saving ? '保存中…' : '保存更改' }}</button>
+            </div>
+          </footer>
         </template>
       </section>
     </div>
@@ -818,7 +1038,7 @@ async function remove(shotId?: string) {
 .heading, .links, .book-meta, .save-bar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .heading { justify-content: space-between; }
 .page-heading { margin-bottom: 18px; }
-.page-heading.book-workspace-heading { position: sticky; top: 0; z-index: 5; gap: 4px 16px; min-height: 0; margin-bottom: 12px; padding-block: 10px 0; }
+.page-heading.book-workspace-heading { position: sticky; top: 0; z-index: 5; gap: 8px 16px; min-height: 0; margin-bottom: 16px; padding-block: 12px 4px; }
 .book-heading { display: flex; align-items: flex-start; gap: 10px; flex: 1 1 260px; min-width: 0; }
 .book-workspace-heading > .book-heading { flex-basis: 170px; }
 .book-heading-text { min-width: 0; overflow-wrap: anywhere; }
@@ -828,10 +1048,10 @@ h3 { font-size: 14px; }
 p { line-height: 1.6; }
 .page-heading p, .muted, small, .book-meta { color: var(--ink-soft); }
 .page-heading p { margin: 0; }
-.panel { min-width: 0; padding: 18px; background: var(--surface); border: 1px solid var(--line); border-radius: 13px; box-shadow: var(--shadow-card); }
-.editor, .batch-controls label, .batch-history { font-weight: 600; }
-.book-back { display: inline-grid; place-items: center; flex: none; width: 36px; height: 36px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); color: var(--primary); }
-.book-back:hover { background: var(--surface-soft); border-color: var(--line-strong); }
+.panel { min-width: 0; padding: 18px; background: var(--surface); border: 1px solid var(--line); border-radius: 12px; }
+.editor { font-weight: 600; }
+.book-back { display: inline-flex; align-items: center; gap: 4px; min-height: 24px; margin-bottom: 4px; color: var(--primary); font-size: 13px; font-weight: 650; text-decoration: none; }
+.book-back:hover { text-decoration: underline; }
 .book-meta { gap: 4px 12px; font-size: 12px; }
 button, .shot-primary, summary { cursor: pointer; }
 button, .shot-primary { display: inline-flex; justify-content: center; align-items: center; gap: 6px; min-height: 36px; padding: 6px 11px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); color: inherit; }
@@ -841,11 +1061,12 @@ button:disabled { opacity: .52; cursor: default; }
 .shot-primary:hover:not(:disabled) { background: var(--primary-hover); border-color: var(--primary-hover); color: #fff; }
 .shot-danger { color: #a42335; }
 .document-actions { position: relative; }
-.document-actions summary { font-size: 13px; color: var(--ink-soft); white-space: nowrap; padding: 7px 2px; }
+.document-actions .action-trigger { display: grid; place-items: center; width: 36px; height: 36px; border: 1px solid var(--line); border-radius: 8px; color: var(--ink-soft); list-style: none; }
+.document-actions[open] .action-trigger, .document-actions .action-trigger:hover { background: var(--surface-soft); }
 .document-actions button { position: absolute; right: 0; top: 100%; z-index: 3; white-space: nowrap; box-shadow: var(--shadow-card); }
 .workspace-nav { display: flex; flex: 0 0 100%; gap: 4px; min-width: 0; overflow-x: auto; scrollbar-width: thin; }
-.workspace-nav button { flex: none; min-height: 36px; padding: 5px 10px; border: 0; border-bottom: 2px solid transparent; border-radius: 6px 6px 0 0; background: transparent; color: var(--ink-soft); font-size: 13px; font-weight: 600; white-space: nowrap; }
-.workspace-nav button[aria-selected=true] { border-bottom-color: var(--primary); background: var(--primary-soft); color: var(--primary); }
+.workspace-nav button { flex: none; min-height: 36px; padding: 5px 10px; border: 0; border-radius: 7px; background: transparent; color: var(--ink-soft); font-size: 13px; font-weight: 600; white-space: nowrap; }
+.workspace-nav button[aria-selected=true] { background: var(--primary-soft); color: var(--primary); }
 .workspace-nav button:focus-visible { outline-offset: -2px; }
 .subnav button[aria-pressed=true] { background: var(--primary-soft); border-color: #bdd1ff; color: #1747a7; }
 .workspace-nav small { color: inherit; padding: 1px 5px; background: var(--surface-soft); border-radius: 6px; }
@@ -861,14 +1082,14 @@ button:disabled { opacity: .52; cursor: default; }
 select, input:not([type=checkbox]), textarea { color: inherit; border: 1px solid var(--line-strong); border-radius: 8px; background: var(--surface); padding: 8px 10px; width: 100%; min-width: 0; font: inherit; }
 :where(button, a, select, input, textarea, summary):focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
 .check { display: inline-flex; gap: 5px; align-items: center; font-size: 12px; }
-.shot-rows { display: grid; gap: 5px; overflow: auto; max-height: min(58vh, 630px); padding: 2px; }
-.shot-row { width: 100%; display: grid; justify-content: stretch; gap: 5px; text-align: left; padding: 9px; }
+.shot-rows { display: grid; overflow: auto; max-height: min(59vh, 620px); padding: 2px; }
+.shot-row { line-height: 1.3; width: 100%; display: grid; justify-content: stretch; gap: 2px; text-align: left; padding: 6px 9px; border-color: transparent; border-bottom-color: var(--line); }
 .shot-row.selected { box-shadow: inset 3px 0 var(--primary); border-color: #bdd1ff; background: var(--primary-soft); }
-.shot-description { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; overflow-wrap: anywhere; color: #39465a; font-size: 13px; }
+.shot-description { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 1; overflow: hidden; overflow-wrap: anywhere; color: #39465a; font-size: 13px; }
 .badge { border-radius: 5px; padding: 2px 5px; background: var(--surface-soft); color: var(--ink-soft); }
 .warning-text { color: #87580e; }
 .pagination { font-size: 12px; }
-.details-panel { overflow-wrap: anywhere; container-type: inline-size; }
+.details-panel { overflow-wrap: anywhere; container-type: inline-size; padding-bottom: 0; }
 .shot-detail-header { padding-bottom: 13px; border-bottom: 1px solid var(--line); margin-bottom: 14px; }
 .back-to-list { display: none; }
 .shot-detail-header h2 { font-size: 22px; }
@@ -877,53 +1098,114 @@ select, input:not([type=checkbox]), textarea { color: inherit; border: 1px solid
 .subnav button { font-size: 13px; }
 .dirty-dot { width: 7px; height: 7px; border-radius: 50%; background: #ad6a00; }
 .editor { display: grid; gap: 6px; margin-top: 12px; font-size: 13px; }
-.editor textarea { resize: vertical; line-height: 1.55; font-weight: 400; }
-.save-bar { margin-top: 14px; padding: 9px 0; background: var(--surface); position: sticky; bottom: 0; z-index: 1; }
+.editor-note { margin-top: 12px; color: var(--ink-soft); font-size: 13px; }
+.editor textarea { resize: vertical; line-height: 1.5; font-weight: 400; background: var(--surface-soft); }
+.save-bar { justify-content: space-between; margin: 14px -18px 0; padding: 10px 18px; border-top: 1px solid var(--line); border-radius: 0 0 12px 12px; background: var(--surface); position: sticky; bottom: 0; z-index: 3; }
 .shot-context { padding-top: 12px; }
 .reference-list, .issue-list { list-style: none; padding: 0; margin: 10px 0 0; }
 .reference-list li, .issue-list li { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; border-top: 1px solid var(--line); padding: 10px 0; overflow-wrap: anywhere; }
 .cues { max-height: 280px; overflow: auto; }
 .reference-thumb { display: block; width: 100px; aspect-ratio: 16 / 10; object-fit: contain; background: var(--surface-soft); border-radius: 6px; }
-.asset-content { display: grid; grid-template-columns: min(40%, var(--storyboard-preview-width)) minmax(0, 1fr); align-items: start; gap: 18px; margin-top: 14px; }
-.asset-content > :first-child { max-width: var(--storyboard-preview-width); }
-.asset-content h3 { margin-top: 0; overflow-wrap: anywhere; }
-.asset-preview { display: block; width: 100%; aspect-ratio: 16 / 9; object-fit: contain; background: var(--surface-soft); border-radius: 10px; }
-.empty-media { display: grid; place-content: center; justify-items: center; gap: 7px; color: var(--ink-soft); }
-.disclosure, .batch-picker, .batch-overview { padding: 12px; border: 1px solid var(--line); border-radius: 9px; margin-top: 12px; }
+.section-heading { margin: 18px 0 16px; }
+.section-heading h2 { font-size: 24px; line-height: 1.3; }
+.section-heading p { color: var(--ink-soft); margin: 4px 0 0; }
+.status-success { color: #17684f; background: #e8f5ee; }
+.status-warning { color: #89500a; background: #fff2db; }
+.asset-layout, .batch-layout { display: grid; gap: 14px; align-items: start; }
+.asset-list, .batch-library { padding: 14px; }
+.asset-filters { display: grid; grid-template-columns: minmax(0, 1fr) minmax(116px, .55fr); align-items: center; gap: 8px; }
+.asset-rows, .batch-history { list-style: none; padding: 0; margin: 12px 0 0; max-height: min(64vh, 620px); overflow: auto; }
+.asset-row { width: 100%; display: flex; justify-content: start; gap: 10px; text-align: left; border-color: transparent; border-bottom-color: var(--line); padding: 9px 7px; }
+.asset-row[aria-pressed=true], .batch-history button[aria-pressed=true] { background: var(--primary-soft); color: var(--primary); border-color: #bdd1ff; }
+.asset-thumb { display: grid; place-items: center; flex: 0 0 52px; height: 52px; border-radius: 7px; background: var(--surface-soft); color: var(--ink-soft); overflow: hidden; }
+.asset-thumb img { width: 100%; height: 100%; object-fit: cover; }
+.asset-row-text { display: grid; flex: 1; gap: 2px; min-width: 0; overflow-wrap: anywhere; }
+.asset-row-meta { display: flex; align-items: center; justify-content: space-between; gap: 3px 6px; flex-wrap: wrap; }
+.asset-detail h3, .batch-monitor-heading h3 { margin: 0 0 3px; font-size: 20px; overflow-wrap: anywhere; }
+.asset-content { display: grid; grid-template-columns: minmax(0, 1.45fr) minmax(0, 1fr); align-items: start; gap: 16px; margin-top: 14px; }
+.asset-info { overflow-wrap: anywhere; }
+.asset-info p { margin: 6px 0 10px; color: var(--ink-soft); white-space: pre-wrap; }
+.asset-preview { display: block; width: 100%; aspect-ratio: 16 / 9; object-fit: contain; background: #182131; border-radius: 8px; }
+.empty-media { display: grid; place-content: center; justify-items: center; gap: 7px; color: var(--ink-soft); background: var(--surface-soft); }
+.asset-upload { position: relative; }
+.asset-upload:focus-within { outline: 2px solid var(--primary); outline-offset: 2px; }
+.asset-upload input[type=file] { position: absolute; opacity: 0; inset: 0; cursor: inherit; }
+.asset-upload:has(input:disabled) { opacity: .52; cursor: default; }
+.disclosure, .batch-picker { padding: 12px; border: 1px solid var(--line); border-radius: 8px; margin: 12px 0; }
 .disclosure .links { margin-top: 8px; }
-.batch-controls fieldset { border: 0; padding: 0; margin: 12px 0; display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 225px), 1fr)); gap: 12px; }
-.batch-controls label, .batch-history, .batch-progress label { display: grid; gap: 5px; min-width: 0; }
-.batch-picker .filters input { flex: 1 1 180px; }
-.batch-options { max-height: 260px; overflow: auto; margin-top: 8px; }
-.batch-options label { display: flex; align-items: baseline; gap: 8px; padding: 7px 2px; border-top: 1px solid var(--line); font-weight: 400; overflow-wrap: anywhere; }
-.batch-options strong { flex-shrink: 0; }
-.batch-layout { display: grid; gap: 14px; align-items: start; }
-.batch-running .batch-monitor { grid-row: 1; }
-@container (min-width: 1050px) {
-  .batch-layout { grid-template-columns: minmax(320px, .9fr) minmax(0, 1.1fr); }
-  .batch-running { grid-template-columns: minmax(0, 1.1fr) minmax(320px, .9fr); }
-  .batch-running .batch-monitor { grid-column: 1; }
-  .batch-running .batch-panel { grid-column: 2; grid-row: 1; }
-}
-.batch-history { max-width: 480px; margin-top: 12px; }
-.batch-overview { margin-bottom: 10px; background: var(--surface-soft); }
-.batch-progress { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; margin-top: 8px; }
-progress { width: 100%; accent-color: var(--primary); }
-.batch-table { overflow: auto; max-height: 380px; margin-top: 12px; border: 1px solid var(--line); border-radius: 9px; }
-.batch-table table { width: 100%; min-width: 360px; border-collapse: collapse; text-align: left; }
-.batch-table th, .batch-table td { border-bottom: 1px solid var(--line); padding: 8px; vertical-align: top; }
-.batch-table th { position: sticky; top: 0; background: var(--surface-soft); }
+.issue-toolbar { margin-bottom: 12px; }
+.issue-toolbar .shot-search { flex: 0 1 350px; }
+.review-group { border: 1px solid var(--line); border-radius: 8px; margin-top: 9px; overflow: hidden; }
+.review-group summary { padding: 11px 13px; background: var(--surface-soft); font-weight: 650; }
+.review-list { padding: 0; margin: 0; list-style: none; }
+.review-list li { display: grid; grid-template-columns: minmax(100px, .24fr) minmax(0, 1fr) auto; align-items: start; gap: 12px; padding: 13px; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
+.review-list span { white-space: pre-wrap; }
+.batch-library h3, .batch-table-title { margin: 0; font-size: 16px; }
+.batch-history button { display: grid; justify-items: start; justify-content: stretch; text-align: left; width: 100%; gap: 6px; padding: 10px; }
+.batch-history li + li { margin-top: 5px; }
+.batch-progress { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; margin: 14px 0; }
+.batch-progress > * { display: grid; gap: 8px; padding: 10px; background: var(--surface-soft); border: 1px solid var(--line); border-radius: 8px; min-width: 0; }
+.batch-progress span { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 3px 8px; font-size: 13px; }
+progress { width: 100%; height: 8px; accent-color: var(--primary); }
+progress.complete { accent-color: #218162; }
+.batch-delivery { margin: 14px 0; padding: 13px; background: var(--primary-soft); border: 1px solid #d6e4ff; border-radius: 8px; }
+.delivery-heading small { display: block; margin-top: 4px; }
+.merge-options { margin-top: 8px; }
+.merge-options summary { width: fit-content; color: var(--primary); }
+.merge-options label { display: block; margin: 9px 0; }
+.merge-options input[type=file] { display: block; margin-top: 4px; }
+.batch-table-title { margin-top: 16px; }
+.batch-table { overflow: auto; margin-top: 8px; border: 1px solid var(--line); border-radius: 8px; }
+.batch-table table { width: 100%; min-width: 470px; border-collapse: collapse; text-align: left; }
+.batch-table th, .batch-table td { border-bottom: 1px solid var(--line); padding: 9px; vertical-align: top; }
+.batch-table tr:last-child td { border-bottom: 0; }
+.batch-table th { background: var(--surface-soft); }
 .batch-table small { display: block; overflow-wrap: anywhere; }
+.batch-table td button { color: var(--primary); border-color: transparent; padding: 0; min-height: 24px; }
+.batch-monitor .pagination { margin-top: 8px; }
+.batch-drawer { position: fixed; inset: 0 0 0 auto; margin: 0; width: min(520px, 100%); height: 100%; max-width: none; max-height: none; box-sizing: border-box; border: 0; padding: 0; background: var(--surface); color: var(--ink); box-shadow: -8px 0 30px #0002; }
+.batch-drawer[open] { display: flex; flex-direction: column; }
+.batch-drawer::backdrop { background: #19253745; }
+:global(body:has(.batch-drawer[open])) { overflow: hidden; }
+.drawer-header, .drawer-footer { flex: none; padding: 16px 22px; }
+.drawer-header { border-bottom: 1px solid var(--line); }
+.drawer-header h2 { font-size: 22px; }
+.drawer-header p { margin: 4px 0 0; color: var(--ink-soft); }
+.drawer-footer { border-top: 1px solid var(--line); }
+.batch-controls { flex: 1; overflow: auto; overscroll-behavior: contain; padding: 16px 22px; }
+.batch-controls fieldset { border: 0; padding: 0; margin: 0 0 12px; min-width: 0; }
+.batch-controls legend { padding: 0; margin-bottom: 8px; font-weight: 650; }
+.narration-picker { display: grid; gap: 8px; overflow-wrap: anywhere; }
+.upload-trigger { display: inline-flex; align-items: center; gap: 6px; min-height: 36px; padding: 6px 11px; border: 1px solid var(--line); border-radius: 8px; cursor: pointer; }
+.picker-toolbar { margin-top: 8px; }
+.picker-toolbar small { margin-right: auto; }
+.picker-toolbar button { min-height: 30px; font-size: 12px; }
+.batch-options { max-height: 270px; overflow: auto; margin-top: 8px; }
+.batch-options label { display: flex; align-items: baseline; gap: 8px; padding: 9px 2px; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
+.batch-options strong { flex-shrink: 0; }
+@container (min-width: 810px) {
+  .asset-layout { grid-template-columns: minmax(270px, 1fr) minmax(0, 1.95fr); }
+  .batch-layout { grid-template-columns: minmax(225px, .33fr) minmax(0, 1fr); }
+}
 .notice, .shot-error, .batch-result { padding: 10px 12px; border-radius: 8px; overflow-wrap: anywhere; white-space: pre-wrap; }
 .notice { background: var(--primary-soft); }
 .shot-error, .batch-result { color: #a42335; background: #fff0f2; }
 .empty { padding: 10px; color: var(--ink-soft); }
-@container (min-width: 740px) { .shot-detail-grid { grid-template-columns: minmax(0, 1.05fr) minmax(0, 1fr); } }
+@container (min-width: 730px) {
+  .shot-detail-grid { grid-template-columns: minmax(0, 1.08fr) minmax(0, 1fr); }
+  .shot-detail-grid > :last-child { border-left: 1px solid var(--line); padding-left: 16px; }
+}
 @container (min-width: 691px) { .shot-list { position: sticky; top: calc(var(--workspace-heading-height) + 12px); } }
 @container (max-width: 690px) {
   .workspace-grid, .asset-content { grid-template-columns: minmax(0, 1fr); }
   .shot-rows { max-height: 230px; }
-  .save-bar { position: static; }
+  .save-bar { bottom: var(--mobile-nav-height, 0px); }
+  .review-list li { grid-template-columns: minmax(0, 1fr); gap: 5px; }
+  .review-list button { justify-self: start; }
   .back-to-list { display: inline-flex; }
+}
+@container (max-width: 420px) {
+  .asset-filters { grid-template-columns: minmax(0, 1fr); }
+  .batch-progress { grid-template-columns: minmax(0, 1fr); }
 }
 </style>

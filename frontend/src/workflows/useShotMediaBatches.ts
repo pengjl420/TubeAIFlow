@@ -170,7 +170,7 @@ export function useShotMediaBatches({ book, batchMode, dirty, assetBusy, deletin
   }
 
   async function submitBatch() {
-    if (!book.value || deleting.value || batchBusy.value || assetBusy.value || !batchHasLoaded.value || batchRefreshError.value || batchBlock.value) return
+    if (!book.value || deleting.value || batchBusy.value || assetBusy.value || !batchHasLoaded.value || batchRefreshError.value || batchBlock.value) return false
     const bookId = book.value.book.id
     batchBusy.value = true
     batchResult.value = ''
@@ -181,13 +181,16 @@ export function useShotMediaBatches({ book, batchMode, dirty, assetBusy, deletin
         shot_ids: batchScope.value === 'selected' ? batchShots.value : undefined,
         narration_id: await narrationId(bookId, batchNarrationFile.value),
       })
-      if (book.value?.book.id !== bookId) return
+      if (book.value?.book.id !== bookId) return false
       batchRequestId = ''
+      batchNarrationFile.value = undefined
       batchId.value = batch.id
       batchDetails.value = undefined
       await refreshBatches()
+      return true
     } catch (reason) {
       batchResult.value = (reason as Error).message
+      return false
     } finally {
       batchBusy.value = false
     }

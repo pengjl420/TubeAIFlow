@@ -109,10 +109,17 @@ def list_books(session: Session = Depends(get_session)):
 
 @router.get("/{book_id}")
 def get_book(book_id: str, session: Session = Depends(get_session)):
+    book = _require(session, book_id)
+    issues = session.exec(
+        select(BookIssue, BookCue.cue_id)
+        .outerjoin(BookCue, (BookCue.book_id == BookIssue.book_id) & (BookCue.cue_id == BookIssue.object_id))
+        .where(BookIssue.book_id == book_id)
+        .order_by(BookIssue.issue_order)
+    )
     return {"success": True, "data": {
-        "book": _require(session, book_id),
+        "book": book,
         "shots": session.exec(select(BookShot).where(BookShot.book_id == book_id).order_by(BookShot.shot_order)).all(),
-        "issues": session.exec(select(BookIssue).where(BookIssue.book_id == book_id).order_by(BookIssue.issue_order)).all(),
+        "issues": [{**issue.model_dump(), "is_cue": cue_id is not None} for issue, cue_id in issues],
     }}
 
 

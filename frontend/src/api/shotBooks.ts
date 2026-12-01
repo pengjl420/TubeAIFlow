@@ -28,7 +28,7 @@ export interface Shot extends ShotFields {
   reuse_shot_id: string
 }
 
-interface Issue { issue_order: number; object_id: string; code: string; detail: string }
+interface Issue { issue_order: number; object_id: string; code: string; detail: string; is_cue?: boolean }
 interface Cue { cue_id: string; text_original: string; start_ms: number; end_ms: number }
 export interface BookAsset {
   asset_id: string
@@ -93,6 +93,8 @@ export const uploadReference = async (book: string, asset: string, file: File) =
   form.append('file', file)
   return unwrap<BookAsset>(await apiClient.put(`${assetPath(book, asset)}/image`, form, { timeout: 60000 }))
 }
+export const selectGeneratedReference = async (book: string, asset: string, jobId: string, filename: string) =>
+  unwrap<BookAsset>(await apiClient.post(`${assetPath(book, asset)}/image/from-job`, { job_id: jobId, filename }))
 export const setReferenceRequirement = async (book: string, shot: string, asset: string, required: boolean) =>
   unwrap<boolean>(await apiClient.put(`${shotPath(book, shot)}/references/${encodeURIComponent(asset)}`, { required }))
 

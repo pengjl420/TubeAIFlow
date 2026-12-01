@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { onBeforeRouteLeave, onBeforeRouteUpdate, useRoute } from 'vue-router'
-import { AlertTriangle, AudioLines, CheckCircle2, ChevronDown, Download, LockKeyhole, RefreshCw, Save } from 'lucide-vue-next'
+import { AlertTriangle, AudioLines, CheckCircle2, ChevronDown, ChevronRight, Copy, Download, FolderOpen, LockKeyhole, RefreshCw, Save, Terminal } from 'lucide-vue-next'
 
 import { rememberApiAddress } from '../../api/client'
 import {
@@ -17,14 +17,16 @@ import {
   type SystemSettings,
   selectDirectory,
 } from '../../api/settings'
-import { confirmAction, usePageFeedback } from '../../services/feedback'
+import { confirmAction, showToast, usePageFeedback } from '../../services/feedback'
 
 const voiceEngines = [
-  { name: 'IndexTTS', language: '中文', root: 'index_tts_root', python: 'index_tts_python', model: 'index_tts_model_dir', device: 'index_tts_device', defaultOpen: true },
+  { name: 'IndexTTS', language: '中文', root: 'index_tts_root', python: 'index_tts_python', model: 'index_tts_model_dir', device: 'index_tts_device' },
   { name: 'MOSS-TTS', language: '英文', root: 'moss_tts_root', python: 'moss_tts_python', model: 'moss_tts_model_dir', tokenizer: 'moss_tts_codec_dir', device: 'moss_tts_device' },
   { name: 'CosyVoice', language: '粤语', root: 'cosyvoice_root', python: 'cosyvoice_python', model: 'cosyvoice_model_dir' },
   { name: 'Qwen3-TTS', language: '兼容引擎', root: 'qwen_tts_root', python: 'qwen_tts_python', model: 'qwen_tts_model_dir', device: 'qwen_tts_device' },
 ] as const
+type VoiceEngine = typeof voiceEngines[number]
+const selectedEngine = ref<VoiceEngine>(voiceEngines[0])
 
 const route = useRoute()
 const section = computed(() => String(route.params.section || 'general'))
@@ -53,6 +55,25 @@ usePageFeedback(error, message, { errorTitle: '系统设置操作失败', messag
 
 const currentSnapshot = computed(() => settings.value ? JSON.stringify(settings.value) : '')
 const dirty = computed(() => Boolean(settings.value && savedSnapshot.value && currentSnapshot.value !== savedSnapshot.value))
+const savedSettings = computed(() => savedSnapshot.value ? JSON.parse(savedSnapshot.value) as SystemSettings : null)
+const modifiedEngines = computed(() => {
+  const current = settings.value
+  const saved = savedSettings.value
+  if (!current || !saved) return []
+  return voiceEngines.filter(engine => {
+    const keys = [engine.root, engine.python, ...('device' in engine ? [engine.device] : [])]
+    return keys.some(key => current[key] !== saved[key])
+  }).map(engine => engine.name)
+})
+
+async function copyEnginePath(path: string) {
+  try {
+    await navigator.clipboard.writeText(path)
+    showToast({ title: '路径已复制', tone: 'success' })
+  } catch {
+    showToast({ title: '无法复制路径', description: '请选中路径后手动复制。', tone: 'warning' })
+  }
+}
 const validationErrors = computed(() => {
   const value = settings.value
   if (!value) return []
@@ -235,49 +256,78 @@ onBeforeUnmount(() => { if (cleanupTimer) clearInterval(cleanupTimer) })
 
       <div v-else-if="section === 'tts'" class="engine-settings-panel">
         <div class="engine-settings-grid">
-          <details
-            v-for="engine in voiceEngines"
-            :key="engine.name"
-            class="setting-card engine-settings"
-            :open="'defaultOpen' in engine && engine.defaultOpen"
-          >
-            <summary>
+          <div class="setting-card engine-settings-list" role="group" aria-label="选择配音引擎">
+            <button
+              v-for="engine in voiceEngines"
+              :key="engine.name"
+              type="button"
+              :aria-pressed="selectedEngine.name === engine.name"
+              aria-controls="engine-settings-detail"
+              @click="selectedEngine = engine"
+            >
               <span class="engine-settings-icon"><AudioLines :size="20" aria-hidden="true" /></span>
               <span class="engine-settings-title">
                 <strong>{{ engine.name }}</strong>
-                <small>{{ engine.language }}</small>
+                <span class="engine-settings-meta">
+                  <small>{{ engine.language }}</small>
+                  <small v-if="modifiedEngines.includes(engine.name)" class="engine-settings-dirty">未保存</small>
+                </span>
               </span>
-              <ChevronDown class="engine-settings-chevron" :size="18" aria-hidden="true" />
-            </summary>
-            <div class="engine-settings-fields">
-              <label>
-                <span>根目录</span>
-                <input v-model="settings[engine.root]" :title="settings[engine.root] ?? undefined" />
-              </label>
-              <label>
-                <span>Python</span>
-                <input v-model="settings[engine.python]" :title="settings[engine.python] ?? undefined" />
-              </label>
-              <label>
-                <span>模型目录</span>
-                <span class="engine-settings-readonly">
-                  <input :value="settings[engine.model]" :title="settings[engine.model] ?? undefined" readonly />
-                  <LockKeyhole :size="14" aria-hidden="true" />
-                </span>
-              </label>
-              <label v-if="'tokenizer' in engine">
-                <span>音频 Tokenizer</span>
-                <span class="engine-settings-readonly">
-                  <input :value="settings[engine.tokenizer]" :title="settings[engine.tokenizer] ?? undefined" readonly />
-                  <LockKeyhole :size="14" aria-hidden="true" />
-                </span>
-              </label>
-              <label v-if="'device' in engine">
-                <span>设备</span>
-                <input class="engine-settings-device" v-model="settings[engine.device]" />
-              </label>
-            </div>
-          </details>
+              <ChevronRight class="engine-settings-chevron" :size="16" aria-hidden="true" />
+            </button>
+          </div>
+          <article id="engine-settings-detail" class="setting-card engine-settings-detail" aria-labelledby="engine-settings-title">
+            <header class="engine-settings-header">
+              <span class="engine-settings-icon"><AudioLines :size="22" aria-hidden="true" /></span>
+              <div>
+                <h3 id="engine-settings-title">{{ selectedEngine.name }}</h3>
+                <p>{{ selectedEngine.language }}</p>
+              </div>
+            </header>
+            <section :key="selectedEngine.name" class="engine-settings-section" aria-labelledby="engine-runtime-title">
+              <h4 id="engine-runtime-title"><Terminal :size="16" aria-hidden="true" />运行环境</h4>
+              <div class="engine-settings-fields">
+                <label>
+                  <span>引擎根目录</span>
+                  <input v-model="settings[selectedEngine.root]" :title="settings[selectedEngine.root] ?? undefined" spellcheck="false" />
+                </label>
+                <label>
+                  <span>Python 可执行文件</span>
+                  <input v-model="settings[selectedEngine.python]" :title="settings[selectedEngine.python] ?? undefined" spellcheck="false" />
+                </label>
+                <label v-if="'device' in selectedEngine">
+                  <span>运行设备</span>
+                  <input class="engine-settings-device" v-model="settings[selectedEngine.device]" placeholder="如 cuda:0" spellcheck="false" />
+                </label>
+              </div>
+            </section>
+            <section class="engine-settings-section" aria-labelledby="engine-models-title">
+              <h4 id="engine-models-title"><FolderOpen :size="16" aria-hidden="true" />模型文件</h4>
+              <p class="engine-settings-note"><LockKeyhole :size="13" aria-hidden="true" />路径由 TubeAiFolw 管理，只读</p>
+              <div class="engine-settings-fields">
+                <div
+                  v-for="field in [
+                    { key: selectedEngine.model, label: '模型目录' },
+                    ...('tokenizer' in selectedEngine ? [{ key: selectedEngine.tokenizer, label: '音频 Tokenizer' }] : []),
+                  ]"
+                  :key="field.key"
+                  class="engine-settings-fields-item"
+                >
+                  <label :for="field.key">{{ field.label }}</label>
+                  <div class="engine-settings-path">
+                    <input :id="field.key" :value="settings[field.key]" :title="settings[field.key] ?? undefined" readonly />
+                    <button
+                      type="button"
+                      class="ghost-button"
+                      :aria-label="`复制${field.label}路径`"
+                      :disabled="!settings[field.key]"
+                      @click="copyEnginePath(settings[field.key] ?? '')"
+                    ><Copy :size="15" aria-hidden="true" />复制</button>
+                  </div>
+                </div>
+              </div>
+            </section>
+          </article>
         </div>
       </div>
 

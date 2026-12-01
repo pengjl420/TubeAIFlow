@@ -99,6 +99,22 @@ def test_workbook_import_archives_input_and_deduplicates_by_content(setup, tmp_p
         assert list(archive.glob("*.xlsx")) == [archive / "Storyboard.xlsx"]
 
 
+def test_book_identifies_cue_issues_using_workbook_ids(setup):
+    _, engine = setup
+    with Session(engine) as session:
+        session.add(BookCue(book_id="book", cue_id="line-a", cue_order=1, start_ms=0, end_ms=1000,
+                            text_original="Lighthouse"))
+        for order, object_id in enumerate(("s1", "line-a", "C000002"), start=1):
+            session.add(BookIssue(book_id="book", issue_order=order, severity="warning", object_id=object_id,
+                                  code="test", detail="Check source"))
+        session.commit()
+        issues = shot_books.get_book("book", session)["data"]["issues"]
+
+    assert [(issue["object_id"], issue["is_cue"]) for issue in issues] == [
+        ("s1", False), ("line-a", True), ("C000002", False),
+    ]
+
+
 def test_delete_shot_and_book_respect_dependencies_and_keep_local_files(setup, tmp_path):
     api, engine = setup
     engine.dispose()

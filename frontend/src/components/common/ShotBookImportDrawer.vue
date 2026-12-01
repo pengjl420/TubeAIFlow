@@ -11,6 +11,7 @@ const action = ref<'preview' | 'import'>()
 const error = ref('')
 const dragging = ref(false)
 const previewHeading = ref<HTMLElement>()
+const fileInput = ref<HTMLInputElement>()
 
 onMounted(() => dialog.value?.showModal())
 
@@ -72,38 +73,44 @@ async function submit(commit: boolean) {
     </header>
     <div class="import-body">
       <ol class="steps" aria-label="导入步骤">
-        <li :aria-current="!preview ? 'step' : undefined">
-          <Check v-if="preview" :size="16" /><span v-else>1</span> 校验工作簿
+        <li :aria-current="!preview ? 'step' : undefined" :class="{ complete: preview }">
+          <Check v-if="preview" :size="16" aria-hidden="true" /><span v-else>1</span> {{ preview ? '校验通过' : '校验工作簿' }}
         </li>
         <li :aria-current="preview ? 'step' : undefined"><span>2</span> 确认导入</li>
       </ol>
-      <form class="import-card" @submit.prevent="submit(false)">
-        <label class="drop-zone" :class="{ dragging, locked: action }" @dragover.prevent="dragging = !action"
-          @dragleave="dragging = false" @drop.prevent="dropFile">
-          <input class="file-input" type="file" accept=".xlsx" :disabled="!!action" @change="selectFile">
-          <component :is="file ? FileSpreadsheet : Upload" :size="27" />
-          <strong>{{ file?.name || '选取或拖入 Excel 工作簿' }}</strong>
-          <small>{{ file ? '点击或拖入以更换文件' : '.xlsx · 最大 10 MB · tubeaifolw.storyboard.v1' }}</small>
-        </label>
-        <p v-if="error && !preview" class="import-error" role="alert">{{ error }}</p>
-        <button v-if="!preview" class="primary" :disabled="!file || !!action">{{ action === 'preview' ? '正在校验…' : '校验并预览' }}</button>
-      </form>
-      <section v-if="preview" class="import-card">
-        <div class="preview-heading"><h2 ref="previewHeading" tabindex="-1">{{ preview.book.project_title }}</h2>
-          <span><Check :size="15" /> {{ preview.imported ? '已导入' : '校验通过' }}</span></div>
-        <p>{{ [preview.book.source_name, preview.book.aspect_ratio].filter(Boolean).join(' · ') }}</p>
+      <input ref="fileInput" class="file-input" type="file" accept=".xlsx" tabindex="-1" aria-hidden="true" :disabled="!!action" @change="selectFile">
+      <div v-if="!preview" class="drop-zone" :class="{ dragging, locked: action }" @dragover.prevent="dragging = !action"
+        @dragleave="dragging = false" @drop.prevent="dropFile">
+        <component :is="file ? FileSpreadsheet : Upload" :size="27" aria-hidden="true" />
+        <strong>{{ file?.name || '将 Excel 工作簿拖到这里' }}</strong>
+        <small>.xlsx · 最大 10 MB</small>
+        <button type="button" :disabled="!!action" @click="fileInput?.click()">{{ file ? '更换文件' : '选择文件' }}</button>
+      </div>
+      <small v-if="!preview" class="format-note">支持格式 tubeaifolw.storyboard.v1</small>
+      <template v-else>
+        <section class="import-card">
+          <div class="selected-workbook"><FileSpreadsheet :size="19" aria-hidden="true" /><strong>{{ file?.name }}</strong></div>
+          <div class="preview-heading"><h3 ref="previewHeading" tabindex="-1">{{ preview.book.project_title }}</h3>
+            <span v-if="preview.imported"><Check :size="15" /> 已导入</span></div>
+          <p v-if="preview.book.source_name || preview.book.aspect_ratio">{{ [preview.book.source_name, preview.book.aspect_ratio].filter(Boolean).join(' · ') }}</p>
+        </section>
+        <h3>将导入的内容</h3>
         <dl class="metrics">
           <div><dt>镜头</dt><dd>{{ preview.shots }}</dd></div>
           <div><dt>字幕</dt><dd>{{ preview.cues }}</dd></div>
           <div><dt>参考资产</dt><dd>{{ preview.assets }}</dd></div>
           <div><dt>审核提醒</dt><dd>{{ preview.warnings }}</dd></div>
         </dl>
-        <p v-if="error" class="import-error" role="alert">{{ error }}</p>
-        <button class="primary" :disabled="!!action" @click="submit(true)">
-          {{ action === 'import' ? '正在保存…' : preview.imported ? '打开现有分镜' : '确认导入' }}
-        </button>
-      </section>
+        <p v-if="preview.warnings" class="import-warnings">可在「审核提醒」查看 {{ preview.warnings }} 条提醒。</p>
+      </template>
+      <p v-if="error" class="import-error" role="alert">{{ error }}</p>
     </div>
+    <footer class="import-footer">
+      <button type="button" :disabled="!!action" @click="preview ? fileInput?.click() : close()">{{ preview ? '更换文件' : '取消' }}</button>
+      <button type="button" class="primary" :disabled="!file || !!action" @click="submit(!!preview)">
+        {{ action === 'import' ? '正在保存…' : action === 'preview' ? '正在校验…' : preview?.imported ? '打开现有分镜' : preview ? '确认导入' : '校验并预览' }}
+      </button>
+    </footer>
   </dialog>
 </template>
 
@@ -114,32 +121,39 @@ async function submit(commit: boolean) {
 :global(body:has(.shot-import-drawer[open])) { overflow: hidden; }
 @keyframes import-drawer-slide { from { transform: translateX(100%); } }
 @media (prefers-reduced-motion: reduce) { .shot-import-drawer[open] { animation: none; } }
-.import-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; padding: 16px 18px; border-bottom: 1px solid var(--line); }
+.import-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; padding: 22px 24px; border-bottom: 1px solid var(--line); }
 .import-header h2 { margin: 0; font-size: 20px; }
 .import-header p { margin: 4px 0 0; color: var(--ink-soft); font-size: 13px; }
 .close-import { display: inline-grid; place-items: center; flex: none; width: 36px; height: 36px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); color: inherit; cursor: pointer; }
 .close-import:hover:not(:disabled) { background: var(--surface-soft); }
 .close-import:disabled { opacity: .52; cursor: default; }
-.import-body { flex: 1; overflow: auto; overscroll-behavior: contain; padding: 16px 18px; }
+.import-body { flex: 1; overflow: auto; overscroll-behavior: contain; padding: 20px 24px; }
 .preview-heading span, .steps li { display: inline-flex; gap: 7px; align-items: center; }
-.steps { list-style: none; padding: 0; margin: 0 0 14px; display: flex; gap: 10px; flex-wrap: wrap; }
-.steps li { padding: 6px 10px; color: var(--ink-soft); border: 1px solid var(--line); border-radius: 8px; background: var(--surface); }
+.steps { list-style: none; padding: 0; margin: 0 0 22px; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+.steps li { padding: 6px 10px; color: var(--ink-soft); border: 1px solid var(--line); border-radius: 8px; background: var(--surface-soft); }
+.steps li.complete { background: #e8f5ee; color: #17684f; }
 .steps li[aria-current] { color: #1747a7; background: var(--primary-soft); border-color: #bdd1ff; font-weight: 650; }
 .steps span { width: 18px; text-align: center; }
-.import-card { padding: 18px; background: var(--surface); border: 1px solid var(--line); border-radius: 13px; margin-bottom: 14px; box-shadow: var(--shadow-card); }
-.drop-zone { display: grid; position: relative; justify-items: center; gap: 8px; padding: 26px 14px; border: 1px dashed var(--line-strong); background: var(--surface-soft); border-radius: 9px; cursor: pointer; text-align: center; overflow-wrap: anywhere; }
+.import-card { padding: 18px; background: var(--surface); border: 1px solid var(--line); border-radius: 10px; margin-bottom: 18px; }
+.drop-zone { display: grid; position: relative; justify-items: center; gap: 12px; padding: 36px 14px; border: 1px dashed var(--line-strong); background: var(--surface-soft); border-radius: 9px; cursor: pointer; text-align: center; overflow-wrap: anywhere; }
 .drop-zone:hover, .drop-zone.dragging { background: var(--primary-soft); border-color: var(--primary); }
 .drop-zone.locked { cursor: default; }
 .drop-zone:focus-within { outline: 2px solid var(--primary); outline-offset: 3px; }
 .drop-zone svg { color: var(--primary); }
 .drop-zone small, .preview-heading + p, dt { color: var(--ink-soft); }
 .file-input { position: absolute; opacity: 0; width: 1px; height: 1px; }
-.primary { margin-top: 14px; padding: 8px 13px; background: var(--primary); color: white; border: 1px solid var(--primary); border-radius: 8px; cursor: pointer; }
-.primary:disabled { opacity: .52; cursor: default; }
+.import-footer { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 16px 24px; border-top: 1px solid var(--line); }
+.import-footer button, .drop-zone button { min-height: 36px; padding: 7px 13px; color: var(--ink); background: var(--surface); border: 1px solid var(--line); border-radius: 8px; cursor: pointer; }
+.import-footer .primary { background: var(--primary); color: white; border-color: var(--primary); font-weight: 650; }
+button:disabled { opacity: .52; cursor: default; }
+.format-note { display: block; margin-top: 12px; color: var(--ink-soft); overflow-wrap: anywhere; }
+.selected-workbook { display: flex; align-items: center; gap: 8px; padding-bottom: 10px; margin-bottom: 10px; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
+.selected-workbook svg { flex: none; color: var(--primary); }
+.import-warnings { color: #89500a; background: #fff2db; padding: 10px; border-radius: 8px; }
 .preview-heading { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
-.preview-heading h2 { margin: 0; font-size: 20px; overflow-wrap: anywhere; }
+.preview-heading h3 { margin: 0; font-size: 20px; overflow-wrap: anywhere; }
 .preview-heading span { color: #176044; background: #eaf8f1; padding: 5px 7px; border-radius: 6px; font-size: 12px; }
-.metrics { display: grid; grid-template-columns: repeat(auto-fit, minmax(100px, 1fr)); gap: 8px; margin: 12px 0 0; }
+.metrics { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin: 12px 0 0; }
 .metrics div { padding: 10px; background: var(--surface-soft); border-radius: 7px; }
 .metrics dd { margin: 3px 0 0; font-size: 21px; font-weight: 650; }
 .import-error { color: #a42335; background: #fff0f2; padding: 9px; border-radius: 7px; white-space: pre-wrap; overflow-wrap: anywhere; }

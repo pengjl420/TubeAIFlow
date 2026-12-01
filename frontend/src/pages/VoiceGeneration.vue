@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { onBeforeRouteLeave } from 'vue-router'
-import { AudioLines, CheckCircle2, ChevronLeft, ChevronRight, Clock3, Copy, Download, FileText, Loader2, Pause, Play, Plus, RefreshCw, RotateCcw, Search, Trash2, X, XCircle } from 'lucide-vue-next'
+import { AudioLines, CheckCircle2, ChevronLeft, ChevronRight, Clock3, Copy, Download, FileText, Loader2, MoreVertical, Pause, Play, Plus, RefreshCw, RotateCcw, Search, Trash2, X, XCircle } from 'lucide-vue-next'
 import { listVoices, type VoiceProfile } from '../api/voices'
 import { voiceTagText } from '../utils/tts'
 import {
@@ -39,7 +39,13 @@ const voiceError = ref('')
 const planError = ref('')
 const taskConfirming = ref(false)
 type TaskPanel = 'segments' | 'details'
-const openTaskPanels = ref<Partial<Record<string, TaskPanel>>>({})
+const taskDrawer = ref<HTMLDialogElement | null>(null)
+const taskDrawerHeading = ref<HTMLElement | null>(null)
+const taskDrawerId = ref('')
+const taskPanel = ref<TaskPanel>('details')
+const drawerCopyFeedback = ref('')
+const taskMenuId = ref('')
+let taskMenuTrigger: HTMLButtonElement | null = null
 const audioErrors = ref<Record<string, boolean>>({})
 let playingAudio: HTMLAudioElement | null = null
 const operatingTaskId = ref('')
@@ -98,6 +104,7 @@ const validation = computed(() => {
   return ''
 })
 const selectedPlan = computed(() => plans.value.find(plan => plan.id === selectedPlanId.value))
+const drawerTask = computed(() => tasks.value.find(task => task.id === taskDrawerId.value))
 const runningCount = computed(() => tasks.value.filter(task => task.status === 'running').length)
 const queuedCount = computed(() => tasks.value.filter(task => task.status === 'queued').length)
 const activeCount = computed(() => runningCount.value + queuedCount.value)
@@ -137,6 +144,7 @@ function setSegmentPage(task: VoiceGenerationTask, page: number) {
 }
 
 async function copyText(message: string, successTitle: string) {
+  const sourceTask = taskDrawerId.value
   let copied = false
   try {
     if (navigator.clipboard) {
@@ -154,7 +162,9 @@ async function copyText(message: string, successTitle: string) {
       textarea.setAttribute('readonly', '')
       textarea.style.position = 'fixed'
       textarea.style.opacity = '0'
-      document.body.appendChild(textarea)
+      const dialog = focused instanceof HTMLElement ? focused.closest('dialog[open]') : null
+      const container = dialog || document.body
+      container.appendChild(textarea)
       textarea.select()
       copied = document.execCommand('copy')
     } catch {
@@ -163,6 +173,10 @@ async function copyText(message: string, successTitle: string) {
       textarea.remove()
       if (focused instanceof HTMLElement) focused.focus()
     }
+  }
+  if (sourceTask && sourceTask === taskDrawerId.value) {
+    drawerCopyFeedback.value = copied ? successTitle : '复制失败，请检查浏览器的剪贴板权限。'
+    return
   }
   notify(copied
     ? { title: successTitle, tone: 'success' }
@@ -266,16 +280,56 @@ function audioStarted(event: Event) {
 }
 
 function pauseSegmentAudio(taskId: string) {
-  if (playingAudio?.closest('.task-panel')?.id === `task-panel-${taskId}`) {
+  if (taskDrawerId.value === taskId && playingAudio?.closest('.segment-results')) {
     playingAudio.pause()
     playingAudio = null
   }
 }
 
-function toggleTaskPanel(taskId: string, panel: TaskPanel) {
-  if (openTaskPanels.value[taskId] === 'segments') pauseSegmentAudio(taskId)
-  if (openTaskPanels.value[taskId] === panel) delete openTaskPanels.value[taskId]
-  else openTaskPanels.value[taskId] = panel
+function selectTaskPanel(panel: TaskPanel) {
+  if (taskPanel.value === panel) return
+  pauseSegmentAudio(taskDrawerId.value)
+  taskPanel.value = panel
+}
+
+function openTaskDrawer(task: VoiceGenerationTask, panel: TaskPanel) {
+  taskDrawerId.value = task.id
+  taskPanel.value = panel
+  taskDrawer.value?.showModal()
+  void nextTick(() => taskDrawerHeading.value?.focus())
+}
+
+function closeTaskDrawer() {
+  pauseSegmentAudio(taskDrawerId.value)
+  drawerCopyFeedback.value = ''
+  taskDrawerId.value = ''
+  taskDrawer.value?.close()
+}
+
+function clickedBackdrop(event: MouseEvent, dialog: HTMLDialogElement | null) {
+  const bounds = dialog?.getBoundingClientRect()
+  return bounds && (event.clientX < bounds.left || event.clientX >= bounds.right ||
+    event.clientY < bounds.top || event.clientY >= bounds.bottom)
+}
+
+function closeTaskMenu(restoreFocus = false) {
+  if (restoreFocus) taskMenuTrigger?.focus()
+  taskMenuId.value = ''
+  taskMenuTrigger = null
+}
+
+function toggleTaskMenu(id: string, event: MouseEvent) {
+  if (taskMenuId.value === id) {
+    closeTaskMenu()
+    return
+  }
+  taskMenuId.value = id
+  taskMenuTrigger = event.currentTarget as HTMLButtonElement
+}
+
+function dismissTaskMenu(event: Event) {
+  if (taskMenuId.value && event.target instanceof Element &&
+    !taskMenuTrigger?.parentElement?.contains(event.target)) closeTaskMenu()
 }
 
 function openPlanDrawer(view: 'new' | 'saved') {
@@ -288,12 +342,6 @@ function openPlanDrawer(view: 'new' | 'saved') {
 
 function closePlanDrawer() {
   if (!submitting.value) planDrawer.value?.close()
-}
-
-function closeOnBackdrop(event: MouseEvent) {
-  const bounds = planDrawer.value?.getBoundingClientRect()
-  if (bounds && (event.clientX < bounds.left || event.clientX >= bounds.right ||
-    event.clientY < bounds.top || event.clientY >= bounds.bottom)) closePlanDrawer()
 }
 
 function showPlanTask(id: string) {
@@ -406,7 +454,6 @@ async function deleteTask(task: VoiceGenerationTask) {
     plansRevision++
     tasks.value = tasks.value.filter(item => item.id !== task.id)
     delete segmentPages.value[task.id]
-    delete openTaskPanels.value[task.id]
     if (taskSearch.value === task.id) clearFilters()
     plans.value = plans.value.map(plan => plan.task_id === task.id ? { ...plan, task_id: null } : plan)
     notify({ title: '任务已删除', description: '生成文件（如有）已移入系统回收站。', tone: 'success' })
@@ -432,20 +479,33 @@ function formatDuration(value: number | null | undefined) {
 }
 
 watch([taskSearch, statusFilter, pageSize], () => { taskPage.value = 1 })
+watch(pagedTasks, value => {
+  if (taskMenuId.value && !value.some(task => task.id === taskMenuId.value)) closeTaskMenu()
+})
+watch(drawerTask, task => {
+  if (!task && taskDrawerId.value) closeTaskDrawer()
+  else if (task && taskPanel.value === 'segments' && !taskSegments(task).length) selectTaskPanel('details')
+})
 watch(totalPages, value => { if (taskPage.value > value) taskPage.value = value })
 
 onBeforeRouteLeave(async () => {
   if (submitting.value) return false
   if (!title.value.trim() && !text.value.trim() && !outputFilename.value.trim()) return true
   const drawerWasOpen = planDrawer.value?.open
+  const previousTask = drawerTask.value
+  const previousPanel = taskPanel.value
   closePlanDrawer()
+  if (previousTask) closeTaskDrawer()
   const confirmed = await confirmAction({
     title: '视频计划尚未保存',
     description: '离开后，当前填写的视频计划会丢失。',
     confirmText: '离开页面',
     tone: 'danger',
   })
-  if (!confirmed && drawerWasOpen) openPlanDrawer(planDrawerView.value)
+  if (!confirmed) {
+    if (drawerWasOpen) openPlanDrawer(planDrawerView.value)
+    else if (previousTask && tasks.value.some(task => task.id === previousTask.id)) openTaskDrawer(previousTask, previousPanel)
+  }
   return confirmed
 })
 
@@ -471,6 +531,8 @@ onMounted(() => {
   pollTimer = window.setInterval(() => {
     if (!document.hidden && (activeCount.value || subtitlesPending.value || taskError.value)) void refreshTasks()
   }, 2500)
+  document.addEventListener('pointerdown', dismissTaskMenu)
+  document.addEventListener('focusin', dismissTaskMenu)
   document.addEventListener('visibilitychange', refreshOnReturn)
   window.addEventListener('beforeunload', protectDraft)
 })
@@ -478,6 +540,8 @@ onBeforeUnmount(() => {
   mounted = false
   playingAudio?.pause()
   if (pollTimer !== undefined) window.clearInterval(pollTimer)
+  document.removeEventListener('pointerdown', dismissTaskMenu)
+  document.removeEventListener('focusin', dismissTaskMenu)
   document.removeEventListener('visibilitychange', refreshOnReturn)
   window.removeEventListener('beforeunload', protectDraft)
 })
@@ -496,6 +560,7 @@ onBeforeUnmount(() => {
         <button class="voice-button" type="button" :disabled="loading" @click="refreshTasks(true); loadPlans()">
           <RefreshCw :class="{ spin: loading }" :size="15" /> {{ loading ? '刷新中' : '刷新' }}
         </button>
+        <button class="voice-button" type="button" aria-haspopup="dialog" @click="openPlanDrawer('saved')">已保存计划</button>
         <button class="voice-button primary" type="button" aria-haspopup="dialog" @click="openPlanDrawer('new')">
           <Plus :size="17" /> 新建视频计划
         </button>
@@ -503,15 +568,15 @@ onBeforeUnmount(() => {
     </header>
 
     <dialog ref="planDrawer" class="voice-plan-drawer" aria-labelledby="voice-plan-drawer-title"
-      @cancel.prevent="closePlanDrawer" @click.self="closeOnBackdrop">
+      @cancel.prevent="closePlanDrawer" @click.self="clickedBackdrop($event, planDrawer) && closePlanDrawer()">
       <header class="plan-drawer-header">
         <h2 id="voice-plan-drawer-title" ref="planDrawerHeading" tabindex="-1">{{ planDrawerView === 'new' ? '新建视频计划' : '提交配音' }}</h2>
         <button class="voice-button square compact" type="button" aria-label="关闭视频计划" :disabled="submitting" @click="closePlanDrawer"><X :size="18" /></button>
       </header>
-      <div class="plan-drawer-body">
-        <p v-if="drawerError" class="inline-message warning" role="alert">{{ drawerError }}</p>
-        <form v-if="planDrawerView === 'new'" @submit.prevent="submitTask()">
-          <fieldset class="plan-fields" :disabled="submitting">
+      <form v-if="planDrawerView === 'new'" class="drawer-form" @submit.prevent="submitTask()">
+        <div class="plan-drawer-body plan-content">
+          <p v-if="drawerError" class="inline-message warning" role="alert">{{ drawerError }}</p>
+          <fieldset class="plan-fields form-card" :disabled="submitting">
             <label class="plan-field wide">
               <span>视频标题</span>
               <input v-model="title" required maxlength="200" placeholder="输入视频标题" />
@@ -536,7 +601,9 @@ onBeforeUnmount(() => {
                 :aria-describedby="filenameError ? 'filename-hint' : undefined" :aria-invalid="!!filenameError" />
               <small v-if="filenameError" id="filename-hint" class="invalid">{{ filenameError }}</small>
             </label>
-            <div class="plan-field wide">
+          </fieldset>
+          <fieldset class="form-card" :disabled="submitting">
+            <div class="plan-field">
               <div class="field-heading">
                 <label for="voice-transcript">逐字稿</label>
               </div>
@@ -548,53 +615,58 @@ onBeforeUnmount(() => {
               </div>
             </div>
           </fieldset>
-          <details v-if="transcriptLines.length" class="disclosure segment-preview">
-            <summary>预览分段 <span>{{ transcriptLines.length }} 段</span></summary>
-            <ol><li v-for="(line, index) in transcriptLines.slice(0, 6)" :key="index">{{ line }}</li></ol>
+          <details v-if="transcriptLines.length" class="disclosure segment-preview form-card">
+            <summary><ChevronRight :size="15" /> 预览分段 <span>{{ transcriptLines.length }} 段</span></summary>
+            <ol><li v-for="(line, index) in transcriptLines.slice(0, 6)" :key="index"><span aria-hidden="true">{{ index + 1 }}</span>{{ line }}</li></ol>
             <p v-if="transcriptLines.length > 6">其余 {{ transcriptLines.length - 6 }} 段将一并生成。</p>
           </details>
-          <div class="plan-footer">
-            <button class="voice-button" type="button" :disabled="submitting" @click="openPlanDrawer('saved')">使用已有计划</button>
-            <small v-if="validation" id="save-hint">{{ validation }}</small>
-            <button class="voice-button primary" type="submit" :disabled="!!validation || submitting"
-              :aria-describedby="validation ? 'save-hint' : undefined">
-              <Loader2 v-if="submitting" class="spin" :size="16" /><Play v-else :size="16" />
-              {{ submitting ? '正在提交…' : '生成配音' }}
-            </button>
-          </div>
-        </form>
+        </div>
+        <footer class="plan-footer">
+          <small v-if="validation" id="save-hint">{{ validation }}</small>
+          <button class="voice-button" type="button" :disabled="submitting" @click="openPlanDrawer('saved')">使用已有计划</button>
+          <button class="voice-button primary" type="submit" :disabled="!!validation || submitting"
+            :aria-describedby="validation ? 'save-hint' : undefined">
+            <Loader2 v-if="submitting" class="spin" :size="16" /><Play v-else :size="16" />
+            {{ submitting ? '正在提交…' : '生成配音' }}
+          </button>
+        </footer>
+      </form>
 
-        <div v-else class="plan-panel">
-          <label class="plan-field">
-            <span>已保存的视频计划</span>
-            <select v-model="selectedPlanId" :disabled="submitting || !plans.length" @change="drawerError = ''">
-              <option value="" disabled>{{ planLoading ? '正在读取视频计划…' : plans.length ? '请选择视频计划' : '暂无已保存的视频计划' }}</option>
-              <option v-for="plan in plans" :key="plan.id" :value="plan.id">{{ plan.title }}{{ plan.task_id ? '（已有配音任务）' : '' }}</option>
-            </select>
-          </label>
-          <div v-if="planError" class="inline-message warning" role="status">
-            <span>{{ planError }}</span><button class="voice-button" type="button" @click="loadPlans">重试</button>
-          </div>
-          <div v-if="selectedPlan" class="plan-selection">
-            <span v-if="selectedPlan.voice_profile_name">{{ selectedPlan.voice_profile_name }} · {{ selectedPlan.output_filename }}</span>
-            <span v-if="planTask">{{ statusText(planTask) }}</span>
-            <span v-else-if="selectedPlan.task_id">已有配音任务 · {{ lastUpdatedAt ? '当前记录未显示该任务' : '等待加载生成记录' }}</span>
-            <span v-else>提交后加入生成队列。</span>
-          </div>
-          <p v-else-if="!planLoading && !planError" class="plan-empty">可从「新建视频计划」直接提交配音。</p>
-          <button v-if="planTask" class="voice-button plan-submit" type="button" @click="showPlanTask(planTask.id)">查看配音任务 <ChevronRight :size="16" /></button>
-          <button v-else class="voice-button primary plan-submit" type="button" :disabled="!selectedPlan || !!selectedPlan.task_id || submitting" @click="selectedPlan && submitTask(selectedPlan)">
+      <div v-else class="drawer-form">
+        <div class="plan-drawer-body plan-content">
+          <p v-if="drawerError" class="inline-message warning" role="alert">{{ drawerError }}</p>
+          <section class="form-card">
+            <label class="plan-field">
+              <span>已保存的视频计划</span>
+              <select v-model="selectedPlanId" :disabled="submitting || !plans.length" @change="drawerError = ''">
+                <option value="" disabled>{{ planLoading ? '正在读取视频计划…' : plans.length ? '请选择视频计划' : '暂无已保存的视频计划' }}</option>
+                <option v-for="plan in plans" :key="plan.id" :value="plan.id">{{ plan.title }}{{ plan.task_id ? '（已有配音任务）' : '' }}</option>
+              </select>
+            </label>
+            <div v-if="planError" class="inline-message warning" role="status">
+              <span>{{ planError }}</span><button class="voice-button" type="button" @click="loadPlans">重试</button>
+            </div>
+            <div v-if="selectedPlan" class="plan-selection">
+              <span v-if="selectedPlan.voice_profile_name">{{ selectedPlan.voice_profile_name }} · {{ selectedPlan.output_filename }}</span>
+              <span v-if="planTask">{{ statusText(planTask) }}</span>
+              <span v-else-if="selectedPlan.task_id">已有配音任务 · {{ lastUpdatedAt ? '当前记录未显示该任务' : '等待加载生成记录' }}</span>
+              <span v-else>提交后加入生成队列。</span>
+            </div>
+            <p v-else-if="!planLoading && !planError" class="plan-empty">可从「新建视频计划」直接提交配音。</p>
+          </section>
+        </div>
+        <footer class="plan-footer">
+          <button class="voice-button" type="button" :disabled="submitting" @click="openPlanDrawer('new')">返回新建</button>
+          <button v-if="planTask" class="voice-button" type="button" @click="showPlanTask(planTask.id)">查看配音任务 <ChevronRight :size="16" /></button>
+          <button v-else class="voice-button primary" type="button" :disabled="!selectedPlan || !!selectedPlan.task_id || submitting" @click="selectedPlan && submitTask(selectedPlan)">
             <Loader2 v-if="submitting" class="spin" :size="16" /><Play v-else :size="16" />
             {{ submitting ? '正在提交…' : selectedPlan?.task_id ? '已提交配音' : '生成配音' }}
           </button>
-          <div class="plan-footer">
-            <button class="voice-button" type="button" :disabled="submitting" @click="openPlanDrawer('new')">返回新建</button>
-          </div>
-        </div>
+        </footer>
       </div>
     </dialog>
 
-    <section ref="historyPanel" class="voice-panel history-panel" aria-label="生成记录" tabindex="-1">
+    <section ref="historyPanel" class="history-panel" aria-label="生成记录" tabindex="-1">
       <div v-if="taskError" class="inline-message warning" role="status">
         <span>{{ lastUpdatedAt ? '刷新失败，正在显示上次获取的记录。' : '暂时无法加载生成记录。' }} {{ taskError }}</span>
       </div>
@@ -608,7 +680,7 @@ onBeforeUnmount(() => {
       <div v-if="!tasks.length && !taskError" class="empty" role="status">{{ loading ? '正在加载生成记录…' : '提交配音后，可在这里查看进度和下载结果。' }}</div>
       <div v-else-if="tasks.length && !pagedTasks.length" class="empty" role="status">没有符合筛选条件的配音任务。</div>
       <div v-else class="task-list">
-        <article v-for="task in pagedTasks" :key="task.id" class="task-card">
+        <article v-for="task in pagedTasks" :key="task.id" class="task-card" :class="{ selected: taskDrawerId === task.id }">
           <header class="task-heading">
             <div class="task-title">
               <h3>{{ task.video_title || task.output_filename }}</h3>
@@ -629,6 +701,11 @@ onBeforeUnmount(() => {
               :aria-label="task.completed_segments == null ? '正在准备配音' : '已生成配音分段'" />
           </div>
 
+          <div v-else-if="task.status === 'queued' || task.status === 'paused'" class="task-waiting">
+            <Clock3 v-if="task.status === 'queued'" :size="18" /><Pause v-else :size="18" />
+            {{ task.status === 'queued' ? '任务已加入生成队列' : '任务已暂停，可从卡片恢复' }}
+          </div>
+
           <details v-if="task.error_message" class="disclosure task-error">
             <summary>{{ task.status === 'failed' ? '查看失败原因' : '查看任务提示' }}</summary>
             <p>{{ task.error_message }}</p>
@@ -636,87 +713,53 @@ onBeforeUnmount(() => {
           </details>
 
           <div v-if="task.status === 'completed' && task.audio_url" class="full-audio">
-            <div>
+            <div class="full-audio-info">
               <strong>完整音频 · {{ formatDuration(task.duration) }}</strong>
               <small>{{ task.output_filename }}</small>
             </div>
             <audio controls preload="none" :aria-label="`试听 ${task.output_filename}`" :src="voiceGenerationAudioUrl(task)"
               @play="audioStarted" @error="audioErrors[task.id] = true" @loadedmetadata="delete audioErrors[task.id]" />
-            <div class="task-actions">
-              <a class="voice-button compact" :href="voiceGenerationAudioUrl(task, true)"><Download :size="15" /> 下载 WAV</a>
-              <button class="voice-button compact" type="button" @click="copyText(task.id, '任务 ID 已复制')"><Copy :size="14" /> 复制任务 ID</button>
-              <button class="voice-button compact" type="button" @click="copyText(task.text, '逐字稿已复制')"><Copy :size="14" /> 复制逐字稿</button>
-            </div>
+            <a class="voice-button compact" :href="voiceGenerationAudioUrl(task, true)"><Download :size="15" /> 下载 WAV</a>
             <small v-if="audioErrors[task.id]" class="invalid audio-error">无法播放完整音频，请检查文件是否仍在配音目录。</small>
+            <div class="subtitle-actions">
+              <a v-if="task.subtitle_url" class="voice-button compact" :href="voiceGenerationSubtitleUrl(task)"><Download :size="15" /> 下载 SRT</a>
+              <span v-else-if="task.subtitle_status === 'pending'" class="subtitle-status" role="status"><Loader2 class="spin" :size="15" /> 正在生成口播字幕…</span>
+              <span v-else-if="task.subtitle_status !== 'failed'" class="subtitle-status">无口播字幕</span>
+            </div>
           </div>
-
-          <footer class="task-footer">
-            <div class="task-actions">
-              <template v-if="task.status === 'completed' && task.audio_url">
-                <a v-if="task.subtitle_url" class="voice-button compact" :href="voiceGenerationSubtitleUrl(task)"><Download :size="15" /> 下载 SRT</a>
-                <span v-else-if="task.subtitle_status === 'pending'" class="subtitle-status" role="status"><Loader2 class="spin" :size="15" /> 正在生成口播字幕…</span>
-                <span v-else-if="task.subtitle_status !== 'failed'" class="subtitle-status">无口播字幕</span>
-                <button v-if="taskSegments(task).length" class="voice-button compact panel-toggle" type="button" :aria-expanded="openTaskPanels[task.id] === 'segments'"
-                  :aria-controls="`task-panel-${task.id}`" @click="toggleTaskPanel(task.id, 'segments')">
-                  <AudioLines :size="15" /> 分段音频
-                </button>
-              </template>
-              <button class="voice-button compact panel-toggle" type="button" :aria-expanded="openTaskPanels[task.id] === 'details'"
-                :aria-controls="`task-panel-${task.id}`" @click="toggleTaskPanel(task.id, 'details')"><FileText :size="15" /> 任务详情与逐字稿</button>
-            </div>
-            <div class="task-actions">
-              <time :datetime="task.created_at">创建于 {{ formatDate(task.created_at) }}</time>
-              <button v-if="task.status === 'queued' || task.status === 'running'" class="voice-button compact" type="button" :disabled="operationBusy" @click="pauseTask(task)"><Pause :size="14" /> {{ operatingTaskId === task.id ? '正在处理…' : '暂停' }}</button>
-              <button v-if="task.status === 'paused'" class="voice-button compact" type="button" :disabled="operationBusy" @click="resumeTask(task)"><RotateCcw :size="14" /> {{ operatingTaskId === task.id ? '正在处理…' : '恢复' }}</button>
-              <button v-if="task.status !== 'running'" class="voice-button compact danger" type="button" :disabled="operationBusy" @click="deleteTask(task)"><Trash2 :size="14" /> 删除</button>
-            </div>
-          </footer>
 
           <details v-if="task.subtitle_status === 'failed' && !task.subtitle_url" class="disclosure task-error">
             <summary>口播字幕生成失败</summary>
             <p>{{ task.subtitle_error }}</p>
           </details>
 
-          <div :id="`task-panel-${task.id}`" v-show="openTaskPanels[task.id]" class="task-panel">
-            <div v-if="openTaskPanels[task.id] === 'segments'" class="segment-results">
-              <div v-for="segment in pagedTaskSegments(task)" :key="segment.index" class="segment-result">
-                <div class="segment-meta">
-                  <strong>第 {{ segment.index }} 段</strong>
-                  <small>{{ formatDuration(segment.duration) }}</small>
-                </div>
-                <div class="segment-transcript">
-                  <div class="segment-preview-text" tabindex="0">
-                    <span>{{ segment.text }}</span>
-                    <div class="segment-transcript-popover" aria-hidden="true">{{ segment.text }}</div>
-                  </div>
-                  <button class="voice-button compact" type="button" :aria-label="`复制第 ${segment.index} 段逐字稿`"
-                    @click="copyText(segment.text, `已复制第 ${segment.index} 段逐字稿`)"><Copy :size="14" /> 复制逐字稿</button>
-                </div>
-                <div v-if="segment.audio_url" class="segment-audio">
-                  <audio controls preload="none" :aria-label="`试听第 ${segment.index} 段`" :src="voiceGenerationSegmentAudioUrl(segment)"
-                    @play="audioStarted" @error="audioErrors[task.id + '/' + segment.index] = true" @loadedmetadata="delete audioErrors[task.id + '/' + segment.index]" />
-                  <a class="voice-button compact" :href="voiceGenerationSegmentAudioUrl(segment, true)" :title="segment.filename"><Download :size="14" /> 下载本段</a>
-                  <small v-if="audioErrors[task.id + '/' + segment.index]" class="invalid audio-error">无法播放此分段，请检查文件是否存在。</small>
-                </div>
-                <small v-else>暂无可下载的分段文件</small>
-              </div>
-              <footer v-if="segmentTotalPages(task) > 1" class="pager">
-                <button class="voice-button square" type="button" :disabled="segmentPage(task) <= 1" aria-label="上一页分段音频" @click="setSegmentPage(task, segmentPage(task) - 1)"><ChevronLeft :size="16" /></button>
-                <strong>{{ segmentPage(task) }} / {{ segmentTotalPages(task) }}</strong>
-                <button class="voice-button square" type="button" :disabled="segmentPage(task) >= segmentTotalPages(task)" aria-label="下一页分段音频" @click="setSegmentPage(task, segmentPage(task) + 1)"><ChevronRight :size="16" /></button>
-              </footer>
-            </div>
-            <div v-else-if="openTaskPanels[task.id] === 'details'" class="task-detail">
+          <footer class="task-footer">
+            <div class="task-controls">
               <div class="task-actions">
-                <p class="task-detail-id">任务 ID <code>{{ task.id }}</code></p>
-                <template v-if="task.status !== 'completed' || !task.audio_url">
-                  <button class="voice-button compact" type="button" @click="copyText(task.id, '任务 ID 已复制')"><Copy :size="14" /> 复制任务 ID</button>
-                  <button class="voice-button compact" type="button" @click="copyText(task.text, '逐字稿已复制')"><Copy :size="14" /> 复制逐字稿</button>
-                </template>
+                <button v-if="task.status === 'completed' && task.audio_url && taskSegments(task).length"
+                  class="voice-button compact" type="button" aria-haspopup="dialog" @click="openTaskDrawer(task, 'segments')">
+                  <AudioLines :size="15" /> 分段音频
+                </button>
+                <button class="voice-button compact" type="button" aria-haspopup="dialog" @click="openTaskDrawer(task, 'details')">
+                  <FileText :size="15" /> 任务详情与逐字稿
+                </button>
+                <button v-if="task.status === 'queued' || task.status === 'running'" class="voice-button compact" type="button" :disabled="operationBusy" @click="pauseTask(task)"><Pause :size="14" /> {{ operatingTaskId === task.id ? '正在处理…' : '暂停' }}</button>
+                <button v-if="task.status === 'paused'" class="voice-button compact" type="button" :disabled="operationBusy" @click="resumeTask(task)"><RotateCcw :size="14" /> {{ operatingTaskId === task.id ? '正在处理…' : '恢复' }}</button>
               </div>
-              <p class="source-text">{{ task.text }}</p>
+              <div class="task-menu" @keydown.esc.stop="closeTaskMenu(true)">
+                <button class="voice-button compact square" type="button" :aria-label="`更多操作：${task.video_title || task.output_filename}`"
+                  :aria-expanded="taskMenuId === task.id" :aria-controls="taskMenuId === task.id ? `task-menu-${task.id}` : undefined"
+                  @click="toggleTaskMenu(task.id, $event)"><MoreVertical :size="17" /></button>
+                <div v-if="taskMenuId === task.id" :id="`task-menu-${task.id}`" class="task-menu-items">
+                  <button class="voice-button" type="button" @click="closeTaskMenu(true); copyText(task.id, '任务 ID 已复制')"><Copy :size="15" /> 复制任务 ID</button>
+                  <button class="voice-button" type="button" @click="closeTaskMenu(true); copyText(task.text, '逐字稿已复制')"><Copy :size="15" /> 复制逐字稿</button>
+                  <button v-if="task.status !== 'running'" class="voice-button danger" type="button" :disabled="operationBusy"
+                    @click="closeTaskMenu(true); deleteTask(task)"><Trash2 :size="15" /> 删除</button>
+                </div>
+              </div>
             </div>
-          </div>
+            <time :datetime="task.created_at">创建于 {{ formatDate(task.created_at) }}</time>
+          </footer>
         </article>
       </div>
       <footer v-if="filteredTasks.length" class="history-footer">
@@ -729,6 +772,62 @@ onBeforeUnmount(() => {
         </div>
       </footer>
     </section>
+    <dialog ref="taskDrawer" class="voice-plan-drawer task-drawer" aria-labelledby="voice-task-drawer-title"
+      @cancel.prevent="closeTaskDrawer()" @click.self="clickedBackdrop($event, taskDrawer) && closeTaskDrawer()">
+      <template v-if="drawerTask">
+        <header class="plan-drawer-header">
+          <div>
+            <h2 id="voice-task-drawer-title" ref="taskDrawerHeading" tabindex="-1">{{ drawerTask.video_title || drawerTask.output_filename }}</h2>
+            <p>{{ drawerTask.voice_profile_name }} · {{ voiceTagText(drawerTask.tts_engine, drawerTask.language) }} · {{ taskSegmentCount(drawerTask) }} 段</p>
+          </div>
+          <button class="voice-button square compact" type="button" aria-label="关闭任务详情" @click="closeTaskDrawer()"><X :size="18" /></button>
+        </header>
+        <div class="task-drawer-tabs" role="group" aria-label="任务内容">
+          <button v-if="drawerTask.status === 'completed' && drawerTask.audio_url && taskSegments(drawerTask).length"
+            class="voice-button" type="button" :aria-pressed="taskPanel === 'segments'" @click="selectTaskPanel('segments')">分段音频</button>
+          <button class="voice-button" type="button" :aria-pressed="taskPanel === 'details'" @click="selectTaskPanel('details')">任务详情与逐字稿</button>
+        </div>
+        <div class="plan-drawer-body">
+          <div v-if="taskPanel === 'segments'" class="segment-results">
+            <div v-for="segment in pagedTaskSegments(drawerTask)" :key="segment.index" class="segment-result">
+              <div class="segment-meta">
+                <strong>第 {{ segment.index }} 段</strong>
+                <small>{{ formatDuration(segment.duration) }}</small>
+              </div>
+              <p class="segment-transcript">{{ segment.text }}</p>
+              <div v-if="segment.audio_url" class="segment-audio">
+                <audio controls preload="none" :aria-label="`试听第 ${segment.index} 段`" :src="voiceGenerationSegmentAudioUrl(segment)"
+                  @play="audioStarted" @error="audioErrors[drawerTask.id + '/' + segment.index] = true" @loadedmetadata="delete audioErrors[drawerTask.id + '/' + segment.index]" />
+                <small v-if="audioErrors[drawerTask.id + '/' + segment.index]" class="invalid audio-error">无法播放此分段，请检查文件是否存在。</small>
+              </div>
+              <small v-else>暂无可下载的分段文件</small>
+              <div class="task-actions">
+                <a v-if="segment.audio_url" class="voice-button compact" :href="voiceGenerationSegmentAudioUrl(segment, true)" :title="segment.filename"><Download :size="14" /> 下载本段</a>
+                <button class="voice-button compact" type="button" :aria-label="`复制第 ${segment.index} 段逐字稿`"
+                  @click="copyText(segment.text, `已复制第 ${segment.index} 段逐字稿`)"><Copy :size="14" /> 复制逐字稿</button>
+              </div>
+            </div>
+            <footer v-if="segmentTotalPages(drawerTask) > 1" class="pager">
+              <button class="voice-button square" type="button" :disabled="segmentPage(drawerTask) <= 1" aria-label="上一页分段音频" @click="setSegmentPage(drawerTask, segmentPage(drawerTask) - 1)"><ChevronLeft :size="16" /></button>
+              <strong>{{ segmentPage(drawerTask) }} / {{ segmentTotalPages(drawerTask) }}</strong>
+              <button class="voice-button square" type="button" :disabled="segmentPage(drawerTask) >= segmentTotalPages(drawerTask)" aria-label="下一页分段音频" @click="setSegmentPage(drawerTask, segmentPage(drawerTask) + 1)"><ChevronRight :size="16" /></button>
+            </footer>
+          </div>
+          <div v-else-if="taskPanel === 'details'" class="task-detail">
+            <div class="task-actions">
+              <p class="task-detail-id">任务 ID <code>{{ drawerTask.id }}</code></p>
+              <button class="voice-button compact" type="button" @click="copyText(drawerTask.id, '任务 ID 已复制')"><Copy :size="14" /> 复制任务 ID</button>
+              <button class="voice-button compact" type="button" @click="copyText(drawerTask.text, '逐字稿已复制')"><Copy :size="14" /> 复制逐字稿</button>
+            </div>
+            <p class="source-text">{{ drawerTask.text }}</p>
+          </div>
+        </div>
+        <footer v-if="taskPanel === 'segments' || drawerCopyFeedback" class="task-drawer-footer">
+          <span v-if="taskPanel === 'segments'">共 {{ taskSegments(drawerTask).length }} 段</span>
+          <span role="status">{{ drawerCopyFeedback }}</span>
+        </footer>
+      </template>
+    </dialog>
   </section>
 </template>
 <style scoped>
@@ -737,31 +836,25 @@ onBeforeUnmount(() => {
   --voice-muted: #53647b;
   --voice-border: #dce5ef;
   --voice-accent: #145bd7;
-  --voice-panel-padding: clamp(12px, 1.4cqi, 20px);
+  --voice-panel-padding: clamp(12px, 1.6cqi, 24px);
+  --voice-inset: #f3f6fc;
   color: var(--voice-text);
   container-type: inline-size;
   min-width: 0;
 }
 .voice-page .voice-heading {
-  border: 1px solid var(--voice-border);
-  border-radius: 10px;
-  margin: 0 0 12px;
-  min-height: 56px;
-  padding: 10px var(--voice-panel-padding);
+  background: #f1f5f9;
+  border: 0;
+  border-bottom: 1px solid var(--voice-border);
+  margin: 0 calc(-1 * var(--page-gutter)) 16px;
+  min-height: 62px;
+  padding: 10px var(--page-gutter);
   position: sticky;
   top: 0;
   z-index: 3;
 }
-.heading-title { align-items: center; display: flex; gap: 12px; }
 .heading-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .queue-link.voice-button { background: #eaf2ff; border-color: #cfddf5; color: #164eae; }
-.voice-panel {
-  background: #fff;
-  border: 1px solid var(--voice-border);
-  border-radius: 10px;
-  padding: var(--voice-panel-padding);
-  min-width: 0;
-}
 .voice-plan-drawer {
   background: #fff;
   border: 0;
@@ -775,17 +868,42 @@ onBeforeUnmount(() => {
   max-width: 100%;
   padding: 0;
   position: fixed;
-  width: min(540px, 100%);
+  width: min(700px, 100%);
 }
 .voice-plan-drawer[open] { animation: plan-drawer-slide .18s ease-out; display: flex; flex-direction: column; }
-.voice-plan-drawer::backdrop { background: #19253745; }
+.voice-plan-drawer::backdrop { background: #19294455; }
 :global(body:has(.voice-plan-drawer[open])) { overflow: hidden; }
 @keyframes plan-drawer-slide { from { transform: translateX(100%); } }
-.plan-drawer-header { align-items: center; border-bottom: 1px solid var(--voice-border); display: flex; gap: 12px; justify-content: space-between; padding: 14px 18px; }
-.plan-drawer-header h2 { font-size: 18px; margin: 0; }
-.plan-drawer-body { flex: 1; overflow: auto; overscroll-behavior: contain; padding: 16px 18px; }
-.plan-drawer-body > .inline-message { margin: 0 0 12px; }
-.plan-fields { border: 0; display: grid; gap: 12px; grid-template-columns: repeat(2, minmax(0, 1fr)); margin: 0; min-width: 0; padding: 0; }
+.plan-drawer-header {
+  align-items: flex-start;
+  display: flex;
+  gap: 12px;
+  justify-content: space-between;
+  padding: 22px var(--drawer-padding);
+}
+.voice-plan-drawer { --drawer-padding: clamp(14px, 2vw, 26px); }
+.plan-drawer-header > div { min-width: 0; overflow-wrap: anywhere; }
+.plan-drawer-header h2 { font-size: 23px; margin: 0; }
+.plan-drawer-header p { color: var(--voice-muted); font-size: 13px; margin: 6px 0 0; }
+.drawer-form { display: flex; flex: 1; flex-direction: column; min-height: 0; }
+.plan-drawer-body {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 4px var(--drawer-padding) 20px;
+}
+.plan-content { display: flex; flex-direction: column; gap: 14px; }
+.plan-content > * { flex-shrink: 0; }
+.plan-drawer-body > .inline-message { margin: 0; }
+.form-card {
+  border: 1px solid var(--voice-border);
+  border-radius: 12px;
+  margin: 0;
+  min-width: 0;
+  padding: 14px;
+}
+.plan-fields { display: grid; gap: 14px; grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .plan-field { align-content: start; display: grid; gap: 7px; min-width: 0; }
 .plan-field.wide { grid-column: 1 / -1; }
 .plan-field > span, .field-heading label { font-size: 13px; font-weight: 700; }
@@ -836,9 +954,16 @@ onBeforeUnmount(() => {
 .voice-button.square { min-width: 36px; padding: 5px; }
 .voice-button.danger { color: #a61f38; }
 .voice-button.danger:hover:not(:disabled) { background: #fff1f2; border-color: #e8aab5; color: #93162e; }
-.plan-footer { align-items: center; display: flex; flex-wrap: wrap; gap: 10px; justify-content: flex-end; margin-top: 10px; }
-.plan-footer small { margin-right: auto; }
-.plan-footer .voice-button { min-width: 110px; }
+.plan-footer {
+  border-top: 1px solid var(--voice-border);
+  display: grid;
+  flex-shrink: 0;
+  gap: 8px 12px;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  padding: 12px var(--drawer-padding) 16px;
+}
+.plan-footer small { grid-column: 1 / -1; }
+.plan-footer .voice-button { min-height: 42px; white-space: normal; }
 .plan-selection, .plan-empty {
   background: #f4f7fb;
   border: 1px solid #e6edf5;
@@ -851,29 +976,29 @@ onBeforeUnmount(() => {
   overflow-wrap: anywhere;
   padding: 12px;
 }
-.plan-submit { margin-top: 14px; width: 100%; }
 .inline-message { align-items: center; border: 1px solid #f0d4a8; border-radius: 8px; display: flex; font-size: 13px; gap: 8px; justify-content: space-between; margin-block: 8px; overflow-wrap: anywhere; padding: 9px 12px; }
 .warning { background: #fff8ed; color: #79501c; }
 
-.history-panel { margin-top: 12px; }
+.history-panel { min-width: 0; }
 .history-panel:focus-visible { outline: 2px solid var(--voice-accent); outline-offset: 3px; }
-.task-toolbar, .history-footer, .task-footer {
+.task-toolbar, .history-footer {
   align-items: center;
   display: flex;
   flex-wrap: wrap;
   gap: 10px;
   justify-content: space-between;
 }
-.task-toolbar { justify-content: flex-start; margin-bottom: 10px; }
+.task-toolbar { justify-content: flex-start; margin-bottom: 16px; }
 .task-search {
   align-items: center;
+  background: #fff;
   border: 1px solid #cfdbe9;
   border-radius: 8px;
   color: var(--voice-muted);
   display: flex;
   flex: 1 1 210px;
   gap: 8px;
-  max-width: 430px;
+  max-width: 540px;
   min-width: 0;
   padding-left: 10px;
 }
@@ -882,107 +1007,126 @@ onBeforeUnmount(() => {
 .voice-page .task-search input:focus-visible { outline: none; }
 .task-search:has(input:focus-visible) { border-color: #68717d; }
 .empty { background: #f5f8fc; border-radius: 10px; color: var(--voice-muted); font-size: 14px; padding: 30px 14px; text-align: center; }
-.task-list { display: grid; }
-.task-card { border-top: 1px solid var(--voice-border); display: grid; gap: 7px; min-width: 0; padding: 12px 0; }
+.task-list { display: grid; gap: 16px; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.task-card {
+  background: #fff;
+  border: 1px solid var(--voice-border);
+  border-radius: 14px;
+  container-type: inline-size;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 0;
+  padding: var(--voice-panel-padding);
+  position: relative;
+}
+.task-card.selected { border-color: var(--voice-accent); }
+.task-card:has(.task-menu-items) { z-index: 1; }
 .task-heading { align-items: flex-start; display: flex; flex-wrap: wrap; gap: 8px 14px; justify-content: space-between; }
 .task-title { flex: 1 1 160px; min-width: 0; overflow-wrap: anywhere; }
-.task-title h3 { font-size: 15px; margin: 0; }
-.task-title p { color: var(--voice-muted); font-size: 12px; margin: 4px 0 0; }
+.task-title h3 { font-size: 18px; margin: 0; }
+.task-title p { color: var(--voice-muted); font-size: 13px; margin: 4px 0 0; }
 .task-status { align-items: center; background: #eef2fa; border-radius: 999px; color: #465775; display: inline-flex; flex-shrink: 0; font-size: 12px; font-weight: 700; gap: 6px; padding: 5px 9px; }
+.task-status.queued { background: #e3f4fc; color: #075987; }
 .task-status.running { background: #eaf2ff; color: #164eae; }
 .task-status.completed { background: #e5f6ed; color: #146344; }
 .task-status.paused { background: #fff4da; color: #805500; }
 .task-status.failed { background: #ffedf0; color: #a61f38; }
-.voice-generation-progress { background: #f1f6ff; border-radius: 8px; display: grid; gap: 6px; padding: 9px 12px; }
+.voice-generation-progress, .task-waiting {
+  background: var(--voice-inset);
+  border-radius: 10px;
+  min-height: 72px;
+  padding: 13px;
+}
+.voice-generation-progress { align-content: center; display: grid; gap: 10px; }
+.task-waiting { align-items: center; color: var(--voice-muted); display: flex; font-size: 13px; gap: 8px; justify-content: center; }
 .voice-generation-progress > div { color: #234475; display: flex; flex-wrap: wrap; font-size: 13px; gap: 4px 10px; justify-content: space-between; }
 .voice-generation-progress strong { font-variant-numeric: tabular-nums; }
 .voice-generation-progress progress { accent-color: var(--voice-accent); display: block; height: 8px; width: 100%; }
-.task-footer { color: var(--voice-muted); font-size: 12px; gap: 6px 12px; }
-.task-footer time { margin-inline-end: 4px; }
+.task-footer { color: var(--voice-muted); display: grid; font-size: 12px; gap: 12px; margin-top: auto; }
+.task-controls { align-items: flex-start; display: flex; gap: 8px; justify-content: space-between; }
 .task-actions, .pager { align-items: center; display: flex; flex-wrap: wrap; gap: 7px; }
-.panel-toggle.voice-button { background: #f4f7fb; border-color: transparent; }
-.panel-toggle.voice-button[aria-expanded="true"] { background: #eaf2ff; border-color: #aac3ea; color: #164eae; }
-.task-panel { background: #f8fafd; border: 1px solid var(--voice-border); border-radius: 8px; min-width: 0; padding: 8px 12px; }
+.task-menu { flex-shrink: 0; position: relative; }
+.task-menu > button[aria-expanded="true"] { border-color: var(--voice-accent); color: var(--voice-accent); }
+.task-menu-items {
+  background: #fff;
+  border: 1px solid var(--voice-border);
+  border-radius: 10px;
+  box-shadow: 0 8px 22px #19253724;
+  inset-inline-end: 0;
+  min-width: 148px;
+  padding: 4px;
+  position: absolute;
+  top: calc(100% + 4px);
+  z-index: 2;
+}
+.task-menu-items .voice-button { border-color: transparent; justify-content: flex-start; width: 100%; }
+.task-drawer-tabs { display: flex; flex-wrap: wrap; gap: 6px; padding: 0 var(--drawer-padding) 14px; }
+.task-drawer-tabs button[aria-pressed="true"] { background: #e3edff; border-color: #cbdcf9; color: #164eae; }
+.task-drawer-footer { border-top: 1px solid var(--voice-border); color: var(--voice-muted); display: flex; flex-wrap: wrap; font-size: 13px; gap: 6px 14px; padding: 14px var(--drawer-padding); }
 .pager { justify-content: flex-end; }
 .pager strong { color: var(--voice-muted); font-size: 12px; min-width: 44px; text-align: center; }
 .history-footer { color: var(--voice-muted); font-size: 13px; justify-content: flex-end; margin-top: 14px; }
 .history-footer > span { margin-right: auto; }
 .history-footer select { margin-left: 4px; min-height: 36px; }
 
-.disclosure { border-top: 1px solid #e8eef5; min-width: 0; padding-top: 4px; }
-.disclosure summary { color: #2c4260; cursor: pointer; font-size: 13px; font-weight: 650; min-height: 34px; padding: 8px 2px; }
-.disclosure summary span { color: var(--voice-muted); font-size: 12px; font-weight: 500; margin-left: 7px; }
-.disclosure p, .disclosure ol, .task-panel p { color: var(--voice-muted); font-size: 13px; margin: 6px 0 10px; overflow-wrap: anywhere; }
-.segment-preview { margin-top: 10px; }
-.segment-preview ol { max-height: 220px; overflow: auto; padding-left: 26px; }
-.segment-preview li { padding-block: 3px; }
+.disclosure { min-width: 0; }
+.disclosure summary { color: #2c4260; cursor: pointer; font-size: 13px; font-weight: 650; min-height: 32px; padding: 6px 2px; }
+.disclosure summary span { color: var(--voice-muted); font-size: 12px; font-weight: 500; margin-inline-start: auto; }
+.disclosure p, .disclosure ol { color: var(--voice-muted); font-size: 13px; margin: 6px 0; overflow-wrap: anywhere; }
+.segment-preview summary { align-items: center; display: flex; gap: 6px; list-style: none; }
+.segment-preview summary::-webkit-details-marker { display: none; }
+.segment-preview[open] summary svg { transform: rotate(90deg); }
+.segment-preview ol { display: grid; gap: 6px; list-style: none; max-height: 220px; overflow: auto; padding: 0; }
+.segment-preview li { align-items: start; background: var(--voice-inset); border-radius: 8px; display: grid; gap: 8px; grid-template-columns: auto minmax(0, 1fr); padding: 7px 8px; }
+.segment-preview li span { background: #e3edff; border-radius: 5px; color: #164eae; min-width: 22px; text-align: center; }
 .task-error { background: #fff4f5; border: 1px solid #f2cbd2; border-radius: 8px; padding: 0 10px 4px; }
 .task-error summary { color: #a61f38; }
 .task-error p { max-height: 220px; overflow: auto; white-space: pre-wrap; }
-.task-detail .task-detail-id { margin: 0; min-width: 0; }
-.task-detail .source-text { margin: 6px 0 0; max-height: 10rem; overflow: auto; white-space: pre-wrap; }
+.task-detail { border: 1px solid var(--voice-border); border-radius: 12px; padding: 14px; }
+.task-detail-id { color: var(--voice-muted); font-size: 13px; margin: 0; min-width: 0; overflow-wrap: anywhere; }
 .task-detail code { user-select: all; }
+.source-text, .segment-transcript { font-size: 14px; line-height: 1.65; margin: 0; overflow-wrap: anywhere; white-space: pre-wrap; }
+.source-text { border-top: 1px solid var(--voice-border); margin-top: 12px; padding-top: 12px; }
 .full-audio {
   align-items: center;
-  background: #f3f7fc;
-  border-radius: 9px;
+  background: var(--voice-inset);
+  border: 1px solid #e3eaf4;
+  border-radius: 10px;
   display: grid;
-  gap: 10px;
-  grid-template-columns: fit-content(240px) minmax(180px, 420px) auto;
-  justify-content: start;
-  padding: 6px 10px;
+  gap: 8px 10px;
+  grid-template-columns: minmax(0, 1fr) auto;
+  padding: 10px;
 }
-.full-audio > div { min-width: 0; overflow-wrap: anywhere; }
+.full-audio-info { grid-column: 1 / -1; min-width: 0; overflow-wrap: anywhere; }
 .full-audio strong { font-size: 13px; }
 .full-audio small { display: block; }
 .voice-page audio { display: block; height: 38px; min-width: 0; width: 100%; }
 .audio-error { grid-column: 1 / -1; }
+.subtitle-actions { grid-column: 1 / -1; }
+.subtitle-actions:empty { display: none; }
 .subtitle-status { align-items: center; color: var(--voice-muted); display: inline-flex; font-size: 13px; gap: 6px; }
-.segment-result {
-  align-items: center;
-  border-bottom: 1px solid #e8eef5;
-  display: grid;
-  gap: 8px 16px;
-  grid-template-columns: 85px minmax(0, 1fr) minmax(310px, 32%);
-  padding: 8px 0;
-}
-.segment-meta { display: grid; font-size: 13px; font-variant-numeric: tabular-nums; gap: 2px; }
-.segment-transcript, .segment-audio { align-items: center; display: grid; gap: 8px; grid-template-columns: minmax(0, 1fr) auto; min-width: 0; }
-.segment-preview-text { color: var(--voice-muted); font-size: 13px; min-width: 0; position: relative; }
-.segment-preview-text > span { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.segment-preview-text:focus-visible { outline: 2px solid var(--voice-accent); outline-offset: 3px; }
-.segment-transcript-popover {
-  background: #fff;
-  border: 1px solid var(--voice-border);
-  border-radius: 8px;
-  box-shadow: 0 6px 18px #19253724;
-  display: none;
-  inset-inline-start: 0;
-  line-height: 1.6;
-  max-height: 12rem;
-  overflow: auto;
-  overflow-wrap: anywhere;
-  padding: 9px 12px;
-  position: absolute;
-  top: 100%;
-  white-space: pre-wrap;
-  width: min(36rem, 100%);
-  z-index: 2;
-}
-.segment-preview-text:is(:hover, :focus) .segment-transcript-popover { display: block; }
-.segment-results .pager { margin-top: 8px; }
+.segment-results { display: grid; gap: 12px; }
+.segment-result { border: 1px solid var(--voice-border); border-radius: 12px; display: grid; gap: 10px; padding: 14px; }
+.segment-meta { align-items: center; display: flex; font-size: 15px; gap: 6px; justify-content: space-between; }
+.segment-meta small { background: var(--voice-inset); border-radius: 7px; font-variant-numeric: tabular-nums; padding: 3px 7px; }
+.segment-audio { border-top: 1px solid var(--voice-border); min-width: 0; padding-top: 8px; }
+.segment-audio small { display: block; margin-top: 4px; }
 .spin { animation: voice-spin .8s linear infinite; }
 @keyframes voice-spin { to { transform: rotate(360deg); } }
-@container (max-width: 720px) {
-  .segment-result { grid-template-columns: auto minmax(0, 1fr); }
-  .segment-audio { grid-column: 1 / -1; }
+@container (max-width: 820px) {
+  .task-list { grid-template-columns: minmax(0, 1fr); }
 }
-@container (max-width: 490px) {
-  .plan-fields, .full-audio { grid-template-columns: minmax(0, 1fr); }
+@container (min-width: 510px) {
+  .full-audio { grid-template-columns: minmax(110px, .7fr) minmax(235px, 1.3fr) auto; }
+  .full-audio-info { grid-column: auto; }
 }
-@container (max-width: 400px) {
-  .segment-result { grid-template-columns: minmax(0, 1fr); }
-  .segment-meta { grid-template-columns: auto auto; justify-content: start; gap: 8px; }
+@container (max-width: 320px) {
+  .full-audio audio { grid-column: 1 / -1; }
+  .full-audio > .voice-button { justify-self: start; }
+}
+@media (max-width: 500px) {
+  .plan-fields { grid-template-columns: minmax(0, 1fr); }
 }
 @media (prefers-reduced-motion: reduce) {
   .spin, .voice-plan-drawer[open] { animation: none; }

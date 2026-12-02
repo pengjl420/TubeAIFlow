@@ -22,6 +22,7 @@ from app.models.voice_generation import VoiceGenerationTask
 from app.services.narration import forced_subtitles, tts_service, voice_profile_service
 from app.services.narration.transcript_segments import plan_transcript, split_transcript_lines, valid_segment_length
 from app.services.narration.output_paths import voice_output_directory
+from app.services.narration.tts_checkpoint import checkpoint_progress
 from app.shared.time import elapsed_seconds, utc_now_iso
 
 
@@ -209,11 +210,11 @@ def serialize_task(session: Session, task: VoiceGenerationTask) -> dict:
             for index, line in enumerate(lines, start=1)
         ]
         data["segment_count"] = len(lines)
-        data["completed_segments"] = (
-            _completed_segments(output_dir, task.started_at, len(lines))
-            if task.status == "running" and task.started_at
-            else None
-        )
+        data["completed_segments"] = None
+        if task.status != "completed":
+            data["completed_segments"] = checkpoint_progress(output_dir, len(lines))
+            if data["completed_segments"] is None and task.status == "running" and task.started_at:
+                data["completed_segments"] = _completed_segments(output_dir, task.started_at, len(lines))
         return data
 
 
@@ -314,8 +315,8 @@ def resume_task(session: Session, task: VoiceGenerationTask) -> VoiceGenerationT
     with task_log_context(task.id):
         with _queue_state_lock:
             session.refresh(task)
-            if task.status != "paused":
-                raise ValueError("只有已暂停的任务可以恢复")
+            if task.status not in {"paused", "failed"}:
+                raise ValueError("只有已暂停或失败的任务可以继续")
             last_sequence = session.exec(select(func.max(VoiceGenerationTask.queue_sequence))).one()
             task.status = "queued"
             task.queue_sequence = int(last_sequence or 0) + 1
@@ -407,6 +408,9 @@ def process_next_task() -> bool:
                     directory = ensure_inside_workspace(directory, get_settings().workspace_dir)
                     write_text_atomic(directory / f"{Path(task.output_filename).stem}.txt", plan.original_transcript)
                 with task_control.controlled(_runtime_id(task.id), "tts"):
+                    session.refresh(task)
+                    if task.status != "running":
+                        return True
                     options = {"enforce_segment_limits": True} if plan and plan.enforce_segment_limits else {}
                     result = tts_service.generate_segmented_audio(
                         task.id, profile, texts, task.output_filename, **options

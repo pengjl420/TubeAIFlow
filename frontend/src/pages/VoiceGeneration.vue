@@ -463,7 +463,7 @@ async function resumeTask(task: VoiceGenerationTask) {
   operatingTaskId.value = task.id
   try {
     replaceTask(await resumeVoiceGenerationTask(task.id))
-    notify({ title: '任务已恢复', description: '任务已重新加入生成队列。', tone: 'success' })
+    notify({ title: '任务已重新排队', description: '生成时会复用校验通过的分段。', tone: 'success' })
   } catch (err) {
     notifyError(err, '恢复任务失败')
   } finally {
@@ -746,6 +746,7 @@ onBeforeUnmount(() => {
           <div v-else-if="task.status === 'queued' || task.status === 'paused'" class="task-waiting">
             <Clock3 v-if="task.status === 'queued'" :size="18" /><Pause v-else :size="18" />
             {{ task.status === 'queued' ? '任务已加入生成队列' : '任务已暂停，可从卡片恢复' }}
+            <span v-if="task.completed_segments">已生成 {{ task.completed_segments }} / {{ taskSegmentCount(task) }} 段</span>
           </div>
 
           <details v-if="task.error_message" class="disclosure task-error">
@@ -786,7 +787,7 @@ onBeforeUnmount(() => {
                   <FileText :size="15" /> 任务详情与逐字稿
                 </button>
                 <button v-if="task.status === 'queued' || task.status === 'running'" class="voice-button compact" type="button" :disabled="operationBusy" @click="pauseTask(task)"><Pause :size="14" /> {{ operatingTaskId === task.id ? '正在处理…' : '暂停' }}</button>
-                <button v-if="task.status === 'paused'" class="voice-button compact" type="button" :disabled="operationBusy" @click="resumeTask(task)"><RotateCcw :size="14" /> {{ operatingTaskId === task.id ? '正在处理…' : '恢复' }}</button>
+                <button v-if="task.status === 'paused' || task.status === 'failed'" class="voice-button compact" type="button" :disabled="operationBusy" @click="resumeTask(task)"><RotateCcw :size="14" /> {{ operatingTaskId === task.id ? '正在处理…' : task.status === 'failed' ? '重试' : '继续' }}</button>
               </div>
               <div class="task-menu" @keydown.esc.stop="closeTaskMenu(true)">
                 <button class="voice-button compact square" type="button" :aria-label="`更多操作：${task.video_title || task.output_filename}`"

@@ -12,7 +12,7 @@ import app.models  # noqa: F401
 from app.config import DATABASE_PATH
 
 
-LATEST_SCHEMA_VERSION = 47
+LATEST_SCHEMA_VERSION = 48
 
 
 DATABASE_PATH.parent.mkdir(parents=True, exist_ok=True)
@@ -779,6 +779,7 @@ def _apply_migrations(*, target_version: int = LATEST_SCHEMA_VERSION, backup: bo
         "ALTER TABLE video_plans ADD COLUMN enforce_segment_limits BOOLEAN NOT NULL DEFAULT 0",
     ]
     migrations[47] = []
+    migrations[48] = []
     with engine.begin() as connection:
         # Explicit BEGIN keeps DDL and the version marker in the same transaction.
         connection.exec_driver_sql("BEGIN IMMEDIATE")
@@ -804,6 +805,7 @@ def _apply_migrations(*, target_version: int = LATEST_SCHEMA_VERSION, backup: bo
         if empty:
             SQLModel.metadata.create_all(connection)
             _seed_standard_prompts(connection)
+            _seed_standard_prompt_categories(connection)
             for statement in migrations[30]:
                 connection.exec_driver_sql(statement)
             connection.exec_driver_sql(
@@ -835,6 +837,15 @@ def _apply_migrations(*, target_version: int = LATEST_SCHEMA_VERSION, backup: bo
                 connection.exec_driver_sql(
                     "ALTER TABLE shot_image_jobs ADD COLUMN dispatch_retries INTEGER NOT NULL DEFAULT 0"
                 )
+            if version == 48:
+                SQLModel.metadata.tables["standard_prompt_categories"].create(connection, checkfirst=True)
+                connection.exec_driver_sql(
+                    "ALTER TABLE standard_prompts ADD COLUMN category_id VARCHAR REFERENCES standard_prompt_categories (id)"
+                )
+                connection.exec_driver_sql(
+                    "CREATE INDEX ix_standard_prompts_category_id ON standard_prompts (category_id)"
+                )
+                _seed_standard_prompt_categories(connection)
             connection.exec_driver_sql(
                 "INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)",
                 (version, utc_now_iso()),
@@ -1023,6 +1034,14 @@ def _seed_standard_prompts(connection) -> None:
         "ON CONFLICT(key) DO NOTHING",
         (TRANSCRIPT_PROMPT_KEY, "逐字稿分段", DEFAULT_TRANSCRIPT_PROMPT, utc_now_iso()),
     )
+
+
+def _seed_standard_prompt_categories(connection) -> None:
+    connection.exec_driver_sql(
+        "INSERT INTO standard_prompt_categories (id, name, position) VALUES (?, ?, ?)",
+        [("voice", "配音", 0), ("storyboard", "分镜", 1), ("visual", "视觉生成", 2)],
+    )
+    connection.exec_driver_sql("UPDATE standard_prompts SET category_id = 'voice' WHERE category_id IS NULL")
 
 
 def _migrate_source_subtitles(connection) -> None:

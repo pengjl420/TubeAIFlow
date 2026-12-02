@@ -433,8 +433,13 @@ class VoiceGenerationQueueTests(unittest.TestCase):
         )
 
         def fake_batch(_engine, _project, _reference, segments, audio_dir, _logs_dir):
+            _, results_path, _ = tts_service._prepare_batch_files(segments, audio_dir, _logs_dir)
+            results = []
             for segment in segments:
-                (audio_dir / f"{segment.segment_id}.wav").write_bytes(b"wav")
+                path = tts_service.batch_wav_path(audio_dir, segment.segment_id)
+                path.write_bytes(b"wav")
+                results.append({"segment_id": segment.segment_id, "success": True, "sha256": tts_service.sha256_file(path)})
+            tts_service.write_json(results_path, results)
 
         def fake_ffmpeg(args):
             Path(args[-1]).write_bytes(b"merged")
@@ -458,6 +463,7 @@ class VoiceGenerationQueueTests(unittest.TestCase):
                 return_value=("qwen3_tts", self.reference_audio),
             ),
             patch.object(tts_service, "_run_tts_batch", side_effect=fake_batch),
+            patch("app.services.narration.tts_checkpoint.complete_wav", return_value=True),
             patch.object(tts_service, "run_ffmpeg", side_effect=fake_ffmpeg),
             patch.object(tts_service, "probe_duration", return_value=1.25),
         ):

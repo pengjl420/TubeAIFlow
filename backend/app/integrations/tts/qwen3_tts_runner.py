@@ -6,9 +6,9 @@ import sys
 from pathlib import Path
 
 try:
-    from .runner_io import write_json
+    from .runner_io import atomic_wav, sha256_file, write_json
 except ImportError:
-    from runner_io import write_json
+    from runner_io import atomic_wav, sha256_file, write_json
 
 
 def progress_payload(
@@ -98,8 +98,9 @@ def main() -> int:
                 voice_clone_prompt=prompt,
                 max_new_tokens=args.max_new_tokens,
             )
-            sf.write(str(output_path), wavs[0], sample_rate)
-            results.append({"segment_id": task["segment_id"], "success": True})
+            with atomic_wav(output_path) as temporary:
+                sf.write(str(temporary), wavs[0], sample_rate)
+            results.append({"segment_id": task["segment_id"], "success": True, "sha256": sha256_file(output_path)})
         except Exception as exc:
             output_path.unlink(missing_ok=True)
             results.append({"segment_id": task["segment_id"], "success": False, "error": str(exc)})

@@ -1,3 +1,4 @@
+import hashlib
 import json
 import logging
 import math
@@ -5,10 +6,9 @@ import os
 import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
-from tempfile import TemporaryDirectory
 
 from app.config import PROJECT_MODELS_DIR, PROJECT_RUNTIMES_DIR, Settings, get_settings
-from app.integrations.tts.runner_io import write_json
+from app.integrations.tts.runner_io import atomic_wav, sha256_file, write_json
 from app.providers import TTSProviderRuntime, provider_registry
 from app.providers.tts import TTSInput, TTSSegment
 from app.models.narration import VoiceProfile
@@ -18,6 +18,7 @@ from app.infrastructure.ffmpeg import probe_duration, run_ffmpeg
 from app.infrastructure.logging_config import current_task_id, format_task_log, task_log_context
 from app.services.narration import voice_profile_service
 from app.services.narration.output_paths import voice_output_directory
+from app.services.narration.tts_checkpoint import TTSCheckpoint, batch_wav_path
 from app.services.narration.transcript_segments import (
     MAX_CHARS, MAX_WAV_SECONDS, MIN_CHARS, character_count, rebalance_pair, valid_segment_length,
 )
@@ -67,14 +68,31 @@ def generate_segmented_audio(
         ]
         engine, reference_audio_path = _validate_configuration(voice, segments)
         logger.info("TTS configuration validated: provider=%s segments=%s", engine, len(segments))
-        for segment in segments:
-            (segment_dir / f"{segment.segment_id}.wav").unlink(missing_ok=True)
-        _write_initial_progress(logs_dir / "tts_progress.json", segments)
-        _run_tts_batch(engine, voice, reference_audio_path, segments, segment_dir, logs_dir)
+        checkpoint = TTSCheckpoint(
+            output_dir, _generation_signature(settings, voice, reference_audio_path, segments),
+            {segment.segment_id: segment.text for segment in segments},
+        )
+        checkpoint.validate_entries()
+        if checkpoint.is_new:
+            legacy_batch = logs_dir / "tts_batch.json"
+            if legacy_batch.is_file() and reference_audio_path.stat().st_mtime_ns <= legacy_batch.stat().st_mtime_ns:
+                checkpoint.collect(probe_duration, legacy=True)
+        checkpoint.collect(probe_duration)
+        segments = [TTSSegment(segment.segment_id, checkpoint.texts[segment.segment_id]) for segment in segments]
+        pending = [segment for segment in segments if segment.segment_id not in checkpoint.segments]
+        logger.info("TTS segment recovery: reused=%s pending=%s", len(segments) - len(pending), len(pending))
+        if pending:
+            batch_dir = checkpoint.new_batch(active=True)
+            _run_tts_batch(engine, voice, reference_audio_path, pending, batch_dir, batch_dir)
+            checkpoint.collect(probe_duration)
+        missing = [segment.segment_id for segment in segments if segment.segment_id not in checkpoint.segments]
+        if missing:
+            raise RuntimeError(f"{_engine_label(engine)} 未生成有效的分段音频：{missing[0]}.wav")
 
-        durations = _segment_durations(segments, segment_dir, engine)
+        durations = [checkpoint.segments[segment.segment_id]["duration"] for segment in segments]
         if enforce_segment_limits:
-            _fit_segment_durations(engine, voice, reference_audio_path, segments, durations, segment_dir, logs_dir)
+            _fit_segment_durations(engine, voice, reference_audio_path, segments, durations, checkpoint)
+        checkpoint.publish_segments()
         segment_results = []
         for index, (segment, duration) in enumerate(zip(segments, durations), start=1):
             segment_path = segment_dir / f"{segment.segment_id}.wav"
@@ -94,7 +112,6 @@ def generate_segmented_audio(
             )
 
         output_path = output_dir / output_filename
-        output_path.unlink(missing_ok=True)
         concat_path = logs_dir / "segments.txt"
         concat_path.write_text(
             "\n".join(
@@ -104,39 +121,54 @@ def generate_segmented_audio(
             encoding="utf-8",
         )
         logger.info("Audio merge started: segments=%s", len(segment_results))
-        run_ffmpeg(
-            [
-                "-y",
-                "-f",
-                "concat",
-                "-safe",
-                "0",
-                "-i",
-                str(concat_path),
-                "-c",
-                "copy",
-                str(output_path),
-            ]
-        )
-        if not output_path.is_file():
-            raise RuntimeError("FFmpeg 未生成合并后的完整音频")
+        with atomic_wav(output_path) as temporary:
+            args = ["-y", "-f", "concat", "-safe", "0", "-i", str(concat_path), "-c", "copy", str(temporary)]
+            if task_control.status(voice.task_id)["running"]:
+                run_ffmpeg(args, project_id=voice.task_id)
+            else:
+                run_ffmpeg(args)
+            duration = probe_duration(temporary)
+            if not math.isfinite(duration) or duration <= 0:
+                raise RuntimeError("合并后的完整音频时长无效")
+            task_control.check_cancelled(voice.task_id)
 
         result = {
             "output_path": str(output_path),
-            "duration": probe_duration(output_path),
+            "duration": duration,
             "segments": segment_results,
         }
-        (output_dir / "segments.json").write_text(
-            json.dumps(segment_results, ensure_ascii=False, indent=2), encoding="utf-8"
-        )
+        write_json(output_dir / "segments.json", segment_results)
         logger.info("Audio merge completed: duration=%.3fs", result["duration"])
         return result
+
+
+def _generation_signature(settings, voice: TTSInput, reference: Path, segments: list[TTSSegment]) -> str:
+    prefix = "qwen_tts_" if voice.engine == "qwen3_tts" else f"{voice.engine}_"
+    engine_settings = {key: value for key, value in vars(settings).items() if key.startswith(prefix)}
+    model_files = {}
+    for key, value in engine_settings.items():
+        if key.endswith(("_model_dir", "_codec_dir")) and value:
+            directory = Path(value)
+            files = {}
+            for path in directory.rglob("*"):
+                if path.is_file():
+                    stat = path.stat()
+                    files[path.relative_to(directory).as_posix()] = [stat.st_size, stat.st_mtime_ns]
+            model_files[key] = files
+    payload = {
+        "segments": [(segment.segment_id, segment.text) for segment in segments],
+        "engine": voice.engine, "language": voice.language, "reference_sha256": sha256_file(reference),
+        "reference_text": voice.reference_text, "speed": voice.cosyvoice_speed,
+        "enforce_segment_limits": voice.enforce_segment_limits,
+        "engine_settings": engine_settings, "model_files": model_files,
+    }
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode("utf-8")).hexdigest()
 
 
 def _segment_durations(segments: list[TTSSegment], directory: Path, engine: str) -> list[float]:
     durations = []
     for segment in segments:
-        path = directory / f"{segment.segment_id}.wav"
+        path = batch_wav_path(directory, segment.segment_id)
         if not path.is_file():
             raise RuntimeError(f"{_engine_label(engine)} 未生成分段音频：{path.name}")
         duration = probe_duration(path)
@@ -152,8 +184,7 @@ def _fit_segment_durations(
     reference_audio: Path,
     segments: list[TTSSegment],
     durations: list[float],
-    segment_dir: Path,
-    logs_dir: Path,
+    checkpoint: TTSCheckpoint,
 ) -> None:
     for index, duration in enumerate(durations):
         if duration <= MAX_WAV_SECONDS:
@@ -169,18 +200,15 @@ def _fit_segment_durations(
                 TTSSegment(segment_id=segment.segment_id, text=text)
                 for segment, text in zip((left, right), texts)
             ]
-            retry_logs = logs_dir / f"duration_retry_{index + 1:04d}_{start + 1:04d}"
-            retry_logs.mkdir(exist_ok=True)
+            retry_logs = checkpoint.new_batch()
             logger.info("Retrying TTS with adjusted boundary between segments %s and %s", start + 1, start + 2)
-            with TemporaryDirectory(dir=segment_dir) as temp:
-                retry_dir = Path(temp)
-                _run_tts_batch(engine, voice, reference_audio, replacements, retry_dir, retry_logs)
-                retry_durations = _segment_durations(replacements, retry_dir, engine)
-                if max(retry_durations) > MAX_WAV_SECONDS:
-                    continue
-                for replacement in replacements:
-                    filename = f"{replacement.segment_id}.wav"
-                    (retry_dir / filename).replace(segment_dir / filename)
+            _run_tts_batch(engine, voice, reference_audio, replacements, retry_logs, retry_logs)
+            retry_durations = _segment_durations(replacements, retry_logs, engine)
+            if max(retry_durations) > MAX_WAV_SECONDS:
+                for segment in replacements:
+                    batch_wav_path(retry_logs, segment.segment_id).unlink(missing_ok=True)
+                continue
+            checkpoint.commit_pair(replacements, retry_durations, retry_logs)
             segments[start:start + 2] = replacements
             durations[start:start + 2] = retry_durations
             break
@@ -403,6 +431,10 @@ def _run_cosyvoice_batch(
 
 def _next_cosyvoice_seed_round(logs_dir: Path) -> int:
     """Use archived completed runs to keep retries reproducible but non-repeating."""
+    if logs_dir.parent.name == "logs" and logs_dir.name.startswith("tts-"):
+        return sum(1 for _ in logs_dir.parent.glob("tts_*.log")) + sum(
+            1 for _ in logs_dir.parent.glob("tts-*/tts_batch.json")
+        ) - 1  # The current batch file already exists.
     return len(list(logs_dir.glob("tts_*.log")))
 
 
@@ -506,21 +538,14 @@ def _prepare_batch_files(
     result_path = logs_dir / "tts_results.json"
     progress_path = logs_dir / "tts_progress.json"
     result_path.unlink(missing_ok=True)
-    batch_path.write_text(
-        json.dumps(
-            [
-                {
-                    "segment_id": item.segment_id,
-                    "text": item.text,
-                    "output_path": str(audio_dir / f"{item.segment_id}.wav"),
-                }
-                for item in segments
-            ],
-            ensure_ascii=False,
-            indent=2,
-        ),
-        encoding="utf-8",
-    )
+    write_json(batch_path, [
+        {
+            "segment_id": item.segment_id,
+            "text": item.text,
+            "output_path": str(batch_wav_path(audio_dir, item.segment_id)),
+        }
+        for item in segments
+    ])
     return batch_path, result_path, progress_path
 
 
@@ -594,20 +619,6 @@ def _run_controlled_process(
     finally:
         task_control.unregister_process(task_id, process)
     return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
-
-
-def _write_initial_progress(progress_path: Path, segments: list[TTSSegment]) -> None:
-    segment_ids = [item.segment_id for item in segments]
-    data = {
-        "total": len(segments),
-        "completed": 0,
-        "failed": 0,
-        "current_segment_id": None,
-        "status": "running",
-        "segment_ids": segment_ids,
-        "segment_results": [],
-    }
-    write_json(progress_path, data)
 
 
 def _bind_tts_provider_runtimes() -> None:

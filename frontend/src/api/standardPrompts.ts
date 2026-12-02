@@ -7,12 +7,43 @@ export interface StandardPrompt {
   title: string
   content: string
   updated_at: string
+  category_id: string | null
+}
+
+export type PromptFields = Pick<StandardPrompt, 'title' | 'content' | 'category_id'>
+
+export interface PromptCategory {
+  id: string
+  name: string
+  position: number
+}
+
+export interface CategoryFields {
+  id: string | null
+  name: string
 }
 
 export async function listStandardPrompts() {
   return unwrap<StandardPrompt[]>(await apiClient.get('/standard-prompts'))
 }
 
-export async function updateStandardPrompt(key: string, content: string) {
-  return unwrap<StandardPrompt>(await apiClient.put(`/standard-prompts/${key}`, { content }))
+export async function createStandardPrompt(fields: PromptFields) {
+  return unwrap<StandardPrompt>(await apiClient.post('/standard-prompts', fields))
+}
+
+export async function updateStandardPrompt(key: string, fields: PromptFields | string) {
+  const payload = typeof fields === 'string' ? { content: fields } : fields
+  return unwrap<StandardPrompt>(await apiClient.put(`/standard-prompts/${encodeURIComponent(key)}`, payload))
+}
+
+export async function deleteStandardPrompt(key: string) {
+  return unwrap<{ key: string }>(await apiClient.delete(`/standard-prompts/${encodeURIComponent(key)}`))
+}
+
+export async function listPromptCategories() {
+  return unwrap<PromptCategory[]>(await apiClient.get('/standard-prompts/categories'))
+}
+
+export async function updatePromptCategories(expected: CategoryFields[], categories: CategoryFields[]) {
+  return unwrap<PromptCategory[]>(await apiClient.put('/standard-prompts/categories', { expected, categories }))
 }

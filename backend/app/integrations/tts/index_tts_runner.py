@@ -6,9 +6,9 @@ import sys
 from pathlib import Path
 
 try:
-    from .runner_io import write_json
+    from .runner_io import atomic_wav, sha256_file, write_json
 except ImportError:
-    from runner_io import write_json
+    from runner_io import atomic_wav, sha256_file, write_json
 
 
 def _progress(tasks: list[dict], results: list[dict], current: str | None, status: str) -> dict:
@@ -56,16 +56,15 @@ def main() -> int:
         output_path.parent.mkdir(parents=True, exist_ok=True)
         write_json(progress_file, _progress(tasks, results, segment_id, "running"))
         try:
-            model.infer(
-                audio_prompt=voice,
-                text=task["text"],
-                output_path=str(output_path),
-                verbose=False,
-                max_text_tokens_per_sentence=args.max_text_tokens,
-            )
-            if not output_path.is_file():
-                raise RuntimeError("IndexTTS did not create an audio file")
-            results.append({"segment_id": segment_id, "success": True})
+            with atomic_wav(output_path) as temporary:
+                model.infer(
+                    audio_prompt=voice,
+                    text=task["text"],
+                    output_path=str(temporary),
+                    verbose=False,
+                    max_text_tokens_per_sentence=args.max_text_tokens,
+                )
+            results.append({"segment_id": segment_id, "success": True, "sha256": sha256_file(output_path)})
         except Exception as exc:
             output_path.unlink(missing_ok=True)
             results.append({"segment_id": segment_id, "success": False, "error": str(exc)})

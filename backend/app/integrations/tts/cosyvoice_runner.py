@@ -10,9 +10,9 @@ import unicodedata
 from pathlib import Path
 
 try:
-    from .runner_io import write_json
+    from .runner_io import atomic_wav, sha256_file, write_json
 except ImportError:
-    from runner_io import write_json
+    from runner_io import atomic_wav, sha256_file, write_json
 
 
 def progress_payload(
@@ -311,13 +311,15 @@ def main() -> int:
                     )
                     continue
 
-                torchaudio.save(str(output_path), wav, model.sample_rate)
+                with atomic_wav(output_path) as temporary:
+                    torchaudio.save(str(temporary), wav, model.sample_rate)
                 if seconds_per_character > 0:
                     accepted_seconds_per_character.append(seconds_per_character)
                 results.append(
                     {
                         "segment_id": task["segment_id"],
                         "success": True,
+                        "sha256": sha256_file(output_path),
                         "duration": round(duration, 3),
                         "attempts": attempts,
                     }

@@ -1,0 +1,405 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>标准提示词 · TubeAiFolw</title>
+<style>
+  :root{color-scheme:light;--ink:#142239;--muted:#576982;--line:#dce5f0;--blue:#125ce5;--blue-dark:#104cbd;--soft:#edf4ff;--bg:#f3f6fa}
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.55 "Segoe UI","Microsoft YaHei UI","PingFang SC",sans-serif}
+  button,input,textarea,select{font:inherit}
+  button{cursor:pointer}
+  button:disabled{cursor:default}
+  button:focus-visible,input:focus-visible,textarea:focus-visible,select:focus-visible{outline:2px solid var(--blue);outline-offset:3px}
+  .icon{width:18px;height:18px;flex:none;stroke:currentColor;fill:none;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}
+  .app{display:grid;grid-template-columns:210px minmax(0,1fr);min-height:100vh}
+  .sidebar{background:#fff;border-right:1px solid var(--line);padding:26px 15px}
+  .brand{display:flex;align-items:center;gap:10px;padding:0 10px;margin:0 0 40px;font-size:20px;font-weight:750;letter-spacing:-.55px}
+  .brand img{width:30px;height:30px;object-fit:contain}
+  .nav-label{display:block;color:var(--muted);font-size:12px;margin:21px 11px 8px}
+  .nav-item{display:flex;align-items:center;gap:11px;padding:11px 12px;margin:4px 0;border-radius:9px;color:#42536c;font-weight:650}
+  .nav-item.current{color:var(--blue);background:var(--soft)}
+  .page-header{background:#fff;border-bottom:1px solid var(--line)}
+  .inner{max-width:1344px;margin:auto;padding:0 36px}
+  .heading{display:flex;align-items:center;justify-content:space-between;gap:16px;padding-top:29px;padding-bottom:24px}
+  h1,h2,p{margin:0}
+  h1{font-size:31px;line-height:1.22;letter-spacing:-.8px;margin-bottom:8px}
+  h2{font-size:17px;line-height:1.4}
+  .muted{color:var(--muted)}
+  .btn{display:inline-flex;align-items:center;justify-content:center;gap:7px;min-height:38px;padding:0 13px;border:1px solid var(--line);border-radius:8px;background:#fff;color:var(--ink);white-space:nowrap;font-weight:650}
+  .btn:hover:not(:disabled){background:#f4f7fc;border-color:#b8c9e1}
+  .btn.primary{background:var(--blue);border-color:var(--blue);color:white}
+  .btn.primary:hover:not(:disabled){background:var(--blue-dark);border-color:var(--blue-dark)}
+  .btn:disabled{opacity:.48}
+  .btn.danger{color:#b42737}
+  .btn.danger-fill{color:white;background:#b42737;border-color:#b42737}
+  .tabs-line{display:flex;align-items:center;justify-content:space-between;gap:16px}
+  .tabs{display:flex;gap:23px;overflow:auto;min-width:0}
+  .tab{display:flex;align-items:center;gap:7px;white-space:nowrap;border:0;border-bottom:3px solid transparent;background:none;color:#495c76;padding:12px 2px 13px;font-weight:650}
+  .tab[aria-selected="true"]{color:var(--blue);border-color:var(--blue)}
+  .tab:focus-visible{outline-offset:-3px}
+  .count{border-radius:6px;padding:0 6px;background:#eef1f6;color:#52627a;font-size:11px;font-weight:650}
+  .tab[aria-selected="true"] .count{background:var(--soft);color:var(--blue)}
+  .manage{min-height:32px;margin-bottom:5px;font-size:13px}
+  .workspace{display:grid;grid-template-columns:282px minmax(0,1fr);gap:20px;padding-top:25px;padding-bottom:36px;align-items:start}
+  .panel{background:#fff;border:1px solid var(--line);border-radius:13px;min-width:0}
+  .panel-head{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:17px 18px;border-bottom:1px solid #e9eef5}
+  .list{padding:9px;display:grid;gap:5px}
+  .item{display:flex;align-items:flex-start;gap:10px;width:100%;text-align:left;border:1px solid transparent;border-radius:8px;padding:12px 10px;background:white;color:var(--ink)}
+  .item:hover{background:#f5f8fd}
+  .item[aria-current="true"]{background:var(--soft);border-color:#cfe0fd}
+  .item[aria-current="true"] .icon,.item[aria-current="true"] strong{color:var(--blue)}
+  .item-copy{min-width:0;display:grid;gap:3px}
+  .item-copy strong,.snippet{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .snippet{font-size:12px;color:var(--muted)}
+  .list-empty{padding:17px 10px;color:var(--muted)}
+  .editor{padding:0 22px}
+  .editor .panel-head{padding:17px 0}
+  .editor-actions,.dialog-actions,.category-actions{display:flex;align-items:center;gap:8px}
+  .fields{display:grid;grid-template-columns:minmax(0,2fr) minmax(130px,1fr);gap:14px;margin:18px 0 15px}
+  label{display:grid;gap:6px;font-weight:650}
+  input,select,textarea{width:100%;color:var(--ink);background:#fff;border:1px solid #d4dfed;border-radius:8px;padding:9px 11px;font-weight:400}
+  textarea{min-height:272px;resize:vertical;line-height:1.8}
+  .editor-foot{display:flex;align-items:center;justify-content:space-between;gap:10px;margin:15px 0 19px}
+  .status{color:var(--muted);font-size:12px}
+  .status.dirty{color:#855500}
+  .blank{padding:60px 20px;text-align:center}
+  .blank p{margin:7px 0 16px}
+  dialog{width:min(570px,calc(100% - 28px));color:var(--ink);border:1px solid var(--line);border-radius:14px;padding:22px;box-shadow:0 20px 70px #152b5340}
+  dialog::backdrop{background:#1b2c4c55}
+  .dialog-head{display:flex;align-items:center;justify-content:space-between;gap:12px}
+  .dialog-note{margin:7px 0 15px}
+  .category-add,.category-row{display:flex;align-items:center;gap:8px}
+  .category-list{display:grid;gap:8px;margin:12px 0}
+  .category-row{padding:7px 8px;border:1px solid var(--line);border-radius:8px}
+  .category-row input{min-width:0}
+  .category-row .btn{min-height:34px;padding:0 8px}
+  .category-error{color:#b42737;margin-top:8px}
+  .category-error:empty{margin:0}
+  .dialog-actions{justify-content:flex-end;margin-top:16px}
+  .toast{position:fixed;right:24px;bottom:24px;padding:10px 16px;border-radius:8px;background:var(--ink);color:white;box-shadow:0 8px 30px #152b5330}
+  [hidden]{display:none!important}
+  @media(max-width:1000px){.app{grid-template-columns:170px minmax(0,1fr)}.inner{padding-left:22px;padding-right:22px}.workspace{grid-template-columns:218px minmax(0,1fr);gap:12px}}
+  @media(max-width:760px){.app{display:block}.sidebar{padding:10px 14px;border-right:0;border-bottom:1px solid var(--line)}.brand{margin:0}.sidebar nav{display:none}.workspace{grid-template-columns:1fr}.inner{padding-left:14px;padding-right:14px}.heading{padding-top:20px;padding-bottom:12px}.tabs{gap:13px}.editor{padding:0 13px}}
+  @media(max-width:420px){.fields{grid-template-columns:1fr}.category-actions{gap:3px}.category-row .btn{font-size:12px;padding:0 5px}}
+</style>
+<div class="app">
+  <aside class="sidebar">
+    <div class="brand"><img src="../../frontend/public/brand/tubeaifolw-logo.png" alt="">TubeAiFolw</div>
+    <nav aria-label="主导航">
+      <span class="nav-label">独立工具</span>
+      <span class="nav-item"><i data-icon="mic"></i>配音生成</span>
+      <span class="nav-item"><i data-icon="film"></i>分镜管理</span>
+      <span class="nav-label">资源与系统</span>
+      <span class="nav-item"><i data-icon="wave"></i>音色中心</span>
+      <span class="nav-item current" aria-current="page"><i data-icon="file"></i>标准提示词</span>
+      <span class="nav-item"><i data-icon="settings"></i>系统设置</span>
+    </nav>
+  </aside>
+  <main>
+    <header class="page-header">
+      <div class="inner heading">
+        <div><h1>标准提示词</h1><p class="muted">按分类管理和复用提示词。</p></div>
+        <button class="btn primary" id="new-prompt"><i data-icon="plus"></i>新建提示词</button>
+      </div>
+      <div class="inner tabs-line">
+        <div class="tabs" role="tablist" aria-label="提示词分类" id="tabs"></div>
+        <button class="btn manage" id="manage"><i data-icon="settings"></i>分类管理</button>
+      </div>
+    </header>
+    <div class="inner workspace" id="workspace" role="tabpanel">
+      <section class="panel" aria-labelledby="list-title">
+        <header class="panel-head"><h2 id="list-title">提示词列表</h2><span class="muted" id="list-count"></span></header>
+        <div class="list" id="list"></div>
+      </section>
+      <section class="panel blank" id="blank" hidden>
+        <h2>暂无提示词</h2><p class="muted">可在当前分类下新建一条提示词。</p>
+        <button type="button" class="btn primary" id="blank-new">新建提示词</button>
+      </section>
+      <form class="panel editor" id="editor">
+        <header class="panel-head">
+          <h2 id="editor-title">编辑提示词</h2>
+          <div class="editor-actions">
+            <button type="button" class="btn" id="copy"><i data-icon="copy"></i>复制内容</button>
+            <button type="button" class="btn danger" id="delete"><i data-icon="trash"></i>删除</button>
+          </div>
+        </header>
+        <div class="fields">
+          <label>名称<input id="name" required maxlength="80"></label>
+          <label>分类<select id="category"></select></label>
+        </div>
+        <label>提示词内容<textarea id="content" required maxlength="20000"></textarea></label>
+        <footer class="editor-foot"><span class="status" id="status"></span><button class="btn primary" id="save">保存提示词</button></footer>
+      </form>
+    </div>
+  </main>
+</div>
+<dialog id="categories" aria-labelledby="categories-title">
+  <div class="dialog-head"><h2 id="categories-title">分类管理</h2><button class="btn" id="close-categories" aria-label="关闭">×</button></div>
+  <p class="dialog-note muted">点击上移或下移，调整分类标签从左到右的顺序。</p>
+  <form class="category-add" id="category-add"><input id="category-name" aria-label="新分类名称" placeholder="输入新分类名称" required maxlength="30"><button class="btn" type="submit">添加分类</button></form>
+  <div class="category-list" id="category-list"></div>
+  <p class="category-error" id="category-error" role="status"></p>
+  <div class="dialog-actions"><button class="btn" id="cancel-categories">取消</button><button class="btn primary" id="save-categories">保存分类</button></div>
+</dialog>
+<dialog id="confirmation" aria-labelledby="confirmation-title">
+  <h2 id="confirmation-title"></h2>
+  <p class="dialog-note muted" id="confirmation-message"></p>
+  <form class="dialog-actions" method="dialog"><button class="btn" value="cancel" autofocus>取消</button><button class="btn danger-fill" value="confirm" id="confirm-button">确认</button></form>
+</dialog>
+<div class="toast" id="toast" role="status" hidden></div>
+<script>
+  const $ = id => document.getElementById(id)
+  const icons = {
+    mic:'<path d="m9 15 6-6m-9 9 3-3m-4-2 6-6a4 4 0 0 1 6 6l-6 6-5 1z"/>',
+    film:'<path d="M4 9h16v11H4zM4 9 3 5l15-4 2 4-16 4m3-5 3 3m3-5 3 3"/>',
+    wave:'<path d="M3 10v4m4-7v10m5-14v18m5-14v10m4-7v4"/>',
+    file:'<path d="M6 3h8l4 4v14H6zM14 3v5h4M9 12h6m-6 4h6"/>',
+    settings:'<path d="M3 7h8m4 0h6M3 17h3m4 0h11"/><circle cx="13" cy="7" r="2"/><circle cx="8" cy="17" r="2"/>',
+    plus:'<path d="M12 5v14M5 12h14"/>',
+    copy:'<rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/>',
+    trash:'<path d="M4 7h16M9 7V4h6v3m3 0-1 13H7L6 7m4 4v5m4-5v5"/>',
+  }
+  const icon = name => '<svg viewBox="0 0 24 24" class="icon" aria-hidden="true">' + icons[name] + '</svg>'
+  document.querySelectorAll('[data-icon]').forEach(node => { node.outerHTML = icon(node.dataset.icon) })
+
+  let sequence = 20
+  let categories = [{id:'voice',name:'配音'}, {id:'story',name:'分镜'}, {id:'visual',name:'视觉生成'}]
+  let prompts = [
+    {id:1,category:'voice',name:'逐字稿分段',content:'请将以下逐字稿按自然句子分段，供 TTS 逐句配音。\n保留原文的措辞、标点和顺序，不增删、不改写、不翻译。每行只放一句，不添加编号、空行、标题、解释或 Markdown 代码块。遇到缩写、小数或引号内的标点时，按语义判断是否断句。\n只输出分段后的逐字稿。\n\n逐字稿：\n{{逐字稿}}'},
+    {id:2,category:'voice',name:'口播稿润色',content:'请润色以下口播稿，让表达更自然流畅。保留原有事实、语气和顺序。\n\n{{口播稿}}'},
+    {id:3,category:'voice',name:'发音标注',content:'标出容易误读的人名、地名和缩写，并给出适合口播的读法。'},
+    {id:4,category:'story',name:'分镜拆解',content:'根据逐字稿拆解镜头，为每个镜头写出画面描述。'},
+    {id:5,category:'story',name:'镜头衔接检查',content:'检查分镜中相邻镜头的动作、时间和空间是否连贯。'},
+    {id:6,category:'visual',name:'图片提示词整理',content:'将镜头描述改写为图像生成提示词，给出主体、场景、构图和光线。'},
+  ]
+  let active = 'voice'
+  let selected = 1
+  let baseline
+  let categoryDraft
+  let toastTimer
+  const button = (label, className, action) => {
+    const node = document.createElement('button')
+    node.type = 'button'
+    node.className = className
+    node.textContent = label
+    node.onclick = action
+    return node
+  }
+  const fieldValues = () => ({name:$('name').value, category:$('category').value, content:$('content').value})
+  const dirty = () => baseline && JSON.stringify(baseline) !== JSON.stringify(fieldValues())
+  const visiblePrompts = () => prompts.filter(item => active === 'all' || item.category === active)
+  function notify(message) {
+    clearTimeout(toastTimer)
+    $('toast').textContent = message
+    $('toast').hidden = false
+    toastTimer = setTimeout(() => { $('toast').hidden = true }, 2300)
+  }
+  function ask(title, message, label) {
+    const dialog = $('confirmation')
+    $('confirmation-title').textContent = title
+    $('confirmation-message').textContent = message
+    $('confirm-button').textContent = label
+    dialog.returnValue = 'cancel'
+    dialog.showModal()
+    return new Promise(resolve => dialog.addEventListener('close', () => resolve(dialog.returnValue === 'confirm'), {once:true}))
+  }
+  const mayDiscard = () => !dirty() || ask('有未保存的修改', '放弃后将丢失当前编辑。', '放弃修改')
+  async function selectTab(id, focus = false) {
+    if (active === id || !(await mayDiscard())) return
+    active = id
+    selected = visiblePrompts()[0]?.id ?? null
+    render()
+    if (focus) $('tab-' + id).focus()
+  }
+  function render() {
+    const rows = visiblePrompts()
+    const tabItems = [{id:'all',name:'全部'}, ...categories]
+    $('tabs').replaceChildren(...tabItems.map(({id,name}, index) => {
+      const tab = button(name, 'tab', () => selectTab(id, true))
+      tab.id = 'tab-' + id
+      tab.setAttribute('role','tab')
+      tab.setAttribute('aria-selected', String(active === id))
+      tab.setAttribute('aria-controls', 'workspace')
+      tab.tabIndex = active === id ? 0 : -1
+      const count = document.createElement('span')
+      count.className = 'count'
+      count.textContent = id === 'all' ? prompts.length : prompts.filter(item => item.category === id).length
+      tab.append(count)
+      tab.onkeydown = event => {
+        const target = {ArrowLeft:(index + tabItems.length - 1) % tabItems.length, ArrowRight:(index + 1) % tabItems.length, Home:0, End:tabItems.length - 1}[event.key]
+        if (target === undefined) return
+        event.preventDefault()
+        selectTab(tabItems[target].id, true)
+      }
+      return tab
+    }))
+    $('workspace').setAttribute('aria-labelledby', 'tab-' + active)
+    $('list-count').textContent = rows.length + ' 条'
+    $('list').replaceChildren(...rows.map(prompt => {
+      const row = button('', 'item', async () => {
+        if (selected === prompt.id || !(await mayDiscard())) return
+        selected = prompt.id
+        render()
+        $('item-' + prompt.id).focus()
+      })
+      row.id = 'item-' + prompt.id
+      row.setAttribute('aria-current', String(selected === prompt.id))
+      row.innerHTML = icon('file') + '<span class="item-copy"><strong></strong><span class="snippet"></span></span>'
+      row.querySelector('strong').textContent = prompt.name
+      row.querySelector('.snippet').textContent = prompt.content
+      return row
+    }))
+    if (!rows.length) {
+      const empty = document.createElement('p')
+      empty.className = 'list-empty'
+      empty.textContent = '当前分类暂无提示词。'
+      $('list').append(empty)
+    }
+    const prompt = prompts.find(item => item.id === selected)
+    $('editor').hidden = selected === null
+    $('blank').hidden = selected !== null
+    if (selected === null) { baseline = null; return }
+    $('editor-title').textContent = prompt ? '编辑提示词' : '新建提示词'
+    $('category').replaceChildren(...categories.map(({id,name}) => new Option(name,id)))
+    if (!categories.length) $('category').append(new Option('未分类',''))
+    $('name').value = prompt?.name ?? ''
+    $('category').value = prompt?.category ?? (active === 'all' ? categories[0]?.id ?? '' : active)
+    $('content').value = prompt?.content ?? ''
+    $('copy').disabled = !prompt
+    $('delete').hidden = !prompt
+    baseline = fieldValues()
+    updateStatus()
+  }
+  function updateStatus() {
+    const changed = dirty()
+    $('status').classList.toggle('dirty', Boolean(changed))
+    const label = changed ? '未保存' : selected === 'new' ? '新建' : '已保存'
+    $('status').textContent = label + ' · ' + $('content').value.length + ' / 20,000 字符'
+    $('save').disabled = !changed || !$('name').value.trim() || !$('content').value.trim()
+  }
+  async function newPrompt() {
+    if (selected === 'new') { $('name').focus(); return }
+    if (!(await mayDiscard())) return
+    selected = 'new'
+    render()
+    $('name').focus()
+  }
+  $('new-prompt').onclick = $('blank-new').onclick = newPrompt
+  $('editor').oninput = updateStatus
+  $('editor').onchange = updateStatus
+  $('editor').onsubmit = event => {
+    event.preventDefault()
+    if ($('save').disabled) return
+    const values = fieldValues()
+    values.name = values.name.trim()
+    const prompt = prompts.find(item => item.id === selected)
+    if (prompt) Object.assign(prompt, values)
+    else {
+      selected = ++sequence
+      prompts.push({id:selected,...values})
+    }
+    if (active !== 'all') active = values.category || 'all'
+    render()
+    $('item-' + selected).focus()
+    notify('提示词已保存')
+  }
+  $('delete').onclick = async () => {
+    const prompt = prompts.find(item => item.id === selected)
+    if (!(await ask('删除提示词', '确定删除「' + prompt.name + '」？', '删除提示词'))) return
+    prompts = prompts.filter(item => item.id !== selected)
+    selected = visiblePrompts()[0]?.id ?? null
+    render()
+    $(selected === null ? 'blank-new' : 'item-' + selected).focus()
+    notify('提示词已删除')
+  }
+  $('copy').onclick = async () => {
+    try {
+      await navigator.clipboard.writeText($('content').value)
+      notify('内容已复制')
+    } catch {
+      $('content').select()
+      notify('已选中内容，按 Ctrl+C 复制')
+    }
+  }
+  function renderCategoryDraft() {
+    $('category-error').textContent = ''
+    $('category-list').replaceChildren(...categoryDraft.map((category, index) => {
+      const row = document.createElement('div')
+      row.className = 'category-row'
+      const input = document.createElement('input')
+      input.value = category.name
+      input.maxLength = 30
+      input.setAttribute('aria-label', '第 ' + (index + 1) + ' 个分类名称')
+      input.oninput = () => { category.name = input.value }
+      const controls = document.createElement('div')
+      controls.className = 'category-actions'
+      function move(offset) {
+        const next = index + offset
+        categoryDraft.splice(index,1)
+        categoryDraft.splice(next,0,category)
+        renderCategoryDraft()
+        const movedRow = $('category-list').children[next]
+        const moveButton = movedRow.querySelectorAll('button')[offset === -1 ? 0 : 1]
+        if (moveButton.disabled) movedRow.querySelector('input').focus()
+        else moveButton.focus()
+      }
+      const up = button('↑ 上移','btn', () => move(-1))
+      const down = button('↓ 下移','btn', () => move(1))
+      up.disabled = index === 0
+      down.disabled = index === categoryDraft.length - 1
+      const remove = button('删除','btn danger', () => {
+        if (prompts.some(prompt => prompt.category === category.id)) {
+          $('category-error').textContent = '请先把该分类下的提示词移到其他分类。'
+          return
+        }
+        categoryDraft.splice(index,1)
+        renderCategoryDraft()
+        $('category-name').focus()
+      })
+      controls.append(up,down,remove)
+      row.append(input,controls)
+      return row
+    }))
+  }
+  $('manage').onclick = () => {
+    categoryDraft = categories.map(category => ({...category}))
+    $('category-add').reset()
+    renderCategoryDraft()
+    $('categories').showModal()
+  }
+  $('cancel-categories').onclick = $('close-categories').onclick = () => $('categories').close()
+  $('category-add').onsubmit = event => {
+    event.preventDefault()
+    const name = $('category-name').value.trim()
+    if (!name || name === '全部' || categoryDraft.some(category => category.name.trim() === name)) {
+      $('category-error').textContent = '请输入有效且不重复的分类名称。'
+      return
+    }
+    categoryDraft.push({id:'custom-' + ++sequence,name})
+    $('category-add').reset()
+    renderCategoryDraft()
+    $('category-name').focus()
+  }
+  $('save-categories').onclick = () => {
+    const names = categoryDraft.map(category => category.name.trim())
+    if (names.some(name => !name || name === '全部') || new Set(names).size !== names.length) {
+      $('category-error').textContent = '请输入有效且不重复的分类名称。'
+      return
+    }
+    const draft = dirty() && fieldValues()
+    categories = categoryDraft.map((category,index) => ({...category,name:names[index]}))
+    if (!categories.some(category => category.id === active)) active = 'all'
+    $('categories').close()
+    render()
+    if (draft) {
+      $('name').value = draft.name
+      if (categories.some(category => category.id === draft.category)) $('category').value = draft.category
+      $('content').value = draft.content
+      updateStatus()
+    }
+    notify('分类已保存')
+  }
+  render()
+</script>
+</html>

@@ -1,14 +1,36 @@
+import hashlib
 import json
 import os
 import time
 import uuid
+from contextlib import contextmanager
 from pathlib import Path
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+@contextmanager
+def atomic_wav(path: Path):
+    temporary = path.with_name(f".{uuid.uuid4().hex[:12]}.partial.wav")
+    try:
+        yield temporary
+        if temporary.stat().st_size == 0:
+            raise RuntimeError("TTS created an empty WAV")
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def write_json(path: Path, data, *, replace_attempts: int = 12) -> None:
     """Atomically write JSON, tolerating transient Windows reader locks."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    temp_path = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+    temp_path = path.with_name(f".{uuid.uuid4().hex[:12]}.tmp")
     try:
         temp_path.write_text(
             json.dumps(data, ensure_ascii=False, indent=2),

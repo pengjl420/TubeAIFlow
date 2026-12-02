@@ -7,9 +7,9 @@ import sys
 from pathlib import Path
 
 try:
-    from .runner_io import write_json
+    from .runner_io import atomic_wav, sha256_file, write_json
 except ImportError:
-    from runner_io import write_json
+    from runner_io import atomic_wav, sha256_file, write_json
 
 
 def _progress(tasks: list[dict], results: list[dict], current: str | None, status: str) -> dict:
@@ -88,8 +88,9 @@ def main() -> int:
                     generated_path = Path(event.data["audio_path"]).resolve()
             if generated_path is None or not generated_path.is_file():
                 raise RuntimeError("MOSS-TTS did not create an audio file")
-            shutil.copyfile(generated_path, output_path)
-            results.append({"segment_id": segment_id, "success": True})
+            with atomic_wav(output_path) as temporary:
+                shutil.copyfile(generated_path, temporary)
+            results.append({"segment_id": segment_id, "success": True, "sha256": sha256_file(output_path)})
         except Exception as exc:
             output_path.unlink(missing_ok=True)
             results.append({"segment_id": segment_id, "success": False, "error": str(exc)})

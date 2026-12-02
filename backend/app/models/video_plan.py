@@ -12,6 +12,14 @@ DEFAULT_TRANSCRIPT_PROMPT = """请将以下逐字稿按自然句子分段，供 
 {{逐字稿}}"""
 
 
+class StandardPromptCategory(SQLModel, table=True):
+    __tablename__ = "standard_prompt_categories"
+
+    id: str = Field(primary_key=True)
+    name: str
+    position: int
+
+
 class StandardPrompt(SQLModel, table=True):
     __tablename__ = "standard_prompts"
 
@@ -19,6 +27,7 @@ class StandardPrompt(SQLModel, table=True):
     title: str
     content: str
     updated_at: str = Field(default_factory=utc_now_iso)
+    category_id: str | None = Field(default=None, foreign_key="standard_prompt_categories.id", index=True)
 
 
 class VideoPlan(SQLModel, table=True):

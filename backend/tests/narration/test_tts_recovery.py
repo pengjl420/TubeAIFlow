@@ -1,10 +1,19 @@
 import json
 import tempfile
 import unittest
+import wave
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
+import pytest
+
+from app.infrastructure.process_runner import TaskCancelledError
 from app.integrations.tts import runner_io
+from app.models.narration import VoiceProfile
+from app.providers.tts import TTSSegment
+from app.services.narration import tts_service
+from app.services.narration.tts_checkpoint import TTSCheckpoint, checkpoint_progress
 
 
 class TtsRecoveryTests(unittest.TestCase):
@@ -31,6 +40,153 @@ class TtsRecoveryTests(unittest.TestCase):
             self.assertEqual(calls, 2)
             sleep.assert_called_once()
             self.assertEqual(list(path.parent.glob("*.tmp")), [])
+
+
+def write_wav(path: Path, sample: int) -> None:
+    with wave.open(str(path), "wb") as audio:
+        audio.setparams((1, 2, 8000, 0, "NONE", "not compressed"))
+        audio.writeframes(bytes((sample, 0)) * 8000)
+
+
+@pytest.fixture
+def generation(tmp_path, monkeypatch):
+    reference = tmp_path / "reference.wav"
+    write_wav(reference, 1)
+    profile = VoiceProfile(id="voice", name="Narrator", reference_audio_path=str(reference))
+    monkeypatch.setattr(tts_service, "get_settings", lambda: SimpleNamespace(workspace_dir=tmp_path))
+    monkeypatch.setattr(tts_service, "_validate_configuration", lambda *_: ("qwen3_tts", reference))
+
+    def probe(path):
+        with wave.open(str(path), "rb") as audio:
+            return audio.getnframes() / audio.getframerate()
+
+    monkeypatch.setattr(tts_service, "probe_duration", probe)
+    monkeypatch.setattr(tts_service, "run_ffmpeg", lambda args: write_wav(Path(args[-1]), 5))
+    output = tmp_path / "voice_generations" / "task"
+
+    def generate():
+        return tts_service.generate_segmented_audio("task", profile, ["First", "Second", "Third"], "talk.wav")
+
+    return generate, output, reference
+
+
+@pytest.mark.parametrize("interruption", [TaskCancelledError, KeyboardInterrupt])
+def test_recovers_only_valid_completed_segments(generation, monkeypatch, interruption):
+    generate, output, _ = generation
+    batches = []
+    first_hash = None
+
+    def synthesize(_engine, _voice, _reference, segments, directory, logs):
+        nonlocal first_hash
+        batches.append([segment.segment_id for segment in segments])
+        _, results_path, _ = tts_service._prepare_batch_files(segments, directory, logs)
+        results = []
+        for index, segment in enumerate(segments):
+            path = tts_service.batch_wav_path(directory, segment.segment_id)
+            write_wav(path, index + len(batches))
+            digest = runner_io.sha256_file(path)
+            results.append({"segment_id": segment.segment_id, "success": True, "sha256": digest})
+            runner_io.write_json(results_path, results)
+            if len(batches) == 1 and index == 0:
+                first_hash = digest
+            if len(batches) == 1 and index == 1:
+                # Simulate a changed WAV that still has a valid header and duration.
+                write_wav(path, 8)
+                raise interruption("stopped")
+
+    monkeypatch.setattr(tts_service, "_run_tts_batch", synthesize)
+    with pytest.raises(interruption):
+        generate()
+    assert checkpoint_progress(output, 3) == 2
+
+    failed_merge = output / "talk.wav"
+    write_wav(failed_merge, 7)
+    original_merge = failed_merge.read_bytes()
+
+    def interrupt_merge(args):
+        Path(args[-1]).write_bytes(b"partial")
+        raise RuntimeError("merge stopped")
+
+    monkeypatch.setattr(tts_service, "run_ffmpeg", interrupt_merge)
+    with pytest.raises(RuntimeError, match="merge stopped"):
+        generate()
+    assert failed_merge.read_bytes() == original_merge
+    assert checkpoint_progress(output, 3) == 3
+
+    monkeypatch.setattr(tts_service, "run_ffmpeg", lambda args: write_wav(Path(args[-1]), 6))
+    merged = generate()
+    assert batches == [["talk_0001", "talk_0002", "talk_0003"], ["talk_0002", "talk_0003"]]
+    assert [segment["text"] for segment in merged["segments"]] == ["First", "Second", "Third"]
+    assert runner_io.sha256_file(output / "segments" / "talk_0001.wav") == first_hash
+    assert not list(output.glob("*.partial.wav"))
+
+
+def test_legacy_task_reuses_only_successful_complete_matching_wavs(generation, monkeypatch):
+    generate, output, _ = generation
+    legacy = output / "segments"
+    legacy.mkdir(parents=True)
+    _, results_path, _ = tts_service._prepare_batch_files(
+        [TTSSegment("talk_0001", "First"), TTSSegment("talk_0002", "Second"), TTSSegment("talk_0003", "Old text")],
+        legacy, output / "logs",
+    )
+    for index in range(1, 4):
+        path = legacy / f"talk_{index:04d}.wav"
+        write_wav(path, index)
+        if index == 2:
+            path.write_bytes(path.read_bytes()[:-10])
+    runner_io.write_json(results_path, [
+        {"segment_id": f"talk_{index:04d}", "success": True} for index in range(1, 4)
+    ])
+    first = legacy / "talk_0001.wav"
+    original_stat = first.stat().st_mtime_ns
+
+    def synthesize(_engine, _voice, _reference, segments, directory, logs):
+        assert [segment.segment_id for segment in segments] == ["talk_0002", "talk_0003"]
+        _, result, _ = tts_service._prepare_batch_files(segments, directory, logs)
+        entries = []
+        for segment in segments:
+            path = tts_service.batch_wav_path(directory, segment.segment_id)
+            write_wav(path, 9)
+            entries.append({"segment_id": segment.segment_id, "success": True, "sha256": runner_io.sha256_file(path)})
+        runner_io.write_json(result, entries)
+
+    monkeypatch.setattr(tts_service, "_run_tts_batch", synthesize)
+    generate()
+    assert first.stat().st_mtime_ns == original_stat
+
+
+def test_changed_reference_cannot_be_mixed_with_checkpoint(generation, monkeypatch):
+    generate, _, reference = generation
+
+    def interrupt(*_):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(tts_service, "_run_tts_batch", interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        generate()
+    write_wav(reference, 2)
+    with pytest.raises(RuntimeError, match="音色或引擎配置已变化"):
+        generate()
+
+
+def test_recovers_wav_moved_before_checkpoint_commit(tmp_path):
+    output = tmp_path / "task"
+    (output / "segments").mkdir(parents=True)
+    (output / "logs").mkdir()
+    texts = {"talk_0001": "First"}
+    checkpoint = TTSCheckpoint(output, "signature", texts)
+    batch = checkpoint.new_batch()
+    source = checkpoint.audio_path("talk_0001", batch.name)
+    write_wav(source, 1)
+    checkpoint.segments["talk_0001"] = checkpoint.entry(source, 1.0, batch.name)
+    checkpoint.save()
+    source.replace(output / "segments" / "talk_0001.wav")
+
+    recovered = TTSCheckpoint(output, "signature", texts)
+    recovered.validate_entries()
+    assert recovered.segments["talk_0001"]["source"] is None
+    recovered.publish_segments()
+
 
 if __name__ == "__main__":
     unittest.main()

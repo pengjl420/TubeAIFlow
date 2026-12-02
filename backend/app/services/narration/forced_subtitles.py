@@ -11,12 +11,12 @@ from typing import Literal
 
 from app.config import BASE_DIR
 from app.infrastructure import ffmpeg, gpu_resource
+from app.services.narration.transcript_segments import MAX_WAV_SECONDS as MAX_AUDIO_SECONDS
 from app.shared.time import seconds_to_srt_time
 
 
 SubtitleMode = Literal["original", "spoken"]
 LANGUAGES = {"zh-CN": "Chinese", "en-US": "English", "yue-HK": "Cantonese"}
-MAX_AUDIO_SECONDS = 300
 MODEL_DIR = BASE_DIR.parent / "models" / "Qwen3-ForcedAligner-0.6B"
 _alignment_lock = Lock()
 _SPOKEN_BREAKS = re.compile(r"[。｡！？!?、；;…—–]|(?<!\d)[.,，．:：]|[.,，．:：](?!\d)")

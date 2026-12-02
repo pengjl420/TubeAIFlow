@@ -81,7 +81,21 @@ async function run(page, url) {
   await option.waitFor({ state: 'attached' })
   await voice.selectOption(await option.getAttribute('value'))
   await page.getByLabel('输出文件名').fill('browser-voice.mp4')
-  await page.getByLabel('逐字稿', { exact: true }).fill('这是配音测试。\n\n这是第二个片段。')
+  const transcript = page.getByLabel('逐字稿', { exact: true })
+  await transcript.fill('这是配音测试。')
+  await page.getByText(/请补充至少/).first().waitFor()
+  assert(await page.getByRole('button', { name: '生成配音', exact: true }).isDisabled())
+  await transcript.fill('字'.repeat(599))
+  await page.getByText(/请补充至少 1 字/).first().waitFor()
+  await transcript.fill('字'.repeat(600))
+  await page.getByText('预览分段').click()
+  await page.getByText('600 字符', { exact: true }).waitFor()
+  await transcript.fill('字'.repeat(1150))
+  await page.getByText(/请删减至少 50 字，或补充至少 50 字/).first().waitFor()
+  assert(await page.getByRole('button', { name: '生成配音', exact: true }).isDisabled())
+  const firstPassage = '这是配音测试。我们一起来听一听这段声音是否清楚自然。'
+  const secondPassage = '这是第二个片段。接下来我们继续验证音频和字幕是否对应。'
+  await transcript.fill([firstPassage.repeat(24), secondPassage.repeat(24)].join('\n\n'))
   await page.getByText('预览分段').click()
   await page.getByRole('listitem').filter({ hasText: '这是第二个片段。' }).waitFor()
   await page.getByRole('button', { name: '生成配音', exact: true }).click()
@@ -126,9 +140,8 @@ async function run(page, url) {
     }),
   ])
   const srt = (await download(page, subtitle, 'browser-voice.spoken.srt')).toString('utf8')
-  assert.equal(srt.match(/\d\d:\d\d:\d\d,\d{3} --> \d\d:\d\d:\d\d,\d{3}/g)?.length, 2)
-  assert.deepEqual(srt.trim().split(/\r?\n/).filter(line => line.startsWith('这是')),
-    ['这是配音测试', '这是第二个片段'])
+  assert(srt.includes('这是配音测试'))
+  assert(srt.includes('这是第二个片段'))
 
   await page.reload()
   await subtitle.waitFor()

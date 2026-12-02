@@ -7,14 +7,18 @@ from app.infrastructure.output_names import new_record_id, safe_file_stem, witho
 from app.models.video_plan import VideoPlan, VideoTranscriptSegment
 from app.models.voice_generation import VoiceGenerationTask
 from app.services.narration import voice_generation_queue as queue, voice_profile_service
+from app.services.narration.transcript_segments import character_count, plan_transcript
 
 
 router = APIRouter(prefix="/tools/voice-generation/plans", tags=["video-plans"])
 
 
-class VideoPlanRequest(BaseModel):
-    title: str = Field(min_length=1, max_length=200)
+class TranscriptRequest(BaseModel):
     original_transcript: str = Field(min_length=1, max_length=50000)
+
+
+class VideoPlanRequest(TranscriptRequest):
+    title: str = Field(min_length=1, max_length=200)
     voice_profile_id: str = Field(min_length=1)
     output_filename: str = Field(default="", max_length=200)
 
@@ -28,11 +32,11 @@ def _get_plan(session: Session, plan_id: str) -> VideoPlan:
 
 def _prepare_plan(payload: VideoPlanRequest, session: Session) -> VideoPlan:
     title = payload.title.strip()
-    lines = queue.split_transcript_lines(payload.original_transcript)
     profile = voice_profile_service.get_profile(session, payload.voice_profile_id.strip())
-    if not title or not lines or not profile:
+    if not title or not profile:
         raise HTTPException(status_code=400, detail="请填写视频标题、逐字稿并选择有效音色")
     try:
+        texts, enforce_limits = plan_transcript(payload.original_transcript)
         requested = payload.output_filename.strip()
         filename = queue.normalize_output_filename(
             requested or safe_file_stem(without_video_extension(title), "配音")
@@ -52,14 +56,27 @@ def _prepare_plan(payload: VideoPlanRequest, session: Session) -> VideoPlan:
         reference_audio_text=str(config.get("reference_audio_text") or ""),
         cosyvoice_speed=voice_profile_service.profile_cosyvoice_speed(config),
         output_filename=filename,
+        enforce_segment_limits=enforce_limits,
     )
     session.add(plan)
     segments = [
-        VideoTranscriptSegment(plan_id=plan.id, position=position, text=line)
-        for position, line in enumerate(lines, start=1)
+        VideoTranscriptSegment(plan_id=plan.id, position=position, text=text)
+        for position, text in enumerate(texts, start=1)
     ]
     session.add_all(segments)
     return plan
+
+
+@router.post("/preview")
+def preview_transcript(payload: TranscriptRequest) -> dict:
+    try:
+        texts, enforce_limits = plan_transcript(payload.original_transcript)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"success": True, "data": {
+        "enforce_segment_limits": enforce_limits,
+        "segments": [{"text": text, "character_count": character_count(text)} for text in texts],
+    }}
 
 
 @router.post("")

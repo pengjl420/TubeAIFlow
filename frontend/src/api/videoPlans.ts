@@ -18,6 +18,17 @@ export interface VideoPlanInput {
   output_filename: string
 }
 
+export interface TranscriptPreview {
+  enforce_segment_limits: boolean
+  segments: { text: string, character_count: number }[]
+}
+
+export async function previewTranscript(transcript: string, signal: AbortSignal) {
+  return unwrap<TranscriptPreview>(await apiClient.post(
+    `${plansPath}/preview`, { original_transcript: transcript }, { signal },
+  ))
+}
+
 export async function listVideoPlans() {
   return unwrap<VideoPlanSummary[]>(await apiClient.get(plansPath))
 }

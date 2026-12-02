@@ -30,11 +30,16 @@ def test_plan_feeds_tts_queue_and_keeps_segment_results(tmp_path, monkeypatch, d
         session.add(VoiceProfile(id="voice", name="Narrator", reference_audio_path=str(reference)))
         session.commit()
 
-    transcript = "  第一句。\r\n\r\n第二句！\n"
+    lines = [char * 199 + "。" for char in "甲乙丙丁戊"]
+    second = "己" * 799 + "！"
+    transcript = "  " + "\r\n\r\n".join([*lines, second]) + "\n"
+    expected_texts = ["\n".join(lines) + "\n", second]
+    final_texts = [expected_texts[0][:-20], expected_texts[0][-20:] + second]
 
-    def generate_audio(task_id, profile, texts, filename):
+    def generate_audio(task_id, profile, texts, filename, *, enforce_segment_limits):
         assert profile.reference_audio_path == str(reference)
-        assert texts == ["第一句。", "第二句！"]
+        assert enforce_segment_limits
+        assert texts == expected_texts
         (tmp_path / filename).touch()
         segment_dir = tmp_path / "segments"
         segment_dir.mkdir()
@@ -44,8 +49,8 @@ def test_plan_feeds_tts_queue_and_keeps_segment_results(tmp_path, monkeypatch, d
             "output_path": str(tmp_path / filename),
             "duration": 4.5,
             "segments": [
-                {"index": 1, "output_path": str(tmp_path / "first.wav"), "duration": 2},
-                {"index": 2, "output_path": str(tmp_path / "second.wav"), "duration": 2.5},
+                {"index": 1, "text": final_texts[0], "output_path": str(tmp_path / "first.wav"), "duration": 2},
+                {"index": 2, "text": final_texts[1], "output_path": str(tmp_path / "second.wav"), "duration": 2.5},
             ],
         }
 
@@ -56,7 +61,7 @@ def test_plan_feeds_tts_queue_and_keeps_segment_results(tmp_path, monkeypatch, d
         assert mode == "spoken"
         assert language == "Chinese"
         assert [(path.name, text) for path, text in sources] == [
-            ("narration_0001.wav", "第一句。"), ("narration_0002.wav", "第二句！")
+            ("narration_0001.wav", final_texts[0]), ("narration_0002.wav", final_texts[1])
         ]
         if subtitle_error:
             raise RuntimeError(subtitle_error)
@@ -70,6 +75,13 @@ def test_plan_feeds_tts_queue_and_keeps_segment_results(tmp_path, monkeypatch, d
             voice_profile_id="voice",
             output_filename="narration.mp4",
         )
+        preview = video_plans.preview_transcript(payload)["data"]
+        assert [row["text"] for row in preview["segments"]] == expected_texts
+        assert [row["character_count"] for row in preview["segments"]] == [1000, 800]
+        with pytest.raises(HTTPException) as error:
+            video_plans.save_plan(payload.model_copy(update={"original_transcript": "字" * 1150}), session)
+        assert error.value.status_code == 400
+        assert "补充至少 50 字" in error.value.detail
         if direct:
             reference.unlink()
             with pytest.raises(HTTPException) as error:
@@ -92,11 +104,18 @@ def test_plan_feeds_tts_queue_and_keeps_segment_results(tmp_path, monkeypatch, d
         detail = video_plans.get_plan(plan_id, session)["data"]
         assert detail["original_transcript"] == transcript
         assert [(row.text, row.audio_path) for row in detail["segments"]] == [
-            ("第一句。", None),
-            ("第二句！", None),
+            (text, None) for text in expected_texts
         ]
+        assert first_task["segment_count"] == 2
+        assert [row["text"] for row in first_task["segments"]] == expected_texts
         duplicate = video_plans.generate_plan_audio(plan_id, session)["data"]
         assert first_task["id"] == duplicate["id"]
+        if not direct:
+            # Simulate a queued plan saved with the previous 1300-character ceiling.
+            saved_segments = queue.plan_segments(session, plan_id)
+            saved_segments[0].text = expected_texts[0] + second[:200]
+            saved_segments[1].text = second[200:]
+            session.commit()
 
     with Session(engine) as session:
         assert queue.process_next_task()
@@ -112,6 +131,7 @@ def test_plan_feeds_tts_queue_and_keeps_segment_results(tmp_path, monkeypatch, d
         session.expire_all()
         completed = queue.list_tasks(session)[0]
         assert completed["status"] == "completed"
+        assert [row["text"] for row in completed["segments"]] == final_texts
         assert voice_generation.get_audio(task_id, session=session).path == tmp_path / "narration.wav"
         assert completed["subtitle_error"] == subtitle_error
         if subtitle_error:

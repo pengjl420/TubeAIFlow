@@ -20,6 +20,7 @@ from app.models.narration import VoiceProfile
 from app.models.video_plan import VideoPlan, VideoTranscriptSegment
 from app.models.voice_generation import VoiceGenerationTask
 from app.services.narration import forced_subtitles, tts_service, voice_profile_service
+from app.services.narration.transcript_segments import plan_transcript, split_transcript_lines, valid_segment_length
 from app.services.narration.output_paths import voice_output_directory
 from app.shared.time import elapsed_seconds, utc_now_iso
 
@@ -27,11 +28,6 @@ from app.shared.time import elapsed_seconds, utc_now_iso
 logger = logging.getLogger(__name__)
 _queue_state_lock = threading.Lock()
 _wake_event = threading.Event()
-
-
-def split_transcript_lines(text: str) -> list[str]:
-    """Split only on line breaks; blank lines do not create TTS requests."""
-    return [line.strip() for line in str(text or "").splitlines() if line.strip()]
 
 
 def normalize_output_filename(value: str) -> str:
@@ -91,7 +87,8 @@ def enqueue(
         session.commit()
         session.refresh(task)
     with task_log_context(task.id):
-        logger.info("Voice generation queued: segments=%s", len(split_transcript_lines(content)))
+        count = len(plan_segments(session, plan.id)) if plan else len(split_transcript_lines(content))
+        logger.info("Voice generation queued: segments=%s", count)
     return task
 
 
@@ -115,6 +112,24 @@ def plan_segments(session: Session, plan_id: str) -> list[VideoTranscriptSegment
         .where(VideoTranscriptSegment.plan_id == plan_id)
         .order_by(VideoTranscriptSegment.position)
     ).all())
+
+
+def _segments_for_generation(session: Session, plan: VideoPlan) -> list[VideoTranscriptSegment]:
+    segments = plan_segments(session, plan.id)
+    if not plan.enforce_segment_limits or (segments and all(valid_segment_length(row.text) for row in segments)):
+        return segments
+
+    texts, _ = plan_transcript(plan.original_transcript)
+    for row in segments:
+        session.delete(row)
+    session.flush()
+    segments = [
+        VideoTranscriptSegment(plan_id=plan.id, position=index, text=text)
+        for index, text in enumerate(texts, start=1)
+    ]
+    session.add_all(segments)
+    session.commit()
+    return segments
 
 
 def clear_segment_outputs(session: Session, task: VoiceGenerationTask) -> None:
@@ -157,7 +172,8 @@ def serialize_task(session: Session, task: VoiceGenerationTask) -> dict:
             f"/api/tools/voice-generation/tasks/{task.id}/subtitles"
             if subtitle_path and subtitle_path.is_file() else None
         )
-        lines = split_transcript_lines(task.text)
+        saved_segments = plan_segments(session, plan.id) if plan else []
+        lines = [segment.text for segment in saved_segments] if plan else split_transcript_lines(task.text)
         output_dir = voice_output_directory(get_settings().workspace_dir, task.id, task.output_filename)
         manifest_path = output_dir / "segments.json"
         segment_results = []
@@ -174,7 +190,7 @@ def serialize_task(session: Session, task: VoiceGenerationTask) -> dict:
         if plan:
             result_by_index = {
                 segment.position: {"duration": segment.audio_duration}
-                for segment in plan_segments(session, plan.id)
+                for segment in saved_segments
                 if segment.audio_path
             }
         stem = Path(task.output_filename).stem
@@ -384,15 +400,16 @@ def process_next_task() -> bool:
                 profile = _plan_voice(plan) if plan else voice_profile_service.get_profile(session, task.voice_profile_id)
                 if not profile:
                     raise ValueError("参考音色已被删除")
-                segments = plan_segments(session, plan.id) if plan else []
+                segments = _segments_for_generation(session, plan) if plan else []
                 texts = [segment.text for segment in segments] if plan else split_transcript_lines(task.text)
                 if plan:
                     directory = voice_output_directory(get_settings().workspace_dir, task.id, task.output_filename)
                     directory = ensure_inside_workspace(directory, get_settings().workspace_dir)
                     write_text_atomic(directory / f"{Path(task.output_filename).stem}.txt", plan.original_transcript)
                 with task_control.controlled(_runtime_id(task.id), "tts"):
+                    options = {"enforce_segment_limits": True} if plan and plan.enforce_segment_limits else {}
                     result = tts_service.generate_segmented_audio(
-                        task.id, profile, texts, task.output_filename
+                        task.id, profile, texts, task.output_filename, **options
                     )
                 if plan:
                     outputs = {item["index"]: item for item in result["segments"]}
@@ -420,6 +437,8 @@ def process_next_task() -> bool:
                         finished = utc_now_iso()
                         for segment in segments:
                             output = outputs[segment.position]
+                            if plan.enforce_segment_limits:
+                                segment.text = output["text"]
                             segment.audio_path = output["output_path"]
                             segment.audio_duration = output["duration"]
                         current.status = "completed"

@@ -1,9 +1,11 @@
 import json
 import logging
+import math
 import os
 import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from app.config import PROJECT_MODELS_DIR, PROJECT_RUNTIMES_DIR, Settings, get_settings
 from app.integrations.tts.runner_io import write_json
@@ -16,6 +18,9 @@ from app.infrastructure.ffmpeg import probe_duration, run_ffmpeg
 from app.infrastructure.logging_config import current_task_id, format_task_log, task_log_context
 from app.services.narration import voice_profile_service
 from app.services.narration.output_paths import voice_output_directory
+from app.services.narration.transcript_segments import (
+    MAX_CHARS, MAX_WAV_SECONDS, MIN_CHARS, character_count, rebalance_pair, valid_segment_length,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -26,11 +31,15 @@ def generate_segmented_audio(
     profile: VoiceProfile,
     texts: list[str],
     output_filename: str,
+    *,
+    enforce_segment_limits: bool = False,
 ) -> dict:
-    """Generate one WAV per non-empty transcript line, then merge them in order."""
+    """Generate one WAV per planned transcript segment, then merge them in order."""
     with task_log_context(task_id):
         if not texts:
             raise ValueError("逐字稿按换行切分后没有可生成的文本")
+        if enforce_segment_limits and any(not valid_segment_length(text) for text in texts):
+            raise ValueError(f"中文配音的每个分段必须为 {MIN_CHARS}～{MAX_CHARS} 字")
 
         settings = get_settings()
         profile_config = voice_profile_service.load_profile_config(profile)
@@ -50,6 +59,7 @@ def generate_segmented_audio(
             language=voice_profile_service.profile_language(profile_config),
             reference_text=str(profile_config.get("reference_audio_text") or "").strip(),
             cosyvoice_speed=voice_profile_service.profile_cosyvoice_speed(profile_config),
+            enforce_segment_limits=enforce_segment_limits,
         )
         segments = [
             TTSSegment(segment_id=f"{output_stem}_{index:04d}", text=content)
@@ -62,18 +72,19 @@ def generate_segmented_audio(
         _write_initial_progress(logs_dir / "tts_progress.json", segments)
         _run_tts_batch(engine, voice, reference_audio_path, segments, segment_dir, logs_dir)
 
+        durations = _segment_durations(segments, segment_dir, engine)
+        if enforce_segment_limits:
+            _fit_segment_durations(engine, voice, reference_audio_path, segments, durations, segment_dir, logs_dir)
         segment_results = []
-        for index, segment in enumerate(segments, start=1):
+        for index, (segment, duration) in enumerate(zip(segments, durations), start=1):
             segment_path = segment_dir / f"{segment.segment_id}.wav"
-            if not segment_path.is_file():
-                raise RuntimeError(f"{_engine_label(engine)} 未生成分段音频：{segment_path.name}")
             segment_results.append(
                 {
                     "index": index,
                     "text": segment.text,
                     "filename": segment_path.name,
                     "output_path": str(segment_path),
-                    "duration": probe_duration(segment_path),
+                    "duration": duration,
                 }
             )
             logger.info(
@@ -120,6 +131,65 @@ def generate_segmented_audio(
         )
         logger.info("Audio merge completed: duration=%.3fs", result["duration"])
         return result
+
+
+def _segment_durations(segments: list[TTSSegment], directory: Path, engine: str) -> list[float]:
+    durations = []
+    for segment in segments:
+        path = directory / f"{segment.segment_id}.wav"
+        if not path.is_file():
+            raise RuntimeError(f"{_engine_label(engine)} 未生成分段音频：{path.name}")
+        duration = probe_duration(path)
+        if not math.isfinite(duration) or duration <= 0:
+            raise RuntimeError(f"分段音频时长无效：{path.name}")
+        durations.append(duration)
+    return durations
+
+
+def _fit_segment_durations(
+    engine: str,
+    voice: TTSInput,
+    reference_audio: Path,
+    segments: list[TTSSegment],
+    durations: list[float],
+    segment_dir: Path,
+    logs_dir: Path,
+) -> None:
+    for index, duration in enumerate(durations):
+        if duration <= MAX_WAV_SECONDS:
+            continue
+        for start in (index, index - 1):
+            if not 0 <= start < len(segments) - 1:
+                continue
+            left, right = segments[start:start + 2]
+            texts = rebalance_pair(left.text, right.text, *durations[start:start + 2])
+            if not texts:
+                continue
+            replacements = [
+                TTSSegment(segment_id=segment.segment_id, text=text)
+                for segment, text in zip((left, right), texts)
+            ]
+            retry_logs = logs_dir / f"duration_retry_{index + 1:04d}_{start + 1:04d}"
+            retry_logs.mkdir(exist_ok=True)
+            logger.info("Retrying TTS with adjusted boundary between segments %s and %s", start + 1, start + 2)
+            with TemporaryDirectory(dir=segment_dir) as temp:
+                retry_dir = Path(temp)
+                _run_tts_batch(engine, voice, reference_audio, replacements, retry_dir, retry_logs)
+                retry_durations = _segment_durations(replacements, retry_dir, engine)
+                if max(retry_durations) > MAX_WAV_SECONDS:
+                    continue
+                for replacement in replacements:
+                    filename = f"{replacement.segment_id}.wav"
+                    (retry_dir / filename).replace(segment_dir / filename)
+            segments[start:start + 2] = replacements
+            durations[start:start + 2] = retry_durations
+            break
+        else:
+            count = character_count(segments[index].text)
+            raise RuntimeError(
+                f"第 {index + 1} 段共 {count} 字，音频时长 {duration:.2f} 秒，超过 300 秒。"
+                "请调整语速或逐字稿后重新生成"
+            )
 
 
 def _validate_configuration(voice: TTSInput, segments: list[TTSSegment]) -> tuple[str, Path]:
@@ -221,6 +291,11 @@ def _run_qwen3_tts_batch(
     logs_dir: Path,
 ) -> None:
     settings = get_settings()
+    max_new_tokens = settings.qwen_tts_max_new_tokens
+    if voice.enforce_segment_limits:
+        # At 12.5 codec frames per second, 2048 frames cap audio near 164 seconds.
+        # Leave enough room to measure and reject a WAV longer than five minutes.
+        max_new_tokens = max(max_new_tokens, 4096)
     batch_path, result_path, progress_path = _prepare_batch_files(segments, audio_dir, logs_dir)
     runner_path = (
         Path(__file__).parents[2] / "integrations" / "tts" / "qwen3_tts_runner.py"
@@ -250,7 +325,7 @@ def _run_qwen3_tts_batch(
         "--language",
         settings.qwen_tts_language,
         "--max-new-tokens",
-        str(settings.qwen_tts_max_new_tokens),
+        str(max_new_tokens),
     ]
     _execute_batch_runner(
         voice.task_id,

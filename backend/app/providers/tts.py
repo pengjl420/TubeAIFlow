@@ -17,6 +17,7 @@ class TTSInput:
     language: str = "zh-CN"
     reference_text: str = ""
     cosyvoice_speed: float = 1.0
+    enforce_segment_limits: bool = False
 
 
 @dataclass(frozen=True, slots=True)

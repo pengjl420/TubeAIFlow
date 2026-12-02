@@ -14,7 +14,8 @@ import {
   voiceGenerationSubtitleUrl,
   type VoiceGenerationTask,
 } from '../api/voiceGeneration'
-import { createPlanAndGenerateAudio, generatePlanAudio, listVideoPlans, type VideoPlanSummary } from '../api/videoPlans'
+import { createPlanAndGenerateAudio, generatePlanAudio, listVideoPlans, previewTranscript, type TranscriptPreview, type VideoPlanSummary } from '../api/videoPlans'
+import { ApiError } from '../api/client'
 import { confirmAction, dismissToast, showToast, type ToastOptions } from '../services/feedback'
 
 const voices = ref<VoiceProfile[]>([])
@@ -75,6 +76,40 @@ function notifyError(cause: unknown, title: string) {
 const splitLines = (value: string) => value.split(/\r\n|[\n\r\v\f\x1c-\x1e\x85\u2028\u2029]/).map(line => line.trim()).filter(Boolean)
 const transcriptLines = computed(() => splitLines(text.value))
 const transcriptLength = computed(() => Array.from(text.value).length)
+const preview = ref<TranscriptPreview | null>(null)
+const previewError = ref('')
+const previewCanRetry = ref(false)
+const previewSource = ref('')
+const previewRevision = ref(0)
+const currentPreview = computed(() => previewSource.value === text.value ? preview.value : null)
+
+watch([text, previewRevision], ([transcript], _, onCleanup) => {
+  preview.value = null
+  previewError.value = ''
+  previewCanRetry.value = false
+  previewSource.value = ''
+  if (!transcriptLines.value.length || transcriptLength.value > 50000) return
+  const controller = new AbortController()
+  const timer = window.setTimeout(async () => {
+    try {
+      const result = await previewTranscript(transcript, controller.signal)
+      if (!controller.signal.aborted) {
+        preview.value = result
+        previewSource.value = transcript
+      }
+    } catch (error) {
+      if (!controller.signal.aborted) {
+        previewError.value = message(error, '分段预览失败，请重试。')
+        previewCanRetry.value = !(error instanceof ApiError && error.status === 400)
+        previewSource.value = transcript
+      }
+    }
+  }, 250)
+  onCleanup(() => {
+    window.clearTimeout(timer)
+    controller.abort()
+  })
+})
 const videoExtension = /\.(mp4|mov|mkv|webm|avi|m4v)$/i
 const invalidFilename = /[<>:"/\\|?*\x00-\x1f]/
 const reservedFilename = /^(CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|COM[1-9¹²³]|LPT[1-9¹²³])\s*(?:\.|$)/i
@@ -101,6 +136,8 @@ const validation = computed(() => {
   if (filenameError.value) return filenameError.value
   if (!transcriptLines.value.length) return '请粘贴或输入已分段的逐字稿。'
   if (transcriptLength.value > 50000) return '请将逐字稿缩短至 50,000 字符以内。'
+  if (previewSource.value === text.value && previewError.value) return previewError.value
+  if (!currentPreview.value) return '正在计算配音分段。'
   return ''
 })
 const selectedPlan = computed(() => plans.value.find(plan => plan.id === selectedPlanId.value))
@@ -608,17 +645,22 @@ onBeforeUnmount(() => {
                 <label for="voice-transcript">逐字稿</label>
               </div>
               <textarea id="voice-transcript" v-model="text" required aria-describedby="transcript-hint transcript-count"
-                :aria-invalid="transcriptLength > 50000" placeholder="粘贴已分段的逐字稿，每行一段。" />
+                :aria-invalid="transcriptLength > 50000 || !!previewError" placeholder="粘贴逐字稿，可按自然段换行。" />
               <div class="editor-footer">
-                <small id="transcript-hint" :class="{ invalid: transcriptLength > 50000 }">{{ transcriptLength > 50000 ? '已超过字符上限，请缩短逐字稿。' : '生成时自动跳过空行。' }}</small>
-                <small id="transcript-count" :class="{ invalid: transcriptLength > 50000 }">{{ transcriptLines.length.toLocaleString() }} 段 · {{ transcriptLength.toLocaleString() }} / 50,000 字符</small>
+                <small id="transcript-hint" :class="{ invalid: transcriptLength > 50000 || !!previewError }">{{ previewError || (transcriptLength > 50000 ? '已超过字符上限，请缩短逐字稿。' : '中文逐字稿每段 600～1100 字，优先在换行处切分。') }}</small>
+                <small id="transcript-count" :class="{ invalid: transcriptLength > 50000 }">{{ transcriptLength.toLocaleString() }} / 50,000 字符</small>
               </div>
             </div>
           </fieldset>
-          <details v-if="transcriptLines.length" class="disclosure segment-preview form-card">
-            <summary><ChevronRight :size="15" /> 预览分段 <span>{{ transcriptLines.length }} 段</span></summary>
-            <ol><li v-for="(line, index) in transcriptLines.slice(0, 6)" :key="index"><span aria-hidden="true">{{ index + 1 }}</span>{{ line }}</li></ol>
-            <p v-if="transcriptLines.length > 6">其余 {{ transcriptLines.length - 6 }} 段将一并生成。</p>
+          <button v-if="previewCanRetry" class="voice-button" type="button" @click="previewRevision++">重试分段预览</button>
+          <details v-if="currentPreview" class="disclosure segment-preview form-card">
+            <summary><ChevronRight :size="15" /> 预览分段 <span>{{ currentPreview.segments.length }} 段</span></summary>
+            <ol>
+              <li v-for="(segment, index) in currentPreview.segments" :key="index">
+                <span aria-hidden="true">{{ index + 1 }}</span>
+                <div><small>{{ segment.character_count }} 字符</small><div class="segment-transcript">{{ segment.text }}</div></div>
+              </li>
+            </ol>
           </details>
         </div>
         <footer class="plan-footer">

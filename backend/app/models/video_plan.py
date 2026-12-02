@@ -35,6 +35,7 @@ class VideoPlan(SQLModel, table=True):
     reference_audio_text: str
     cosyvoice_speed: float
     output_filename: str
+    enforce_segment_limits: bool = False
     created_at: str = Field(default_factory=utc_now_iso)
 
 

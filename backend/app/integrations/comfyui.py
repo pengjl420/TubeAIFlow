@@ -73,6 +73,10 @@ class SubmissionUnknown(ComfyError):
     pass
 
 
+class SubmissionNotSent(ComfyError):
+    pass
+
+
 class ConnectionError(ComfyError):
     pass
 
@@ -102,7 +106,7 @@ def submit(http: httpx.Client, workflow: dict, job_id: str) -> str:
     try:
         response = http.post("/prompt", json={"prompt": workflow, "client_id": job_id})
     except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
-        raise ComfyError("未能连接 SSH 隧道，任务尚未提交。") from exc
+        raise SubmissionNotSent("未能连接 SSH 隧道，任务尚未提交。") from exc
     except httpx.HTTPError as exc:
         raise SubmissionUnknown("提交响应未收到，请先核对云端队列。") from exc
 

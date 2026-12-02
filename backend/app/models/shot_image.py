@@ -74,6 +74,7 @@ class ShotImageJob(SQLModel, table=True):
     error: str = ""
     deadline: float = 0
     next_check: float = 0
+    dispatch_retries: int = Field(default=0, sa_column_kwargs={"server_default": "0"})
     batch_id: str | None = Field(default=None, index=True)
     started_at: float = Field(default=0, sa_column_kwargs={"server_default": "0"})
     finished_at: float = Field(default=0, sa_column_kwargs={"server_default": "0"})

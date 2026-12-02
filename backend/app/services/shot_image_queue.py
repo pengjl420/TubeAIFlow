@@ -36,6 +36,7 @@ VIDEO_POLL_SECONDS = 1.5
 REMOTE_RETRY_SECONDS = 8
 MAX_BATCH_REMOTE = 2
 MAX_BATCH_INFLIGHT = 3
+DISPATCH_RETRY_DELAYS = (3, 8, 20)
 REMOTE_STATUSES = ("submitting", "remote", "waiting_remote", "submission_unknown")
 ARCHIVE_STATUSES = ("downloading", "waiting_download")
 FORMATS = {"PNG": "png", "JPEG": "jpg", "WEBP": "webp"}
@@ -205,10 +206,14 @@ def _has_dispatch_capacity():
 def _dispatch(session: Session, job: ShotImageJob) -> None:
     job_id, port = job.id, job.port
     started_at = job.started_at or time.time()
+    retries, batch_id = job.dispatch_retries, job.batch_id
     prior_status = "pending"
+    stage = "SSH"
     try:
         with open_connection(session, job.port) as http:
+            stage = "/system_stats"
             comfyui.health(http)
+            stage = "inputs"
             workflow = json.loads(job.workflow_json)
             if job.media_kind == "video":
                 _upload_video_source(session, http, job, workflow)
@@ -226,24 +231,44 @@ def _dispatch(session: Session, job: ShotImageJob) -> None:
             if not claim.rowcount:
                 return
             prior_status = "submitting"
+            stage = "/prompt"
             prompt_id = comfyui.submit(http, workflow, job_id)
             claim = session.exec(update(ShotImageJob).where(
                 ShotImageJob.id == job_id, ShotImageJob.status == "submitting",
-            ).values(prompt_id=prompt_id, status="remote", deadline=time.time() + REMOTE_DEADLINE))
+            ).values(prompt_id=prompt_id, status="remote", error="", next_check=0,
+                     deadline=time.time() + REMOTE_DEADLINE))
             session.commit()
             if not claim.rowcount:
                 cancel_remote(session, port, prompt_id)
-    except comfyui.SubmissionUnknown as exc:
-        status, error = "submission_unknown", str(exc)
-    except comfyui.ComfyError as exc:
-        status, error = "failed", str(exc)
-    except (httpx.HTTPError, ValueError):
-        status, error = "failed", "无法通过 SSH 隧道访问 ComfyUI，请检查转发与服务状态。"
+    except (comfyui.ComfyError, httpx.HTTPError, ValueError) as exc:
+        status = "submission_unknown" if isinstance(exc, comfyui.SubmissionUnknown) else "failed"
+        error = (str(exc) if isinstance(exc, comfyui.ComfyError)
+                 else "无法通过 SSH 隧道访问 ComfyUI，请检查转发与服务状态。")
+        cause = exc.__cause__ or exc
+        http_status = cause.response.status_code if isinstance(cause, httpx.HTTPStatusError) else None
+        logger.warning("ComfyUI dispatch interrupted: job=%s port=%s stage=%s cause=%s http_status=%s",
+                       job_id, port, stage, type(cause).__name__, http_status)
+        retryable = isinstance(exc, comfyui.SubmissionNotSent)
+        if stage == "/system_stats":
+            if isinstance(exc, httpx.HTTPStatusError):
+                code = exc.response.status_code
+                retryable = code in (408, 429) or 500 <= code < 600
+            else:
+                retryable = isinstance(exc, (httpx.TimeoutException, httpx.NetworkError,
+                                             httpx.RemoteProtocolError))
     else:
         return
     failure = update(ShotImageJob).where(ShotImageJob.id == job_id, ShotImageJob.status == prior_status)
     if prior_status == "pending":
         failure = failure.where(_can_start_job(), _has_dispatch_capacity())
+    if batch_id is not None and retryable and retries < len(DISPATCH_RETRY_DELAYS):
+        delay = DISPATCH_RETRY_DELAYS[retries]
+        session.exec(failure.values(
+            status="pending", error=f"{error} {delay} 秒后自动重试（{retries + 1}/{len(DISPATCH_RETRY_DELAYS)}）。",
+            started_at=started_at, next_check=time.time() + delay, dispatch_retries=retries + 1,
+        ))
+        session.commit()
+        return
     session.exec(failure.values(
         status=status, error=error, started_at=started_at, finished_at=time.time() if status == "failed" else 0,
     ))
@@ -433,7 +458,7 @@ def _advance_batches(session: Session) -> tuple[set[int], set[str]]:
             continue
         items = json.loads(batch.items_json)
         key = "image_id" if batch.status == "images" else "video_id"
-        jobs = session.exec(select(ShotImageJob.id, ShotImageJob.status, ShotImageJob.asset_id)
+        jobs = session.exec(select(ShotImageJob.id, ShotImageJob.status, ShotImageJob.asset_id, ShotImageJob.error)
                             .where(ShotImageJob.batch_id == batch.id)
                             .order_by(ShotImageJob.created_at, ShotImageJob.id)).all()
         if batch.status == "images":
@@ -442,19 +467,19 @@ def _advance_batches(session: Session) -> tuple[set[int], set[str]]:
             if references:
                 failed = next((row for row in references if row.status in ("failed", "closed")), None)
                 if failed:
-                    _fail_batch(session, batch, f"参考资产 {failed.asset_id}",
-                                session.get(ShotImageJob, failed.id).error)
+                    _fail_batch(session, batch, f"参考资产 {failed.asset_id}", failed.error)
                     continue
-                first = session.get(ShotImageJob, references[0].id)
+                first = references[0]
                 batch.error = f"参考资产 {first.asset_id}：{first.error}" if first.error else ""
                 pending = next((row for row in references if row.status == "pending"), None)
                 if pending:
                     runnable_ids.add(pending.id)
                 continue
-            batch.error = ""
-        statuses = {row.id: row.status for row in jobs}
-        unfinished = [item for item in items if statuses.get(item[key]) != "succeeded"]
+        current_jobs = {row.id: row for row in jobs}
+        unfinished = [item for item in items if item[key] not in current_jobs
+                      or current_jobs[item[key]].status != "succeeded"]
         if not unfinished:
+            batch.error = ""
             if batch.status == "images":
                 for item in items:
                     image = session.get(ShotImageJob, item["image_id"])
@@ -467,13 +492,17 @@ def _advance_batches(session: Session) -> tuple[set[int], set[str]]:
             else:
                 batch.status = "merge_pending"
             continue
-        failed = next((item for item in unfinished if statuses.get(item[key]) in (None, "failed", "closed")), None)
+        failed = next((item for item in unfinished if item[key] not in current_jobs
+                       or current_jobs[item[key]].status in ("failed", "closed")), None)
+        phase = "图片" if key == "image_id" else "视频"
         if failed:
-            phase = "图片" if key == "image_id" else "视频"
-            job = session.get(ShotImageJob, failed[key])
+            job = current_jobs.get(failed[key])
             _fail_batch(session, batch, f"{failed['shot_id']} · {phase}生成", job.error if job else "")
             continue
-        pending = next((item for item in unfinished if statuses[item[key]] in ("pending", "waiting_references")), None)
+        notice = next((item for item in unfinished if current_jobs[item[key]].error), None)
+        batch.error = f"{notice['shot_id']} · {phase}生成：{current_jobs[notice[key]].error}" if notice else ""
+        pending = next((item for item in unfinished
+                        if current_jobs[item[key]].status in ("pending", "waiting_references")), None)
         if pending:
             runnable_ids.add(pending[key])
     session.commit()
@@ -495,7 +524,7 @@ def process_next(session: Session, archive_ready: Event | None = None) -> bool:
         ).order_by(ShotImageJob.next_check, ShotImageJob.created_at)).first()
     if job is None:
         job = session.exec(select(ShotImageJob).where(
-            ShotImageJob.status == "pending", allowed, _has_dispatch_capacity(),
+            ShotImageJob.status == "pending", ShotImageJob.next_check <= now, allowed, _has_dispatch_capacity(),
         ).order_by(ShotImageJob.created_at)).first()
     if job is None:
         return False

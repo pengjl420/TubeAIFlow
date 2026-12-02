@@ -12,7 +12,7 @@ import app.models  # noqa: F401
 from app.config import DATABASE_PATH
 
 
-LATEST_SCHEMA_VERSION = 46
+LATEST_SCHEMA_VERSION = 47
 
 
 DATABASE_PATH.parent.mkdir(parents=True, exist_ok=True)
@@ -778,6 +778,7 @@ def _apply_migrations(*, target_version: int = LATEST_SCHEMA_VERSION, backup: bo
     migrations[46] = [
         "ALTER TABLE video_plans ADD COLUMN enforce_segment_limits BOOLEAN NOT NULL DEFAULT 0",
     ]
+    migrations[47] = []
     with engine.begin() as connection:
         # Explicit BEGIN keeps DDL and the version marker in the same transaction.
         connection.exec_driver_sql("BEGIN IMMEDIATE")
@@ -828,6 +829,12 @@ def _apply_migrations(*, target_version: int = LATEST_SCHEMA_VERSION, backup: bo
                 _migrate_current_schema(connection)
             if version == 44:
                 _migrate_output_archives(connection)
+            if version == 47 and "dispatch_retries" not in {
+                column["name"] for column in inspect(connection).get_columns("shot_image_jobs")
+            }:
+                connection.exec_driver_sql(
+                    "ALTER TABLE shot_image_jobs ADD COLUMN dispatch_retries INTEGER NOT NULL DEFAULT 0"
+                )
             connection.exec_driver_sql(
                 "INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)",
                 (version, utc_now_iso()),

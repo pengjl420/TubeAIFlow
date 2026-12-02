@@ -213,29 +213,76 @@ def get_media_batch(book_id: str, batch_id: str, session: Session = Depends(get_
                 "elapsed_ms": shot_image_queue.elapsed_ms(job.started_at, job.finished_at),
             }
         items.append(shot)
-    return {"success": True, "data": {**_batch_summary(batch), "items": items}}
+    return {"success": True, "data": {
+        **_batch_summary(batch), "items": items,
+        "has_recoverable_jobs": any(job.status in ("waiting_remote", "waiting_download") for job in jobs.values()),
+    }}
 
 
 @router.post(BATCHES + "/{batch_id}/pause")
 def pause_media_batch(book_id: str, batch_id: str, session: Session = Depends(get_session)):
-    return _set_media_batch_paused(book_id, batch_id, True, session)
+    batch = _require_batch(session, book_id, batch_id)
+    result = session.exec(update(ShotMediaBatch).where(
+        ShotMediaBatch.id == batch.id, ShotMediaBatch.status.in_(("images", "videos", "merge_pending")),
+    ).values(paused=True))
+    if not result.rowcount:
+        session.rollback()
+        raise HTTPException(409, "当前阶段无法暂停。")
+    session.commit()
+    return {"success": True, "data": _batch_summary(batch)}
 
 
 @router.post(BATCHES + "/{batch_id}/resume")
 def resume_media_batch(book_id: str, batch_id: str, session: Session = Depends(get_session)):
-    return _set_media_batch_paused(book_id, batch_id, False, session)
-
-
-def _set_media_batch_paused(book_id: str, batch_id: str, paused: bool, session: Session):
-    batch = _require_batch(session, book_id, batch_id)
-    result = session.exec(update(ShotMediaBatch).where(
-        ShotMediaBatch.id == batch.id, ShotMediaBatch.status.in_(("images", "videos", "merge_pending")),
-    ).values(paused=paused))
-    if not result.rowcount:
+    session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+    try:
+        batch = _require_batch(session, book_id, batch_id)
+        if batch.status == "failed":
+            _restore_failed_batch(session, batch)
+        elif batch.status not in ("images", "videos", "merge_pending"):
+            raise HTTPException(409, "当前阶段无法继续。")
+        if batch.status in ("images", "videos"):
+            for waiting, ready in (("waiting_remote", "remote"), ("waiting_download", "downloading")):
+                session.exec(update(ShotImageJob).where(
+                    ShotImageJob.batch_id == batch.id, ShotImageJob.status == waiting,
+                ).values(status=ready, error="", next_check=0,
+                         deadline=time.time() + shot_image_queue.REMOTE_DEADLINE))
+            batch.error = ""
+        batch.paused = False
+        session.commit()
+    except HTTPException:
         session.rollback()
-        raise HTTPException(409, "当前阶段无法暂停或继续。")
-    session.commit()
+        raise
+    except IntegrityError as exc:
+        session.rollback()
+        raise HTTPException(409, "分镜或云端连接已有其他批次或生成任务，请处理后再继续。") from exc
     return {"success": True, "data": _batch_summary(batch)}
+
+
+def _restore_failed_batch(session: Session, batch: ShotMediaBatch) -> None:
+    jobs = {job.id: job for job in session.exec(select(ShotImageJob).where(ShotImageJob.batch_id == batch.id))}
+    items = json.loads(batch.items_json)
+    videos_exist = any(job.media_kind == "video" for job in jobs.values())
+    required_keys = ("image_id", "video_id") if videos_exist else ("image_id",)
+    if not items or any(item.get(key) not in jobs for item in items for key in required_keys):
+        raise HTTPException(409, "原批次的镜头任务已缺失，无法继续。")
+    if session.exec(select(ShotImageJob.id).where(
+        ShotImageJob.batch_id.is_distinct_from(batch.id),
+        ShotImageJob.status.in_((*ACTIVE_ASSET_STATUSES, "waiting_references")),
+        (ShotImageJob.port == batch.port) | (ShotImageJob.book_id == batch.book_id),
+    )).first():
+        raise HTTPException(409, "请先完成或处理此分镜和云端连接上的其他生成任务。")
+    for job in jobs.values():
+        if job.status not in ("failed", "batch_skipped", "closed"):
+            continue
+        has_dependencies = any(ref.get("dependency_id") for ref in json.loads(job.references_json))
+        job.status = "waiting_references" if has_dependencies else "pending"
+        job.error = job.prompt_id = ""
+        job.outputs_json = job.images_json = "[]"
+        job.started_at = job.finished_at = job.deadline = job.next_check = 0
+        job.dispatch_retries = 0
+    batch.status = "videos" if videos_exist else "images"
+    batch.finished_at = 0
 
 
 @router.post(BATCHES + "/{batch_id}/merge")

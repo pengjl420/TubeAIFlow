@@ -138,6 +138,7 @@ export interface MediaBatch {
 interface BatchStage { status: string; error: string; elapsed_ms: number | null }
 export interface MediaBatchDetails extends MediaBatch {
   items: { shot_id: string; image: BatchStage | null; video: BatchStage | null }[]
+  has_recoverable_jobs: boolean
 }
 export const createMediaBatch = async (book: string, input: ShotImageRequest & { shot_ids?: string[]; narration_id?: string }) =>
   unwrap<MediaBatch>(await apiClient.post(mediaBatches(book), input, { timeout: 120000 }))

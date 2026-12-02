@@ -275,6 +275,66 @@ def process(engine):
         return queue.process_archive(session) or queue.process_next(session)
 
 
+def test_failed_batch_retries_and_resumes_without_replaying_completed_or_unknown_jobs(setup, monkeypatch, tmp_path):
+    api, engine = setup
+    url = "/api/shot-books/book/media-batches/batch"
+    items = [{"shot_id": f"s{i}", "image_id": f"image-{i}", "video_id": f"video-{i}"} for i in range(1, 4)]
+    with Session(engine) as session:
+        session.add(ShotImageConnection(port=8189, credential_id="test"))
+        session.add(ShotMediaBatch(id="batch", book_id="book", port=8189, workspace=str(tmp_path),
+                                   created_at=queue.time.time(), items_json=json.dumps(items)))
+        for i in (2, 3):
+            session.add(BookShot(book_id="book", shot_id=f"s{i}", shot_order=i, start_ms=0, end_ms=1000,
+                                 duration_ms=1000, visual_source="generate_image", visual_description="Test shot"))
+        for item in items:
+            session.add(ShotImageJob(
+                id=item["image_id"], shot_id=item["shot_id"], book_id="book", port=8189,
+                request_id=item["image_id"], batch_id="batch", workspace=str(tmp_path),
+                workflow_json="{}", workflow_sha256="test", output_node="1",
+                status="succeeded" if item["shot_id"] == "s1" else "pending",
+            ))
+        session.commit()
+
+    monkeypatch.setattr(queue.credential_store, "load_secret", lambda _: TOKEN)
+    requests = []
+    healthy = False
+
+    def respond(request):
+        requests.append(request.url.path)
+        if request.url.path == "/system_stats" and healthy:
+            return httpx.Response(200, json={"devices": []})
+        raise httpx.ReadTimeout("test timeout", request=request)
+
+    mock_http(monkeypatch, respond)
+    for count, delay in enumerate(queue.DISPATCH_RETRY_DELAYS, 1):
+        assert process(engine)
+        assert not process(engine)
+        with Session(engine) as session:
+            job = session.get(ShotImageJob, "image-2")
+            assert job.dispatch_retries == count
+            assert job.next_check > queue.time.time() + delay - 1
+            job.next_check = 0
+            session.commit()
+    assert process(engine)
+    assert not process(engine)
+    failed = api.get(url).json()["data"]
+    assert failed["status"] == "failed"
+    assert [item["image"]["status"] for item in failed["items"]] == ["succeeded", "failed", "batch_skipped"]
+
+    assert api.post(f"{url}/resume").json()["data"]["status"] == "images"
+    assert api.post(f"{url}/pause").json()["data"]["paused"] is True
+    assert not process(engine)
+    assert api.post(f"{url}/resume").json()["data"]["paused"] is False
+    healthy = True
+    assert process(engine)
+    assert not process(engine)
+    assert requests == ["/system_stats"] * (len(queue.DISPATCH_RETRY_DELAYS) + 2) + ["/prompt"]
+    assert api.post(f"{url}/resume").status_code == 200
+    assert not process(engine)
+    resumed = api.get(url).json()["data"]
+    assert [item["image"]["status"] for item in resumed["items"]] == ["succeeded", "submission_unknown", "pending"]
+
+
 def test_batch_keeps_remote_queue_filled_while_archive_is_blocked(setup, monkeypatch, tmp_path):
     _, engine = setup
     job_ids = [f"job-{index}" for index in range(1, 5)]

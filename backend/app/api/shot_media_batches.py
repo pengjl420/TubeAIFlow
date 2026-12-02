@@ -245,7 +245,7 @@ def resume_media_batch(book_id: str, batch_id: str, session: Session = Depends(g
             for waiting, ready in (("waiting_remote", "remote"), ("waiting_download", "downloading")):
                 session.exec(update(ShotImageJob).where(
                     ShotImageJob.batch_id == batch.id, ShotImageJob.status == waiting,
-                ).values(status=ready, error="", next_check=0,
+                ).values(status=ready, error="", next_check=0, archive_retries=0,
                          deadline=time.time() + shot_image_queue.REMOTE_DEADLINE))
             batch.error = ""
         batch.paused = False
@@ -281,6 +281,9 @@ def _restore_failed_batch(session: Session, batch: ShotMediaBatch) -> None:
         job.outputs_json = job.images_json = "[]"
         job.started_at = job.finished_at = job.deadline = job.next_check = 0
         job.dispatch_retries = 0
+        job.generation_retries = job.archive_retries = job.remote_missing_since = 0
+        job.remote_cancel_requested = False
+        job.archive_attempt += 1
     batch.status = "videos" if videos_exist else "images"
     batch.finished_at = 0
 

@@ -12,7 +12,7 @@ import app.models  # noqa: F401
 from app.config import DATABASE_PATH
 
 
-LATEST_SCHEMA_VERSION = 48
+LATEST_SCHEMA_VERSION = 49
 
 
 DATABASE_PATH.parent.mkdir(parents=True, exist_ok=True)
@@ -780,6 +780,7 @@ def _apply_migrations(*, target_version: int = LATEST_SCHEMA_VERSION, backup: bo
     ]
     migrations[47] = []
     migrations[48] = []
+    migrations[49] = []
     with engine.begin() as connection:
         # Explicit BEGIN keeps DDL and the version marker in the same transaction.
         connection.exec_driver_sql("BEGIN IMMEDIATE")
@@ -846,6 +847,20 @@ def _apply_migrations(*, target_version: int = LATEST_SCHEMA_VERSION, backup: bo
                     "CREATE INDEX ix_standard_prompts_category_id ON standard_prompts (category_id)"
                 )
                 _seed_standard_prompt_categories(connection)
+            if version == 49:
+                columns = {column["name"] for column in inspect(connection).get_columns("shot_image_jobs")}
+                for name, definition in (
+                    ("remote_missing_since", "FLOAT NOT NULL DEFAULT 0"),
+                    ("generation_retries", "INTEGER NOT NULL DEFAULT 0"),
+                    ("archive_retries", "INTEGER NOT NULL DEFAULT 0"),
+                    ("archive_attempt", "INTEGER NOT NULL DEFAULT 0"),
+                    ("remote_cancel_requested", "BOOLEAN NOT NULL DEFAULT 0"),
+                ):
+                    if name not in columns:
+                        connection.exec_driver_sql(f"ALTER TABLE shot_image_jobs ADD COLUMN {name} {definition}")
+                connection.exec_driver_sql(
+                    "UPDATE shot_image_jobs SET next_check = 1 WHERE status = 'waiting_download'"
+                )
             connection.exec_driver_sql(
                 "INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)",
                 (version, utc_now_iso()),

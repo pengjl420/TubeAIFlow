@@ -34,9 +34,12 @@ REMOTE_DEADLINE = 30 * 60
 IMAGE_POLL_SECONDS = 0.5
 VIDEO_POLL_SECONDS = 1.5
 REMOTE_RETRY_SECONDS = 8
+REMOTE_MISSING_GRACE = 30
 MAX_BATCH_REMOTE = 2
 MAX_BATCH_INFLIGHT = 3
 DISPATCH_RETRY_DELAYS = (3, 8, 20)
+ARCHIVE_RETRY_DELAYS = (3, 8, 20, 45, 90)
+GENERATION_RETRY_DELAYS = (3, 8, 20)
 REMOTE_STATUSES = ("submitting", "remote", "waiting_remote", "submission_unknown")
 ARCHIVE_STATUSES = ("downloading", "waiting_download")
 FORMATS = {"PNG": "png", "JPEG": "jpg", "WEBP": "webp"}
@@ -74,13 +77,14 @@ def open_connection(session: Session, port: int) -> httpx.Client:
 def image_path(job: ShotImageJob, filename: str) -> Path:
     workspace = Path(job.workspace)
     subject = job.asset_id if job.asset_id is not None else job.shot_id
+    attempt = f"{job.id}-r{job.archive_attempt}" if job.archive_attempt else job.id
     if job.archive_name:
         folder = "参考图" if job.asset_id is not None else ("视频" if job.media_kind == "video" else "图片")
-        name = f"{safe_file_stem(subject, '镜头')}__{job.id}__{filename}"
+        name = f"{safe_file_stem(subject, '镜头')}__{attempt}__{filename}"
         return book_archive_path(workspace, job.archive_name, folder, name)
     subject_key = hashlib.sha256(subject.encode()).hexdigest()[:24]
     folder = "asset-images" if job.asset_id is not None else ("videos" if job.media_kind == "video" else "images")
-    path = workspace / "shot-books" / job.book_id / folder / subject_key / job.id / filename
+    path = workspace / "shot-books" / job.book_id / folder / subject_key / attempt / filename
     return ensure_inside_workspace(path, workspace)
 
 
@@ -206,7 +210,7 @@ def _has_dispatch_capacity():
 def _dispatch(session: Session, job: ShotImageJob) -> None:
     job_id, port = job.id, job.port
     started_at = job.started_at or time.time()
-    retries, batch_id = job.dispatch_retries, job.batch_id
+    retries = job.dispatch_retries
     prior_status = "pending"
     stage = "SSH"
     try:
@@ -235,7 +239,7 @@ def _dispatch(session: Session, job: ShotImageJob) -> None:
             prompt_id = comfyui.submit(http, workflow, job_id)
             claim = session.exec(update(ShotImageJob).where(
                 ShotImageJob.id == job_id, ShotImageJob.status == "submitting",
-            ).values(prompt_id=prompt_id, status="remote", error="", next_check=0,
+            ).values(prompt_id=prompt_id, status="remote", error="", next_check=0, dispatch_retries=0,
                      deadline=time.time() + REMOTE_DEADLINE))
             session.commit()
             if not claim.rowcount:
@@ -249,19 +253,14 @@ def _dispatch(session: Session, job: ShotImageJob) -> None:
         logger.warning("ComfyUI dispatch interrupted: job=%s port=%s stage=%s cause=%s http_status=%s",
                        job_id, port, stage, type(cause).__name__, http_status)
         retryable = isinstance(exc, comfyui.SubmissionNotSent)
-        if stage == "/system_stats":
-            if isinstance(exc, httpx.HTTPStatusError):
-                code = exc.response.status_code
-                retryable = code in (408, 429) or 500 <= code < 600
-            else:
-                retryable = isinstance(exc, (httpx.TimeoutException, httpx.NetworkError,
-                                             httpx.RemoteProtocolError))
+        if stage in ("/system_stats", "inputs"):
+            retryable = comfyui.retryable_request(exc)
     else:
         return
     failure = update(ShotImageJob).where(ShotImageJob.id == job_id, ShotImageJob.status == prior_status)
     if prior_status == "pending":
         failure = failure.where(_can_start_job(), _has_dispatch_capacity())
-    if batch_id is not None and retryable and retries < len(DISPATCH_RETRY_DELAYS):
+    if retryable and retries < len(DISPATCH_RETRY_DELAYS):
         delay = DISPATCH_RETRY_DELAYS[retries]
         session.exec(failure.values(
             status="pending", error=f"{error} {delay} 秒后自动重试（{retries + 1}/{len(DISPATCH_RETRY_DELAYS)}）。",
@@ -294,35 +293,103 @@ def _job_is_current(session: Session, job_id: str, status: str) -> bool:
     return bool(result.rowcount)
 
 
+def _retry_generation(job: ShotImageJob, reason: str) -> None:
+    retries = job.generation_retries
+    if retries >= len(GENERATION_RETRY_DELAYS):
+        job.status, job.error = "failed", f"{reason} 已达到自动重新生成次数上限。"
+        return
+    delay = GENERATION_RETRY_DELAYS[retries]
+    job.generation_retries += 1
+    job.archive_attempt += 1
+    job.archive_retries = job.dispatch_retries = 0
+    job.remote_missing_since = job.deadline = 0
+    job.remote_cancel_requested = False
+    job.prompt_id = ""
+    job.outputs_json = job.images_json = "[]"
+    job.status = "pending"
+    job.next_check = time.time() + delay
+    job.error = f"{reason} {delay} 秒后自动重新生成（{job.generation_retries}/{len(GENERATION_RETRY_DELAYS)}）。"
+
+
 def _poll(session: Session, job: ShotImageJob) -> None:
+    now = time.time()
+    interval = VIDEO_POLL_SECONDS if job.media_kind == "video" else IMAGE_POLL_SECONDS
+    queue_state = None
+    cancellation_notice = ""
     try:
         with open_connection(session, job.port) as http:
-            if job.media_kind == "video":
-                outputs = comfyui.history(http, job.prompt_id, job.output_node, video=True)
-            else:
-                outputs = comfyui.history(http, job.prompt_id, job.output_node)
+            video = job.media_kind == "video"
+            outputs = comfyui.history(http, job.prompt_id, job.output_node, video=video)
+            if not outputs:
+                queue_state = comfyui.prompt_queue_state(http, job.prompt_id)
+                if queue_state == "pending":
+                    # Time spent behind another prompt does not consume execution time.
+                    job.deadline = now + REMOTE_DEADLINE
+                if queue_state == "running" and now >= job.deadline and not job.remote_cancel_requested:
+                    job.remote_cancel_requested = True
+                    try:
+                        cancelled = comfyui.request_running_prompt_cancel(http, job.prompt_id)
+                    except (httpx.HTTPError, ValueError):
+                        cancelled = False
+                    cancellation_notice = (
+                        "已请求取消超时的云端任务，正在确认结果。"
+                        if cancelled else "无法确认超时任务已取消，将继续查询原任务。"
+                    )
+                if queue_state is None:
+                    job.remote_missing_since = job.remote_missing_since or now
+                    if now - job.remote_missing_since >= REMOTE_MISSING_GRACE:
+                        # The prompt can finish between the history and queue reads.
+                        outputs = comfyui.history(http, job.prompt_id, job.output_node, video=video)
+                        if not outputs:
+                            raise comfyui.RemoteWorkLost("云端历史和队列均已找不到原任务。")
+    except comfyui.RemoteWorkLost as exc:
+        _retry_generation(job, str(exc))
+        return
     except (httpx.HTTPError, comfyui.ConnectionError, ValueError, AttributeError, TypeError):
         outputs = None
+        job.remote_missing_since = 0
         job.error = "暂时无法查询云端任务，请检查 SSH 隧道与 ComfyUI Token。"
     except comfyui.ComfyError as exc:
         job.status, job.error = "failed", str(exc)
         return
     else:
-        job.error = ""
+        if outputs or queue_state:
+            job.remote_missing_since = 0
+            job.error = cancellation_notice
+            if not outputs and job.remote_cancel_requested and not job.error:
+                job.error = "已尝试取消超时的云端任务，原任务仍在队列中，将继续查询。"
+        else:
+            job.error = "云端历史和队列暂未找到原任务，正在确认。"
     if outputs:
         job.outputs_json = json.dumps(outputs)
         job.status = "downloading"
         job.next_check = 0
-    elif time.time() >= job.deadline:
-        job.status = "waiting_remote"
-        job.error = "云端结果暂未确认。恢复后会继续查询原任务。"
     else:
-        interval = VIDEO_POLL_SECONDS if job.media_kind == "video" else IMAGE_POLL_SECONDS
+        job.status = "waiting_remote" if now >= job.deadline else "remote"
+        if job.status == "waiting_remote" and not job.error:
+            job.error = "云端任务已超过预计时长，仍在云端队列中，将继续查询。"
         job.next_check = time.time() + (REMOTE_RETRY_SECONDS if job.error else interval)
+
+
+def _archive_failure(job: ShotImageJob, exc: Exception, error: str) -> None:
+    missing = isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code in (404, 410)
+    retries = job.archive_retries
+    if missing and retries >= len(GENERATION_RETRY_DELAYS):
+        _retry_generation(job, "云端结果文件已丢失。")
+        return
+    job.status, job.error, job.next_check = "waiting_download", error + " 检查连接和本地存储后可恢复下载。", 0
+    delays = GENERATION_RETRY_DELAYS if missing else ARCHIVE_RETRY_DELAYS
+    retryable = missing or comfyui.retryable_request(exc) or isinstance(exc, comfyui.ConnectionError)
+    if retryable and retries < len(delays):
+        delay = delays[retries]
+        job.archive_retries += 1
+        job.next_check = time.time() + delay
+        job.error = f"{error} {delay} 秒后自动重试下载（{job.archive_retries}/{len(delays)}）。"
 
 
 def _download(session: Session, job: ShotImageJob) -> bool:
     job_id = job.id
+    archive_status = job.status
     next_check = 0.0
 
     def check_cancelled() -> None:
@@ -331,7 +398,7 @@ def _download(session: Session, job: ShotImageJob) -> bool:
         if now >= next_check:
             next_check = now + 0.5
             status = session.exec(select(ShotImageJob.status).where(ShotImageJob.id == job_id)).first()
-            if status != "downloading":
+            if status != archive_status:
                 raise process_runner.TaskCancelledError("下载已终止")
 
     if job.media_kind == "video":
@@ -343,7 +410,7 @@ def _download(session: Session, job: ShotImageJob) -> bool:
                 archive_image(http, job, index, output, check_cancelled)
                 for index, output in enumerate(json.loads(job.outputs_json))
             ]
-        if not _job_is_current(session, job.id, "downloading"):
+        if not _job_is_current(session, job.id, archive_status):
             return False
         if job.asset_id is not None:
             first = images[0]
@@ -357,9 +424,8 @@ def _download(session: Session, job: ShotImageJob) -> bool:
         job.images_json = json.dumps(images)
         job.status, job.error = "succeeded", ""
     except (httpx.HTTPError, comfyui.ComfyError, OSError, ValueError,
-            Image.DecompressionBombWarning, Image.DecompressionBombError):
-        job.status = "waiting_download"
-        job.error = "图片下载或写入失败。检查隧道和本地存储后可恢复下载。"
+            Image.DecompressionBombWarning, Image.DecompressionBombError) as exc:
+        _archive_failure(job, exc, "图片下载或写入失败。")
         return False
     followup = json.loads(job.video_json)
     if followup and job.batch_id is None:
@@ -407,9 +473,8 @@ def _download_video(session: Session, job: ShotImageJob, check_cancelled: Callab
         job.status, job.error = "failed", str(exc)
     except process_runner.TaskCancelledError:
         raise
-    except (httpx.HTTPError, comfyui.ComfyError, OSError, RuntimeError, ValueError):
-        job.status = "waiting_download"
-        job.error = "视频下载或校验失败。检查隧道、ffprobe 和本地存储后可恢复下载。"
+    except (httpx.HTTPError, comfyui.ComfyError, OSError, RuntimeError, ValueError) as exc:
+        _archive_failure(job, exc, "视频下载或校验失败。")
 
 
 def _prepare_references(session: Session, job: ShotImageJob) -> None:
@@ -512,7 +577,8 @@ def _advance_batches(session: Session) -> tuple[set[int], set[str]]:
 def process_next(session: Session, archive_ready: Event | None = None) -> bool:
     now = time.time()
     job = session.exec(select(ShotImageJob).where(
-        ShotImageJob.status == "remote", ShotImageJob.next_check <= now,
+        ShotImageJob.status.in_(("remote", "waiting_remote")), ShotImageJob.next_check <= now,
+        ShotImageJob.prompt_id != "",
     ).order_by(ShotImageJob.next_check, ShotImageJob.created_at)).first()
     if job is None:
         reserved_ports, runnable_ids = _advance_batches(session)
@@ -532,7 +598,7 @@ def process_next(session: Session, archive_ready: Event | None = None) -> bool:
         _dispatch(session, job)
         return True
     status = job.status
-    (_poll if status == "remote" else _prepare_references)(session, job)
+    (_poll if status in ("remote", "waiting_remote") else _prepare_references)(session, job)
     ready = job.status == "downloading"
     _finish_iteration(session, job, status)
     if ready and archive_ready is not None:
@@ -542,16 +608,20 @@ def process_next(session: Session, archive_ready: Event | None = None) -> bool:
 
 def process_archive(session: Session) -> bool:
     job = session.exec(select(ShotImageJob).where(
-        ShotImageJob.status == "downloading",
+        (ShotImageJob.status == "downloading") | (
+            (ShotImageJob.status == "waiting_download") & (ShotImageJob.next_check > 0)
+            & (ShotImageJob.next_check <= time.time())
+        ),
     ).order_by(ShotImageJob.started_at, ShotImageJob.created_at, ShotImageJob.id)).first()
     if job is None:
         return False
+    status = job.status
     try:
         locked = _download(session, job)
     except process_runner.TaskCancelledError:
         session.rollback()
         return True
-    _finish_iteration(session, job, "downloading", locked=locked)
+    _finish_iteration(session, job, status, locked=locked)
     return True
 
 
@@ -599,7 +669,8 @@ def start_worker() -> tuple[Event, Thread]:
                         if process_next(session, archive_ready):
                             continue
                         next_poll = session.exec(select(func.min(ShotImageJob.next_check)).where(
-                            ShotImageJob.status == "remote",
+                            ShotImageJob.status.in_(("remote", "waiting_remote")),
+                            ShotImageJob.prompt_id != "",
                         )).one()
                         if next_poll is not None:
                             delay = min(delay, max(0, next_poll - time.time()))

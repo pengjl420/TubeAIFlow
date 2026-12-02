@@ -344,7 +344,7 @@ def resolve_unknown(book_id: str, scope: Scope, subject_id: str, job_id: str, se
 def _transition(session: Session, job: ShotImageJob, status: str) -> dict:
     result = session.exec(update(ShotImageJob).where(
         ShotImageJob.id == job.id, ShotImageJob.status == job.status,
-    ).values(status=status, error="", next_check=0,
+    ).values(status=status, error="", next_check=0, archive_retries=0,
              finished_at=time.time() if status == "closed" else 0,
              deadline=time.time() + shot_image_queue.REMOTE_DEADLINE))
     if not result.rowcount:

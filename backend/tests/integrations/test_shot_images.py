@@ -275,6 +275,110 @@ def process(engine):
         return queue.process_archive(session) or queue.process_next(session)
 
 
+def test_lost_remote_prompt_is_retried_only_after_confirmed_absence(setup, monkeypatch, tmp_path):
+    _, engine = setup
+    clock = SimpleNamespace(value=100)
+    monkeypatch.setattr(queue, "time", SimpleNamespace(time=lambda: clock.value))
+    monkeypatch.setattr(queue.credential_store, "load_secret", lambda _: TOKEN)
+    state = "pending"
+    submissions = []
+    cancellations = []
+
+    def respond(request):
+        if request.url.path == "/history/old":
+            return httpx.Response(200, json={})
+        if request.url.path == "/queue":
+            if state == "unavailable":
+                return httpx.Response(503)
+            return httpx.Response(200, json={
+                "queue_running": [[0, "old"]] if state == "running" else [],
+                "queue_pending": [[0, "old"]] if state == "pending" else [],
+            })
+        if request.url.path == "/system_stats":
+            return httpx.Response(200, json={"devices": []})
+        if request.url.path == "/api/jobs/old/cancel":
+            cancellations.append(request.url.path)
+            return httpx.Response(200, json={"cancelled": True})
+        assert request.url.path == "/prompt"
+        submissions.append(json.loads(request.content))
+        return httpx.Response(200, json={"prompt_id": "new"})
+
+    mock_http(monkeypatch, respond)
+    with Session(engine) as session:
+        session.add(ShotImageConnection(port=8189, credential_id="test"))
+        session.add(ShotImageJob(id="job", book_id="book", shot_id="s1", port=8189, request_id="job",
+                                 workspace=str(tmp_path), workflow_json="{}", workflow_sha256="test",
+                                 output_node="1", status="waiting_remote", prompt_id="old", deadline=50))
+        session.commit()
+
+    assert process(engine)
+    assert not cancellations
+    state = "running"
+    clock.value += queue.REMOTE_DEADLINE
+    assert process(engine)
+    assert len(cancellations) == 1
+    clock.value += queue.REMOTE_RETRY_SECONDS
+    assert process(engine)
+    assert len(cancellations) == 1
+    state = "missing"
+    clock.value += queue.REMOTE_RETRY_SECONDS
+    assert process(engine)
+    state = "unavailable"
+    clock.value += queue.REMOTE_MISSING_GRACE
+    assert process(engine)
+    state = "missing"
+    clock.value += queue.REMOTE_RETRY_SECONDS
+    assert process(engine)
+    with Session(engine) as session:
+        job = session.get(ShotImageJob, "job")
+        assert (job.status, job.prompt_id, job.remote_missing_since) == ("waiting_remote", "old", clock.value)
+    clock.value += queue.REMOTE_MISSING_GRACE
+    assert process(engine)
+    assert not process(engine)
+    assert not submissions
+    clock.value += queue.GENERATION_RETRY_DELAYS[0]
+    assert process(engine)
+    with Session(engine) as session:
+        job = session.get(ShotImageJob, "job")
+        assert (job.status, job.prompt_id, job.generation_retries) == ("remote", "new", 1)
+    assert submissions == [{"prompt": {}, "client_id": "job"}]
+
+
+@pytest.mark.parametrize("kind", ["image", "video"])
+def test_missing_cloud_file_retries_download_then_requeues_generation(setup, monkeypatch, tmp_path, kind):
+    _, engine = setup
+    clock = SimpleNamespace(value=100)
+    monkeypatch.setattr(queue, "time", SimpleNamespace(time=lambda: clock.value))
+    monkeypatch.setattr(queue.credential_store, "load_secret", lambda _: TOKEN)
+    requests = []
+
+    def respond(request):
+        requests.append(request.url.path)
+        return httpx.Response(404)
+
+    mock_http(monkeypatch, respond)
+    with Session(engine) as session:
+        session.add(ShotImageConnection(port=8189, credential_id="test"))
+        job = ShotImageJob(id="job", book_id="book", shot_id="s1", port=8189, request_id="job",
+                           workspace=str(tmp_path), workflow_json="{}", workflow_sha256="test", output_node="1",
+                           media_kind=kind, status="downloading", prompt_id="old",
+                           outputs_json=json.dumps([{"filename": "missing", "type": "output", "subfolder": ""}]))
+        original_path = queue.image_path(job, "01.mp4" if kind == "video" else "01.png")
+        session.add(job)
+        session.commit()
+    for delay in queue.GENERATION_RETRY_DELAYS:
+        assert process(engine)
+        assert not process(engine)
+        clock.value += delay
+    assert process(engine)
+    with Session(engine) as session:
+        job = session.get(ShotImageJob, "job")
+        assert (job.status, job.prompt_id, job.outputs_json) == ("pending", "", "[]")
+        assert job.generation_retries == 1
+        assert queue.image_path(job, original_path.name) != original_path
+    assert requests == ["/view"] * (1 + len(queue.GENERATION_RETRY_DELAYS))
+
+
 def test_failed_batch_retries_and_resumes_without_replaying_completed_or_unknown_jobs(setup, monkeypatch, tmp_path):
     api, engine = setup
     url = "/api/shot-books/book/media-batches/batch"
@@ -627,8 +731,10 @@ def test_missing_reference_is_generated_once_for_two_shots_and_used_after_downlo
         assert stored.approved and stored.sha256 == sha256
 
 
-def test_archives_only_formal_output_and_resumes_download(setup, monkeypatch):
+def test_archives_only_formal_output_and_retries_temporary_download_failure(setup, monkeypatch):
     api, engine = setup
+    clock = SimpleNamespace(value=100)
+    monkeypatch.setattr(queue, "time", SimpleNamespace(time=lambda: clock.value))
     counts = {"submit": 0, "history": 0, "view": 0}
     png = io.BytesIO()
     Image.new("RGB", (8, 4), "red").save(png, "PNG")
@@ -677,7 +783,8 @@ def test_archives_only_formal_output_and_resumes_download(setup, monkeypatch):
     assert process(engine)
     assert process(engine)
     assert api.get(JOBS).json()["data"][0]["status"] == "waiting_download"
-    assert api.post(f"{JOBS}/{job_id}/resume").json()["data"]["status"] == "downloading"
+    assert not process(engine)
+    clock.value += queue.ARCHIVE_RETRY_DELAYS[0]
     assert process(engine)
     result = api.get(JOBS).json()["data"][0]
     assert result["status"] == "succeeded"

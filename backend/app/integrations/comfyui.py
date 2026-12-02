@@ -81,6 +81,16 @@ class ConnectionError(ComfyError):
     pass
 
 
+class RemoteWorkLost(ComfyError):
+    pass
+
+
+def retryable_request(exc: Exception) -> bool:
+    if isinstance(exc, httpx.HTTPStatusError):
+        return exc.response.status_code in (408, 429) or 500 <= exc.response.status_code < 600
+    return isinstance(exc, (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError))
+
+
 def client(port: int, token: str) -> httpx.Client:
     return httpx.Client(
         base_url=f"http://127.0.0.1:{port}",
@@ -158,16 +168,46 @@ def cancel_prompt(http: httpx.Client, prompt_id: str) -> bool:
 
 
 def upload_reference(http: httpx.Client, filename: str, data: bytes) -> str:
+    response = http.post("/upload/image", data={"type": "input", "overwrite": "true"},
+                         files={"image": (filename, data)}, timeout=90)
+    response.raise_for_status()
     try:
-        response = http.post("/upload/image", data={"type": "input", "overwrite": "true"},
-                             files={"image": (filename, data)}, timeout=90)
-        response.raise_for_status()
         result = response.json()
         if result.get("name") == filename and result.get("subfolder") == "" and result.get("type") == "input":
             return filename
-    except (httpx.HTTPError, ValueError, AttributeError):
+    except (ValueError, AttributeError):
         pass
     raise ComfyError("上传参考图失败。出图任务尚未提交，请检查隧道和 ComfyUI 图片上传接口。")
+
+
+def prompt_queue_state(http: httpx.Client, prompt_id: str) -> str | None:
+    response = http.get("/queue")
+    response.raise_for_status()
+    queue = response.json()
+    if not isinstance(queue, dict):
+        raise ValueError("Invalid ComfyUI queue")
+    state = None
+    for key, label in (("queue_running", "running"), ("queue_pending", "pending")):
+        rows = queue.get(key)
+        if not isinstance(rows, list) or any(
+            not isinstance(row, list) or len(row) < 2 or not isinstance(row[1], str) for row in rows
+        ):
+            raise ValueError("Invalid ComfyUI queue")
+        if state is None and any(row[1] == prompt_id for row in rows):
+            state = label
+    return state
+
+
+def request_running_prompt_cancel(http: httpx.Client, prompt_id: str) -> bool:
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", prompt_id):
+        return False
+    # Never fall back to the global interrupt endpoint during recovery.
+    response = http.post(f"/api/jobs/{prompt_id}/cancel")
+    if response.status_code in (400, 404, 405, 501):
+        return False
+    response.raise_for_status()
+    result = response.json()
+    return isinstance(result, dict) and result.get("cancelled") is True
 
 
 def history(http: httpx.Client, prompt_id: str, output_node: str, *, video: bool = False) -> list[dict] | None:
@@ -179,8 +219,13 @@ def history(http: httpx.Client, prompt_id: str, output_node: str, *, video: bool
     status = entry.get("status", {})
     for name, detail in status.get("messages", []):
         if name == "execution_interrupted":
-            raise ComfyError("云端执行已中断。")
+            raise RemoteWorkLost("云端执行已中断。")
         if name == "execution_error":
+            if detail.get("node_type") == "LoadImage" and (
+                "filenotfound" in str(detail.get("exception_type", "")).lower()
+                or "no such file" in str(detail.get("exception_message", "")).lower()
+            ):
+                raise RemoteWorkLost("云端输入图片已丢失。")
             node = str(detail.get("node_id", ""))
             suffix = f"（节点 {node}）" if re.fullmatch(r"[0-9:]+", node) else ""
             if "outofmemory" in str(detail.get("exception_type", "")).lower():

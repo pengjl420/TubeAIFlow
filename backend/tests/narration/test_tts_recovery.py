@@ -188,5 +188,23 @@ def test_recovers_wav_moved_before_checkpoint_commit(tmp_path):
     recovered.publish_segments()
 
 
+def test_cantonese_checkpoint_discards_pre_verification_audio(tmp_path):
+    output = tmp_path / "task"
+    (output / "logs").mkdir(parents=True)
+    texts = {"talk_0001": "第一句", "talk_0002": "第二句"}
+    checkpoint = TTSCheckpoint(output, "signature", texts)
+    batch = checkpoint.new_batch()
+    for segment_id in texts:
+        audio = checkpoint.audio_path(segment_id, batch.name)
+        write_wav(audio, 1)
+        checkpoint.segments[segment_id] = checkpoint.entry(audio, 1.0, batch.name)
+    checkpoint.segments["talk_0002"]["cantonese_verified"] = True
+    checkpoint.save()
+
+    recovered = TTSCheckpoint(output, "signature", texts, verify_cantonese=True)
+    recovered.validate_entries()
+    assert list(recovered.segments) == ["talk_0002"]
+
+
 if __name__ == "__main__":
     unittest.main()

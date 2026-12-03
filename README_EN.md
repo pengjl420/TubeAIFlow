@@ -58,6 +58,8 @@ Supported engines include **IndexTTS, MOSS-TTS, CosyVoice, and Qwen3-TTS**. The 
 
 Subtitle alignment uses the local model at `models/Qwen3-ForcedAligner-0.6B`. Prepare the model separately, install the alignment dependencies from the repository root, and restart the service.
 
+Cantonese CosyVoice narration also requires the local model at `models/Qwen3-ASR-0.6B`. It checks each audio chunk against its synthesis text. Chunks that need review are saved for listening, and task details show the expected text and the transcription. Both models use the same dependency file.
+
 ```powershell
 .\backend\.venv\Scripts\python.exe -m pip install -r backend\requirements-alignment.txt
 ```

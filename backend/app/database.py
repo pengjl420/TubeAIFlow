@@ -12,7 +12,7 @@ import app.models  # noqa: F401
 from app.config import DATABASE_PATH
 
 
-LATEST_SCHEMA_VERSION = 49
+LATEST_SCHEMA_VERSION = 50
 
 
 DATABASE_PATH.parent.mkdir(parents=True, exist_ok=True)
@@ -781,6 +781,7 @@ def _apply_migrations(*, target_version: int = LATEST_SCHEMA_VERSION, backup: bo
     migrations[47] = []
     migrations[48] = []
     migrations[49] = []
+    migrations[50] = []
     with engine.begin() as connection:
         # Explicit BEGIN keeps DDL and the version marker in the same transaction.
         connection.exec_driver_sql("BEGIN IMMEDIATE")
@@ -860,6 +861,13 @@ def _apply_migrations(*, target_version: int = LATEST_SCHEMA_VERSION, backup: bo
                         connection.exec_driver_sql(f"ALTER TABLE shot_image_jobs ADD COLUMN {name} {definition}")
                 connection.exec_driver_sql(
                     "UPDATE shot_image_jobs SET next_check = 1 WHERE status = 'waiting_download'"
+                )
+            if version == 50 and "remote_cancel_requested" not in {
+                column["name"] for column in inspect(connection).get_columns("shot_image_jobs")
+            }:
+                # Some databases were marked v49 before this column was added to that migration.
+                connection.exec_driver_sql(
+                    "ALTER TABLE shot_image_jobs ADD COLUMN remote_cancel_requested BOOLEAN NOT NULL DEFAULT 0"
                 )
             connection.exec_driver_sql(
                 "INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)",

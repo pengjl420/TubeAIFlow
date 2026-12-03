@@ -74,8 +74,9 @@ def checkpoint_progress(output_dir: Path, total: int) -> int | None:
 
 
 class TTSCheckpoint:
-    def __init__(self, output_dir: Path, signature: str, texts: dict[str, str]):
+    def __init__(self, output_dir: Path, signature: str, texts: dict[str, str], *, verify_cantonese=False):
         self.output_dir = output_dir
+        self.verify_cantonese = verify_cantonese
         self.path = output_dir / "logs" / "tts_checkpoint.json"
         self.state = read_json(self.path)
         if self.state is None:
@@ -123,6 +124,9 @@ class TTSCheckpoint:
 
     def validate_entries(self) -> None:
         for segment_id, entry in list(self.segments.items()):
+            if self.verify_cantonese and entry.get("cantonese_verified") is not True:
+                del self.segments[segment_id]
+                continue
             source = entry["source"]
             path = self.audio_path(segment_id, source)
             try:
@@ -140,6 +144,8 @@ class TTSCheckpoint:
             del self.segments[segment_id]
 
     def collect(self, probe_duration, *, legacy: bool = False) -> None:
+        if legacy and self.verify_cantonese:
+            return
         source = self.state["active"]
         if not legacy and source is None:
             return
@@ -155,6 +161,8 @@ class TTSCheckpoint:
             rows = {item.get("segment_id"): item for item in batch if isinstance(item, dict)}
             for result in results:
                 if not isinstance(result, dict) or result.get("success") is not True:
+                    continue
+                if self.verify_cantonese and result.get("cantonese_verified") is not True:
                     continue
                 segment_id = result.get("segment_id")
                 if segment_id not in self.texts or segment_id in self.segments:
@@ -177,7 +185,10 @@ class TTSCheckpoint:
                     if legacy and isinstance(recorded_duration, (float, int)) and abs(duration - recorded_duration) > 0.01:
                         continue
                     if math.isfinite(duration) and duration > 0:
-                        self.segments[segment_id] = {"source": source, "duration": duration, "sha256": sha256}
+                        entry = {"source": source, "duration": duration, "sha256": sha256}
+                        if self.verify_cantonese:
+                            entry["cantonese_verified"] = True
+                        self.segments[segment_id] = entry
                 except FileNotFoundError:
                     continue
                 except (KeyError, ValueError, RuntimeError) as exc:
@@ -192,6 +203,14 @@ class TTSCheckpoint:
         return {"source": source, "duration": duration, "sha256": sha256_file(path)}
 
     def commit_pair(self, replacements, durations: list[float], folder: Path) -> None:
+        if self.verify_cantonese:
+            results = read_json(folder / "tts_results.json") or []
+            checked = {
+                item.get("segment_id") for item in results
+                if item.get("success") is True and item.get("cantonese_verified") is True
+            }
+            if any(segment.segment_id not in checked for segment in replacements):
+                raise RuntimeError("重新分段的粤语配音未通过内容校验")
         previous = []
         for segment, duration in zip(replacements, durations):
             segment_id = segment.segment_id
@@ -199,7 +218,10 @@ class TTSCheckpoint:
             if old_source:
                 previous.append(self.audio_path(segment_id, old_source))
             self.texts[segment_id] = segment.text
-            self.segments[segment_id] = self.entry(self.audio_path(segment_id, folder.name), duration, folder.name)
+            entry = self.entry(self.audio_path(segment_id, folder.name), duration, folder.name)
+            if self.verify_cantonese:
+                entry["cantonese_verified"] = True
+            self.segments[segment_id] = entry
         self.save()
         for path in previous:
             path.unlink(missing_ok=True)

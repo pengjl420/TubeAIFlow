@@ -1532,6 +1532,25 @@ def test_v32_connection_migrates_without_replacing_saved_token(tmp_path, monkeyp
         engine.dispose()
 
 
+@pytest.mark.parametrize("missing_column", [True, False])
+def test_v50_repairs_v49_shot_jobs(tmp_path, monkeypatch, missing_column):
+    engine = create_engine(f"sqlite:///{tmp_path / 'v49.sqlite'}")
+    monkeypatch.setattr(database, "engine", engine)
+    try:
+        database._apply_migrations(target_version=49)
+        if missing_column:
+            with engine.begin() as connection:
+                connection.exec_driver_sql("ALTER TABLE shot_image_jobs DROP COLUMN remote_cancel_requested")
+
+        database.create_db_and_tables()
+        database.create_db_and_tables()
+
+        with Session(engine) as session:
+            assert shot_images.list_shot_jobs("book", "s1", session)["data"] == []
+    finally:
+        engine.dispose()
+
+
 def test_password_tunnel_verifies_host_and_forwards_tcp(tmp_path, monkeypatch):
     key = paramiko.RSAKey.generate(2048)
     received = []

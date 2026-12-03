@@ -58,6 +58,8 @@ TubeAiFolw 将分段配音、口播字幕、Excel 分镜和镜头生成组织为
 
 口播字幕使用本地 `models/Qwen3-ForcedAligner-0.6B` 模型。另行准备模型，在仓库根目录安装对齐依赖，然后重启服务。
 
+粤语 CosyVoice 配音还需要本地 `models/Qwen3-ASR-0.6B`。生成时逐块核对实际朗读和合成文本。未通过复核的句块会保留试听文件，任务详情会显示原文和转写差异。两个模型使用同一份依赖文件。
+
 ```powershell
 .\backend\.venv\Scripts\python.exe -m pip install -r backend\requirements-alignment.txt
 ```

@@ -154,7 +154,7 @@ class TtsEngineTests(unittest.TestCase):
                 cosyvoice_duration_outlier_ratio=1.45,
             )
             voice = TTSInput(
-                "cosyvoice-task", reference_audio, engine="cosyvoice",
+                "cosyvoice-task", reference_audio, engine="cosyvoice", language="yue-HK",
                 reference_text="参考文本", cosyvoice_speed=1.1,
             )
             segment = TTSSegment("0001", "需要合成的文本")
@@ -173,6 +173,11 @@ class TtsEngineTests(unittest.TestCase):
             self.assertEqual(command[command.index("--speed") + 1], "1.1")
             self.assertEqual(command[command.index("--max-attempts") + 1], "3")
             self.assertEqual(command[command.index("--seed-round") + 1], "0")
+            self.assertEqual(
+                command[command.index("--asr-model-dir") + 1],
+                str(PROJECT_MODELS_DIR / "Qwen3-ASR-0.6B"),
+            )
+            self.assertEqual(command[command.index("--asr-python") + 1], tts_service.sys.executable)
             self.assertIn("--fp16", command)
             env = run.call_args.kwargs["env"]
             self.assertEqual(

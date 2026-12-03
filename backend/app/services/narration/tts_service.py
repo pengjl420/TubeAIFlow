@@ -4,6 +4,7 @@ import logging
 import math
 import os
 import subprocess
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -18,13 +19,14 @@ from app.infrastructure.ffmpeg import probe_duration, run_ffmpeg
 from app.infrastructure.logging_config import current_task_id, format_task_log, task_log_context
 from app.services.narration import voice_profile_service
 from app.services.narration.output_paths import voice_output_directory
-from app.services.narration.tts_checkpoint import TTSCheckpoint, batch_wav_path
+from app.services.narration.tts_checkpoint import TTSCheckpoint, batch_wav_path, read_json
 from app.services.narration.transcript_segments import (
     MAX_CHARS, MAX_WAV_SECONDS, MIN_CHARS, character_count, rebalance_pair, valid_segment_length,
 )
 
 
 logger = logging.getLogger(__name__)
+CANTONESE_ASR_MODEL_DIR = PROJECT_MODELS_DIR / "Qwen3-ASR-0.6B"
 
 
 def generate_segmented_audio(
@@ -71,6 +73,7 @@ def generate_segmented_audio(
         checkpoint = TTSCheckpoint(
             output_dir, _generation_signature(settings, voice, reference_audio_path, segments),
             {segment.segment_id: segment.text for segment in segments},
+            verify_cantonese=voice.engine == "cosyvoice" and voice.language == "yue-HK",
         )
         checkpoint.validate_entries()
         if checkpoint.is_new:
@@ -87,6 +90,11 @@ def generate_segmented_audio(
             checkpoint.collect(probe_duration)
         missing = [segment.segment_id for segment in segments if segment.segment_id not in checkpoint.segments]
         if missing:
+            if pending and checkpoint.verify_cantonese:
+                results = read_json(batch_dir / "tts_results.json") or []
+                for result in results:
+                    if isinstance(result, dict) and result.get("segment_id") == missing[0] and result.get("error"):
+                        raise RuntimeError(result["error"])
             raise RuntimeError(f"{_engine_label(engine)} 未生成有效的分段音频：{missing[0]}.wav")
 
         durations = [checkpoint.segments[segment.segment_id]["duration"] for segment in segments]
@@ -268,6 +276,8 @@ def _validate_cosyvoice_assets(settings: Settings, voice: TTSInput) -> None:
         raise ValueError(
             "CosyVoice zero-shot voice cloning requires the reference audio transcript"
         )
+    if voice.language == "yue-HK" and not (CANTONESE_ASR_MODEL_DIR / "model.safetensors").is_file():
+        raise ValueError(f"找不到粤语内容校验模型：{CANTONESE_ASR_MODEL_DIR}")
 
 
 def _validate_index_assets(settings: Settings) -> None:
@@ -413,6 +423,8 @@ def _run_cosyvoice_batch(
     ]
     if settings.cosyvoice_fp16:
         command.append("--fp16")
+    if voice.language == "yue-HK":
+        command.extend(["--asr-python", sys.executable, "--asr-model-dir", str(CANTONESE_ASR_MODEL_DIR)])
     cosyvoice_cache = PROJECT_MODELS_DIR / "CosyVoice-cache"
     _execute_batch_runner(
         voice.task_id,

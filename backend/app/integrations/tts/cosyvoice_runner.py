@@ -7,11 +7,14 @@ import json
 import statistics
 import sys
 import unicodedata
+from contextlib import ExitStack
 from pathlib import Path
 
 try:
+    from .cantonese_qc import start_verifier
     from .runner_io import atomic_wav, sha256_file, write_json
 except ImportError:
+    from cantonese_qc import start_verifier
     from runner_io import atomic_wav, sha256_file, write_json
 
 
@@ -183,6 +186,54 @@ def use_cached_wetext(modelscope_cache: Path) -> bool:
     return True
 
 
+def synthesize_verified_chunks(
+    model, torch, torchaudio, verify, set_seed, task, output_path,
+    prompt_text, prompt_audio, speaker_id, args, audit, segment_seed,
+):
+    chunks = []
+    offset_samples = 0
+    texts = model.frontend.text_normalize(task["text"], split=True)
+    for number, text in enumerate(texts, start=1):
+        for attempt in range(1, args.max_attempts + 1):
+            seed = segment_attempt_seed(
+                f'{task["segment_id"]}:{number}', text, attempt, args.seed_round,
+            )
+            seed = (seed + segment_seed) % (2 ** 32)
+            set_seed(seed)
+            parts = [
+                item["tts_speech"].cpu()
+                for item in model.inference_zero_shot(
+                    text, prompt_text, prompt_audio, zero_shot_spk_id=speaker_id,
+                    stream=False, speed=args.speed, text_frontend=False,
+                )
+            ]
+            if not parts:
+                raise RuntimeError(f"CosyVoice 第 {number} 个句块未返回音频")
+            wav = torch.cat(parts, dim=1)
+            verdict = verify(wav, model.sample_rate, text)
+            end_samples = offset_samples + wav.shape[1]
+            audit.append({
+                "chunk": number, "attempt": attempt, "seed": seed,
+                "start": round(offset_samples / model.sample_rate, 3),
+                "end": round(end_samples / model.sample_rate, 3),
+                "expected": text, **verdict,
+            })
+            if verdict["status"] == "passed":
+                chunks.append(wav)
+                offset_samples = end_samples
+                break
+            if verdict["status"] == "review" or attempt == args.max_attempts:
+                clip = output_path.with_name(f"{output_path.stem}.review.wav")
+                with atomic_wav(clip) as temporary:
+                    torchaudio.save(str(temporary), wav, model.sample_rate)
+                raise RuntimeError(
+                    f"粤语内容待复核 · 第 {number} 个句块，段内 {audit[-1]['start']:.2f}–"
+                    f"{audit[-1]['end']:.2f} 秒。原文「{text}」，"
+                    f"ASR「{verdict['transcript']}」。试听文件 {clip}"
+                )
+    return chunks
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--cosyvoice-root", required=True)
@@ -200,8 +251,14 @@ def main() -> int:
     parser.add_argument("--min-chars-per-second", type=float, default=2.8)
     parser.add_argument("--duration-slack-seconds", type=float, default=2.0)
     parser.add_argument("--duration-outlier-ratio", type=float, default=1.45)
+    parser.add_argument("--asr-python")
+    parser.add_argument("--asr-model-dir")
     args = parser.parse_args()
+    with ExitStack() as stack:
+        return run_batch(args, stack)
 
+
+def run_batch(args, stack) -> int:
     tasks = json.loads(Path(args.batch_file).resolve().read_text(encoding="utf-8"))
     result_file = Path(args.result_file).resolve()
     progress_file = Path(args.progress_file).resolve()
@@ -237,6 +294,9 @@ def main() -> int:
         prompt_audio = str(Path(args.voice).resolve())
         zero_shot_spk_id = "tubeaiflow_reference"
         model.add_zero_shot_spk(prompt_text, prompt_audio, zero_shot_spk_id)
+        verify = None
+        if args.asr_python:
+            verify = stack.enter_context(start_verifier(args.asr_python, args.asr_model_dir))
     except Exception as exc:
         results = initialization_failure_results(tasks, exc)
         write_json(result_file, results)
@@ -257,7 +317,10 @@ def main() -> int:
             progress_payload(total, segment_ids, results, task["segment_id"], index, "running"),
         )
         attempts = []
+        content_checks = []
         try:
+            if verify:
+                output_path.with_name(f"{output_path.stem}.review.wav").unlink(missing_ok=True)
             for attempt in range(1, args.max_attempts + 1):
                 seed = segment_attempt_seed(
                     task["segment_id"],
@@ -266,17 +329,20 @@ def main() -> int:
                     args.seed_round,
                 )
                 set_all_random_seed(seed)
-                chunks = [
-                    item["tts_speech"].cpu()
-                    for item in model.inference_zero_shot(
-                        task["text"],
-                        prompt_text,
-                        prompt_audio,
-                        zero_shot_spk_id=zero_shot_spk_id,
-                        stream=False,
-                        speed=args.speed,
+                content_checks = []
+                if verify:
+                    chunks = synthesize_verified_chunks(
+                        model, torch, torchaudio, verify, set_all_random_seed, task, output_path,
+                        prompt_text, prompt_audio, zero_shot_spk_id, args, content_checks, seed,
                     )
-                ]
+                else:
+                    chunks = [
+                        item["tts_speech"].cpu()
+                        for item in model.inference_zero_shot(
+                            task["text"], prompt_text, prompt_audio,
+                            zero_shot_spk_id=zero_shot_spk_id, stream=False, speed=args.speed,
+                        )
+                    ]
                 if not chunks:
                     raise RuntimeError("CosyVoice returned no audio")
                 wav = torch.cat(chunks, dim=1)
@@ -297,6 +363,7 @@ def main() -> int:
                         "duration": round(duration, 3),
                         "rejected": suspicious,
                         "reason": reason,
+                        **({"content_checks": content_checks} if verify else {}),
                     }
                 )
                 print(
@@ -322,6 +389,7 @@ def main() -> int:
                         "sha256": sha256_file(output_path),
                         "duration": round(duration, 3),
                         "attempts": attempts,
+                        **({"cantonese_verified": True} if verify else {}),
                     }
                 )
                 break
@@ -337,6 +405,7 @@ def main() -> int:
                     "success": False,
                     "error": str(exc),
                     "attempts": attempts,
+                    **({"content_checks": content_checks} if verify and content_checks else {}),
                 }
             )
         write_json(result_file, results)

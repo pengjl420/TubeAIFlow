@@ -19,7 +19,7 @@ from app.infrastructure.file_storage import ensure_inside_workspace
 from app.infrastructure.output_names import SHORT_ID_PATTERN, new_record_id, safe_file_stem, short_id
 from app.models.shot_book import BookShot, ShotBook
 from app.models.shot_image import (
-    ACTIVE_ASSET_STATUSES, ShotImageJob, ShotMediaBatch,
+    ACTIVE_ASSET_STATUSES, BATCH_RUNNING_STATUSES, ShotImageJob, ShotMediaBatch,
 )
 from app.services import shot_image_queue, shot_media_delivery
 
@@ -133,6 +133,7 @@ def _batch_for_request(session: Session, request_id: str) -> ShotMediaBatch | No
 
 @router.post(BATCHES, status_code=202)
 def create_media_batch(book_id: str, payload: MediaBatchRequest, session: Session = Depends(get_session)):
+    session.connection().exec_driver_sql("BEGIN IMMEDIATE")
     request_id = payload.request_id.hex
     existing = _batch_for_request(session, request_id)
     if existing is not None:
@@ -155,17 +156,12 @@ def create_media_batch(book_id: str, payload: MediaBatchRequest, session: Sessio
     batch = ShotMediaBatch(id=new_record_id(session, ShotMediaBatch), book_id=book_id, port=connection.port,
                            request_id=request_id, archive_name=book_archive_name(book),
                            workspace=str(get_settings().workspace_dir.resolve()), created_at=time.time(),
-                           narration_id=payload.narration_id)
+                           narration_id=payload.narration_id, status="queued")
     items = [{"shot_id": shot.shot_id, "start_ms": shot.start_ms, "end_ms": shot.end_ms} for shot in shots]
     _validate_batch_timing(session, batch, items)
     try:
         session.add(batch)
         session.flush()
-        if session.exec(select(ShotImageJob.id).where(
-            ShotImageJob.status.in_((*ACTIVE_ASSET_STATUSES, "waiting_references")),
-            (ShotImageJob.port == batch.port) | (ShotImageJob.book_id == book_id),
-        )).first():
-            raise HTTPException(409, "请先完成或处理此视频和云端连接上的现有生成任务。")
         for shot, item in zip(shots, items, strict=True):
             image_payload = payload.model_copy(update={
                 "port": connection.port, "generate_video": True, "request_id": uuid4(),
@@ -183,7 +179,7 @@ def create_media_batch(book_id: str, payload: MediaBatchRequest, session: Sessio
         existing = _batch_for_request(session, request_id)
         if existing is not None:
             return {"success": True, "data": _batch_summary(_require_batch(session, book_id, existing.id))}
-        raise HTTPException(409, "此视频或云端连接已有批量任务。") from exc
+        raise HTTPException(409, "无法保存批量任务，请刷新后重试。") from exc
     except HTTPException:
         session.rollback()
         raise
@@ -223,7 +219,7 @@ def get_media_batch(book_id: str, batch_id: str, session: Session = Depends(get_
 def pause_media_batch(book_id: str, batch_id: str, session: Session = Depends(get_session)):
     batch = _require_batch(session, book_id, batch_id)
     result = session.exec(update(ShotMediaBatch).where(
-        ShotMediaBatch.id == batch.id, ShotMediaBatch.status.in_(("images", "videos", "merge_pending")),
+        ShotMediaBatch.id == batch.id, ShotMediaBatch.status.in_(("queued", "images", "videos", "merge_pending")),
     ).values(paused=True))
     if not result.rowcount:
         session.rollback()
@@ -239,7 +235,7 @@ def resume_media_batch(book_id: str, batch_id: str, session: Session = Depends(g
         batch = _require_batch(session, book_id, batch_id)
         if batch.status == "failed":
             _restore_failed_batch(session, batch)
-        elif batch.status not in ("images", "videos", "merge_pending"):
+        elif batch.status not in ("queued", "images", "videos", "merge_pending"):
             raise HTTPException(409, "当前阶段无法继续。")
         if batch.status in ("images", "videos"):
             for waiting, ready in (("waiting_remote", "remote"), ("waiting_download", "downloading")):
@@ -266,7 +262,10 @@ def _restore_failed_batch(session: Session, batch: ShotMediaBatch) -> None:
     required_keys = ("image_id", "video_id") if videos_exist else ("image_id",)
     if not items or any(item.get(key) not in jobs for item in items for key in required_keys):
         raise HTTPException(409, "原批次的镜头任务已缺失，无法继续。")
-    if session.exec(select(ShotImageJob.id).where(
+    if session.exec(select(ShotMediaBatch.id).where(
+        ShotMediaBatch.status.in_(BATCH_RUNNING_STATUSES),
+        (ShotMediaBatch.port == batch.port) | (ShotMediaBatch.book_id == batch.book_id),
+    )).first() or session.exec(select(ShotImageJob.id).where(
         ShotImageJob.batch_id.is_distinct_from(batch.id),
         ShotImageJob.status.in_((*ACTIVE_ASSET_STATUSES, "waiting_references")),
         (ShotImageJob.port == batch.port) | (ShotImageJob.book_id == batch.book_id),

@@ -23,7 +23,9 @@ from app.infrastructure.file_storage import ensure_inside_workspace
 from app.infrastructure.output_names import safe_file_stem
 from app.infrastructure.ffmpeg import probe_media
 from app.integrations import comfy_ltx23, comfyui, ssh_tunnel
-from app.models.shot_image import ACTIVE_ASSET_STATUSES, ShotImageConnection, ShotImageJob, ShotMediaBatch
+from app.models.shot_image import (
+    ACTIVE_ASSET_STATUSES, BATCH_RUNNING_STATUSES, ShotImageConnection, ShotImageJob, ShotMediaBatch,
+)
 from app.services.shot_output_paths import book_archive_path
 from app.services.shot_references import reference_path, store_reference
 from app.shared.time import utc_now_iso
@@ -513,8 +515,39 @@ def _fail_batch(session: Session, batch: ShotMediaBatch, label: str, error: str)
     ).values(status="batch_skipped", finished_at=batch.finished_at, error="批量任务已停止。"))
 
 
+def _start_queued_batches(session: Session) -> None:
+    queued = session.exec(select(ShotMediaBatch).where(ShotMediaBatch.status == "queued")
+                          .order_by(ShotMediaBatch.created_at, ShotMediaBatch.id)).all()
+    if not queued:
+        return
+    busy = session.exec(select(ShotMediaBatch.port, ShotMediaBatch.book_id).where(
+        ShotMediaBatch.status.in_(BATCH_RUNNING_STATUSES),
+    )).all()
+    busy += session.exec(select(ShotImageJob.port, ShotImageJob.book_id).where(
+        ShotImageJob.status.in_((*ACTIVE_ASSET_STATUSES, "waiting_references")),
+    ).distinct()).all()
+    ports = {port for port, _ in busy}
+    books = {book for _, book in busy}
+    for batch in queued:
+        can_start = not batch.paused and batch.port not in ports and batch.book_id not in books
+        # Keep the head of each book and connection queue in submission order.
+        ports.add(batch.port)
+        books.add(batch.book_id)
+        if not can_start:
+            continue
+        jobs = session.exec(select(ShotImageJob).where(
+            ShotImageJob.batch_id == batch.id, ShotImageJob.status == "queued",
+        ))
+        for job in jobs:
+            has_dependencies = any(ref.get("dependency_id") for ref in json.loads(job.references_json))
+            job.status = "waiting_references" if has_dependencies else "pending"
+        batch.status = "images"
+    session.flush()
+
+
 def _advance_batches(session: Session) -> tuple[set[int], set[str]]:
     session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+    _start_queued_batches(session)
     reserved_ports, runnable_ids = set(), set()
     batches = session.exec(select(ShotMediaBatch).where(ShotMediaBatch.status.in_(("images", "videos")))).all()
     for batch in batches:

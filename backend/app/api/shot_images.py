@@ -18,7 +18,7 @@ from app.infrastructure import credential_store
 from app.infrastructure.output_names import new_record_id
 from app.models.shot_book import BookAsset, BookAssetImage, BookShot, ShotBook, ShotFields
 from app.models.shot_image import (
-    ACTIVE_ASSET_STATUSES, ShotImageConnection, ShotImageJob, ShotMediaBatch,
+    ACTIVE_ASSET_STATUSES, BATCH_RUNNING_STATUSES, ShotImageConnection, ShotImageJob, ShotMediaBatch,
 )
 from app.services import shot_image_queue
 from app.services.shot_output_paths import book_archive_name
@@ -134,6 +134,12 @@ def _existing_request(session: Session, request_id: str, book_id: str, shot_id: 
 
 def _queue_reference(session: Session, book: ShotBook, asset: BookAsset, payload: ImageRequest, workspace: str,
                      batch_id: str | None = None) -> str:
+    if batch_id is not None:
+        existing = session.exec(select(ShotImageJob.id).where(
+            ShotImageJob.batch_id == batch_id, ShotImageJob.asset_id == asset.asset_id,
+        )).first()
+        if existing:
+            return existing
     job_id = new_record_id(session, ShotImageJob)
     prompt = asset.reference_prompt.strip() or (
         f"Create a clear reference image focused on {asset.display_name}. "
@@ -143,11 +149,15 @@ def _queue_reference(session: Session, book: ShotBook, asset: BookAsset, payload
         payload, book,
         ShotFields(visual_description=asset.display_name, image_prompt=prompt), job_id, [], vary_seed=True,
     )
-    session.exec(insert(ShotImageJob).values(**ShotImageJob(
+    statement = insert(ShotImageJob).values(**ShotImageJob(
         id=job_id, book_id=book.id, asset_id=asset.asset_id, port=payload.port, request_id=str(uuid4()),
         workspace=workspace, archive_name=book_archive_name(book), workflow_json=workflow, output_node=output, workflow_sha256=template_hash,
-        batch_id=batch_id,
-    ).model_dump()).on_conflict_do_nothing())
+        batch_id=batch_id, status="queued" if batch_id else "pending",
+    ).model_dump())
+    if batch_id is not None:
+        session.exec(statement)
+        return job_id
+    session.exec(statement.on_conflict_do_nothing())
     return session.exec(select(ShotImageJob.id).where(
         ShotImageJob.book_id == book.id, ShotImageJob.asset_id == asset.asset_id,
         ShotImageJob.status.in_(ACTIVE_ASSET_STATUSES),
@@ -160,11 +170,11 @@ def _reserve_generation(session: Session, book_id: str, port: int) -> None:
         port=ShotImageConnection.port,
     ))
     batch = session.exec(select(ShotMediaBatch.id).where(
-        ShotMediaBatch.status.in_(("images", "videos")),
+        ShotMediaBatch.status.in_(("queued", *BATCH_RUNNING_STATUSES)),
         (ShotMediaBatch.book_id == book_id) | (ShotMediaBatch.port == port),
     )).first()
     if batch:
-        raise HTTPException(409, "此视频或云端连接正在执行批量生成。")
+        raise HTTPException(409, "此视频或云端连接有排队中或进行中的批量任务。")
 
 
 def _shot_references(session: Session, shot: BookShot, payload: ImageRequest):
@@ -247,7 +257,7 @@ def enqueue(book_id: str, scope: Scope, subject_id: str, payload: ImageRequest, 
     job = ShotImageJob(id=job_id, book_id=book_id, shot_id=shot_id, asset_id=asset_id, port=payload.port,
                        request_id=request_id, workflow_json=workflow, output_node=output,
                        workflow_sha256=template_hash, workspace=workspace, archive_name=book_archive_name(book), video_json=followup,
-                       batch_id=batch.id if batch else None)
+                       batch_id=batch.id if batch else None, status="queued" if batch else "pending")
     try:
         session.add(job)
         session.flush()
@@ -262,7 +272,7 @@ def enqueue(book_id: str, scope: Scope, subject_id: str, payload: ImageRequest, 
                                                                job.batch_id)
         for image in enable_images:
             image.approved = True
-        if any("dependency_id" in reference for reference in references):
+        if batch is None and any("dependency_id" in reference for reference in references):
             job.status = "waiting_references"
         job.references_json = json.dumps(references, ensure_ascii=False)
         if batch is None:

@@ -28,7 +28,7 @@ const refreshError = ref('')
 const busy = ref(false)
 const ready = ref(false)
 const labels: Record<string, string> = {
-  waiting_references: '正在准备参考图', pending: '本地排队', submitting: '正在提交',
+  waiting_references: '正在准备参考图', queued: '批次排队中', pending: '本地排队', submitting: '正在提交',
   remote: '等待云端结果', downloading: '正在归档',
   succeeded: '已归档', failed: '失败', waiting_remote: '等待恢复查询', waiting_download: '等待恢复下载',
   submission_unknown: '提交状态未知', closed: '已人工结束', batch_skipped: '批量已停止',

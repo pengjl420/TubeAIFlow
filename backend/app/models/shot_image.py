@@ -8,6 +8,7 @@ ACTIVE_ASSET_STATUSES = (
     "pending", "submitting", "remote", "downloading",
     "waiting_remote", "waiting_download", "submission_unknown",
 )
+BATCH_RUNNING_STATUSES = ("images", "videos", "merge_pending", "merging")
 
 
 class ShotImageConnection(SQLModel, table=True):

@@ -48,7 +48,7 @@ export function useShotMediaBatches({ book, batchMode, dirty, assetBusy, deletin
   const batchResult = ref('')
   const activeBatch = computed(() => batchHistory.value.find(item =>
     ['images', 'videos', 'merge_pending', 'merging'].includes(item.status)))
-  const canPauseBatch = computed(() => ['images', 'videos', 'merge_pending'].includes(batchDetails.value?.status || ''))
+  const canPauseBatch = computed(() => ['queued', 'images', 'videos', 'merge_pending'].includes(batchDetails.value?.status || ''))
   const batchCount = computed(() => batchScope.value === 'all' ? book.value?.shots.length || 0 : batchShots.value.length)
   const canAddBatchNarration = computed(() => batchCount.value > 0 && batchCount.value === book.value?.shots.length)
   const canAddMergeNarration = computed(() => !!batchDetails.value?.items.length &&
@@ -61,7 +61,7 @@ export function useShotMediaBatches({ book, batchMode, dirty, assetBusy, deletin
   const batchLabels: Record<string, string> = {
     images: '生成图片', videos: '生成视频', merge_pending: '等待合并', merging: '正在合并',
     succeeded: '已完成', failed: '失败', merge_failed: '合并失败', batch_skipped: '已停止', cancelled: '已终止',
-    pending: '排队中', waiting_references: '准备参考图', submitting: '提交中', remote: '云端生成中',
+    queued: '排队中', pending: '排队中', waiting_references: '准备参考图', submitting: '提交中', remote: '云端生成中',
     downloading: '归档中', waiting_remote: '等待恢复查询', waiting_download: '等待恢复下载',
     submission_unknown: '提交状态未知', closed: '已人工结束',
   }
@@ -99,9 +99,6 @@ export function useShotMediaBatches({ book, batchMode, dirty, assetBusy, deletin
   })
 
   const batchBlock = computed(() => {
-    if (activeBatch.value) return activeBatch.value.paused
-      ? '已有暂停的批次，可在生成记录中继续。'
-      : '已有批次正在运行，请在生成记录中查看进度。'
     if (dirty.value) return '请先回到镜头工作台保存修改。'
     if (batchConfigLoading.value) return '正在读取云端生成配置…'
     if (batchConfigError.value) return '无法读取云端生成配置。'

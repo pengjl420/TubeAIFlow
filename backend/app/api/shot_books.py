@@ -145,7 +145,7 @@ def _delete_book_content(session: Session, book_id: str, shot_id: str | None = N
             raise HTTPException(409, f"镜头 {reused_by} 正在复用此镜头，请先删除复用镜头。")
     batches = session.exec(select(ShotMediaBatch).where(
         ShotMediaBatch.book_id == book_id,
-        ShotMediaBatch.status.in_(("images", "videos", "merge_pending", "merging", "merge_failed")),
+        ShotMediaBatch.status.in_(("queued", "images", "videos", "merge_pending", "merging", "merge_failed")),
     )).all()
     if shot_id is not None:
         batches = [batch for batch in batches if any(item["shot_id"] == shot_id for item in json.loads(batch.items_json))]
@@ -173,7 +173,7 @@ def _delete_book_content(session: Session, book_id: str, shot_id: str | None = N
         ))
         session.exec(update(ShotImageJob).where(
             ShotImageJob.batch_id.in_(batch_ids),
-            ShotImageJob.status.in_((*ACTIVE_ASSET_STATUSES, "waiting_references")),
+            ShotImageJob.status.in_((*ACTIVE_ASSET_STATUSES, "waiting_references", "queued")),
         ).values(status="closed", finished_at=now, error="用户终止了批量生成。"))
 
     for model in (ShotImageJob, BookShotAsset, BookShotCue, BookIssue):

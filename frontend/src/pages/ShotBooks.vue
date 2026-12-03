@@ -613,6 +613,7 @@ async function remove(shotId?: string) {
           <component :is="tab.icon" :size="16" aria-hidden="true" /> {{ tab.label }}
           <small v-if="tab.id === 'assets'">{{ availableCount }}/{{ assets.length }}</small>
           <small v-else-if="tab.id === 'batch' && activeBatch">{{ activeBatch.paused ? '已暂停' : '运行中' }}</small>
+          <small v-else-if="tab.id === 'batch' && batchHistory.some(run => run.status === 'queued')">有待执行批次</small>
           <small v-else-if="tab.id === 'issues'">{{ book.issues.length }}</small>
         </button>
       </div>
@@ -780,14 +781,17 @@ async function remove(shotId?: string) {
             </div>
             <button v-if="canPauseBatch" type="button" :disabled="batchBusy || deleting"
               @click="changeBatch(batchDetails.paused ? 'resume' : 'pause')">
-              {{ batchDetails.paused ? '继续生成' : '暂停生成' }}
+              {{ batchDetails.status === 'queued' ? (batchDetails.paused ? '恢复排队' : '暂停排队') : (batchDetails.paused ? '继续生成' : '暂停生成') }}
             </button>
             <button v-if="batchDetails.status === 'failed' || (canPauseBatch && !batchDetails.paused && batchDetails.has_recoverable_jobs)"
               type="button" :disabled="batchBusy || deleting" @click="changeBatch('resume')">
               {{ batchDetails.status === 'failed' ? '重试并继续' : '恢复查询和下载' }}
             </button>
             <p v-if="batchDetails.status === 'failed'" class="notice">继续原批次时保留已归档的图片和视频，从未完成的任务接着生成。</p>
-            <p v-if="batchDetails.paused" class="notice">已开始提交或在云端运行的任务会继续处理并归档，剩余任务将在继续后执行。</p>
+            <p v-if="batchDetails.status === 'queued'" class="notice">
+              {{ batchDetails.paused ? '已暂停，恢复排队后保留原顺序。' : '同一文档或云端连接上的前序任务结束后自动开始。' }}
+            </p>
+            <p v-else-if="batchDetails.paused" class="notice">已开始提交或在云端运行的任务会继续处理并归档，剩余任务将在继续后执行。</p>
             <p v-if="batchDetails.error" role="alert">{{ batchDetails.error }}</p>
             <div v-if="['succeeded', 'merge_failed'].includes(batchDetails.status)" :key="batchDetails.id" class="batch-delivery">
               <div class="heading delivery-heading">
@@ -904,7 +908,7 @@ async function remove(shotId?: string) {
           <button type="button" :disabled="batchBusy" @click="closeBatchDrawer">取消</button>
           <button form="create-shot-batch" type="submit" class="shot-primary"
             :disabled="batchBusy || assetBusy || deleting || !batchHasLoaded || !!batchRefreshError || !!batchBlock">
-            {{ batchBusy ? '正在提交…' : `开始生成 ${batchCount} 镜` }}
+            {{ batchBusy ? '正在提交…' : `提交 ${batchCount} 镜到队列` }}
           </button>
         </footer>
       </dialog>

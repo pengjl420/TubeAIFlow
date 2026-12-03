@@ -1300,6 +1300,26 @@ def test_media_batch_waits_for_every_image_and_preserves_order_through_merge(set
     assert api.get(batch_url).json()["data"]["paused"] is True
     assert not process(engine)
     assert api.post(JOBS, json={**request, "request_id": str(uuid4())}).status_code == 409
+    queued_request = {"request_id": str(uuid4()), "shot_ids": ["s1"]}
+    queued_response = api.post(url, json=queued_request)
+    assert queued_response.status_code == 202, queued_response.text
+    queued = queued_response.json()["data"]
+    assert queued["status"] == "queued"
+    assert api.post(url, json=queued_request).json()["data"]["id"] == queued["id"]
+    queued_url = f"{url}/{queued['id']}"
+    assert api.post(f"{queued_url}/pause").json()["data"]["paused"] is True
+    assert api.post(f"{queued_url}/resume").json()["data"]["status"] == "queued"
+    with Session(engine) as session:
+        session.add(ShotBook(**session.get(ShotBook, "book").model_dump(exclude={"id"}),
+                             id="next-book"))
+        session.add(BookShot(**session.get(BookShot, ("book", "s1")).model_dump(exclude={"book_id"}),
+                             book_id="next-book"))
+        session.commit()
+    next_url = url.replace("/book/", "/next-book/")
+    next_response = api.post(next_url, json={"request_id": str(uuid4())})
+    assert next_response.status_code == 202, next_response.text
+    next_id = next_response.json()["data"]["id"]
+    assert not process(engine)
     assert api.post(f"{batch_url}/resume").json()["data"]["paused"] is False
 
     assert process(engine)
@@ -1322,6 +1342,7 @@ def test_media_batch_waits_for_every_image_and_preserves_order_through_merge(set
         process(engine)
     assert calls == [("ref", "reference"), ("s2", "image"), ("s1", "image"), ("s2", "video"), ("s1", "video")]
     assert api.post(f"{batch_url}/pause").json()["data"]["status"] == "merge_pending"
+    assert api.get(queued_url).json()["data"]["items"][0]["image"]["status"] == "queued"
     with Session(engine) as session:
         assert not delivery._process_merge(session)
     assert api.post(f"{batch_url}/resume").status_code == 200
@@ -1364,6 +1385,13 @@ def test_media_batch_waits_for_every_image_and_preserves_order_through_merge(set
     with Session(engine) as session:
         assert delivery._process_merge(session)
     assert api.get(f"{batch_url}/video").content == b"merged mp4"
+    assert api.post(f"{queued_url}/pause").json()["data"]["paused"] is True
+    assert not process(engine)
+    assert api.get(f"{next_url}/{next_id}").json()["data"]["status"] == "queued"
+    assert api.post(f"{queued_url}/resume").status_code == 200
+    assert process(engine)
+    assert api.get(queued_url).json()["data"]["status"] == "images"
+    assert api.get(f"{next_url}/{next_id}").json()["data"]["status"] == "queued"
 
 
 def test_merge_timing_quantizes_boundaries_and_rejects_discontinuous_narration():

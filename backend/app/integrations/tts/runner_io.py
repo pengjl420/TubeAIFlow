@@ -7,6 +7,19 @@ from contextlib import contextmanager
 from pathlib import Path
 
 
+def report_device(path: str, selected_device, require_gpu: bool) -> None:
+    import torch
+
+    device = torch.device(selected_device)
+    if require_gpu and device.type != "cuda":
+        raise RuntimeError("TTS model selected a non-CUDA device")
+    label = str(device)
+    if device.type == "cuda":
+        index = device.index if device.index is not None else torch.cuda.current_device()
+        label = f"cuda:{index} · {torch.cuda.get_device_name(index)}"
+    write_json(Path(path), label)
+
+
 def sha256_file(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as stream:

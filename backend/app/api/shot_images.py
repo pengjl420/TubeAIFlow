@@ -10,6 +10,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import update
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import aliased
 from sqlmodel import Session, select
 
 from app.config import get_settings
@@ -18,7 +19,8 @@ from app.infrastructure import credential_store
 from app.infrastructure.output_names import new_record_id
 from app.models.shot_book import BookAsset, BookAssetImage, BookShot, ShotBook, ShotFields
 from app.models.shot_image import (
-    ACTIVE_ASSET_STATUSES, BATCH_RUNNING_STATUSES, ShotImageConnection, ShotImageJob, ShotMediaBatch,
+    ACTIVE_ASSET_STATUSES, BATCH_GPU_STATUSES, BATCH_MERGE_STATUSES, ShotImageConnection, ShotImageJob,
+    ShotMediaBatch,
 )
 from app.services import shot_image_queue
 from app.services.shot_output_paths import book_archive_name
@@ -169,9 +171,15 @@ def _reserve_generation(session: Session, book_id: str, port: int) -> None:
     session.exec(update(ShotImageConnection).where(ShotImageConnection.port == port).values(
         port=ShotImageConnection.port,
     ))
+    merging = aliased(ShotMediaBatch)
+    waiting_for_merge = select(merging.id).where(
+        merging.book_id == ShotMediaBatch.book_id, merging.status.in_(BATCH_MERGE_STATUSES),
+    ).exists()
     batch = session.exec(select(ShotMediaBatch.id).where(
-        ShotMediaBatch.status.in_(("queued", *BATCH_RUNNING_STATUSES)),
-        (ShotMediaBatch.book_id == book_id) | (ShotMediaBatch.port == port),
+        (ShotMediaBatch.status.in_(BATCH_GPU_STATUSES)
+         & ((ShotMediaBatch.book_id == book_id) | (ShotMediaBatch.port == port)))
+        | ((ShotMediaBatch.status == "queued")
+           & ((ShotMediaBatch.book_id == book_id) | ((ShotMediaBatch.port == port) & ~waiting_for_merge))),
     )).first()
     if batch:
         raise HTTPException(409, "此视频或云端连接有排队中或进行中的批量任务。")

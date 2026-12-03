@@ -6,6 +6,8 @@ from app.models.shot_book import ShotBook
 
 
 def book_archive_name(book: ShotBook) -> str:
+    if book.archive_name:
+        return book.archive_name
     title = safe_file_stem(without_video_extension(book.project_title.strip()), "分镜计划")
     return f"{title}__{book.id[:10]}"
 

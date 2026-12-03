@@ -116,6 +116,37 @@ def audio_duration(path: Path) -> float:
         return ffmpeg.probe_duration(path)
 
 
+def _append_srt_blocks(blocks, cues, offset, duration, previous_end, index):
+    segment_end = round((offset + duration) * 1000)
+    for start, end, content in cues:
+        if not math.isfinite(start) or not math.isfinite(end):
+            raise ValueError(f"第 {index} 段返回了无效的对齐时间")
+        start_ms = min(segment_end - 1, max(previous_end, round((offset + start) * 1000)))
+        if start_ms < previous_end:
+            raise ValueError(f"第 {index} 段无法生成互不重叠的字幕，请核对音频与原文")
+        end_ms = min(segment_end, max(start_ms + 1, round((offset + end) * 1000)))
+        blocks.append(
+            f"{len(blocks) + 1}\n"
+            f"{seconds_to_srt_time(start_ms / 1000)} --> {seconds_to_srt_time(end_ms / 1000)}\n"
+            f"{content}"
+        )
+        previous_end = end_ms
+    return previous_end
+
+
+def spoken_alignment_text(text: str) -> str:
+    return " ".join(_subtitle_chunks(text, "spoken"))
+
+
+def srt_from_spoken_alignment(text: str, items, duration: float) -> str:
+    chunks = _subtitle_chunks(text, "spoken")
+    if not chunks or not math.isfinite(duration) or round(duration * 1000) < 1:
+        raise ValueError("没有生成可用的字幕，请核对音频和原文")
+    blocks: list[str] = []
+    _append_srt_blocks(blocks, _cue_groups(chunks, items, "spoken"), 0, duration, 0, 1)
+    return "\n\n".join(blocks) + "\n"
+
+
 def generate_srt(sources: Iterable[tuple[Path, str]], mode: SubtitleMode, language: str) -> str:
     blocks = []
     offset = 0.0
@@ -136,20 +167,9 @@ def generate_srt(sources: Iterable[tuple[Path, str]], mode: SubtitleMode, langua
             # Keep punctuation-separated clauses distinct even when the source has no spaces.
             alignment_text = text if mode == "original" else " ".join(chunks)
             items = aligner.align(audio=str(path), text=alignment_text, language=language)[0].items
-            segment_end = round((offset + duration) * 1000)
-            for start, end, content in _cue_groups(chunks, items, mode):
-                if not math.isfinite(start) or not math.isfinite(end):
-                    raise ValueError(f"第 {index} 段返回了无效的对齐时间")
-                start_ms = min(segment_end - 1, max(previous_end, round((offset + start) * 1000)))
-                if start_ms < previous_end:
-                    raise ValueError(f"第 {index} 段无法生成互不重叠的字幕，请核对音频与原文")
-                end_ms = min(segment_end, max(start_ms + 1, round((offset + end) * 1000)))
-                blocks.append(
-                    f"{len(blocks) + 1}\n"
-                    f"{seconds_to_srt_time(start_ms / 1000)} --> {seconds_to_srt_time(end_ms / 1000)}\n"
-                    f"{content}"
-                )
-                previous_end = end_ms
+            previous_end = _append_srt_blocks(
+                blocks, _cue_groups(chunks, items, mode), offset, duration, previous_end, index,
+            )
             offset += duration
     if not blocks:
         raise ValueError("没有生成可用的字幕，请核对音频和原文")

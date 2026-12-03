@@ -1,11 +1,12 @@
 import json
 import time
 from pathlib import Path
+from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, UploadFile
 from fastapi.responses import FileResponse
 from PIL import Image
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StringConstraints
 from sqlalchemy import delete, update
 from sqlalchemy.dialects.sqlite import insert
 from sqlmodel import Session, select
@@ -28,6 +29,10 @@ from app.services.shot_book_import import MAX_FILE_SIZE, parse_shot_book
 
 
 router = APIRouter(prefix="/shot-books", tags=["shot-books"])
+
+
+class BookRename(BaseModel):
+    project_title: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 
 
 def _read(file: UploadFile):
@@ -121,6 +126,16 @@ def get_book(book_id: str, session: Session = Depends(get_session)):
         "shots": session.exec(select(BookShot).where(BookShot.book_id == book_id).order_by(BookShot.shot_order)).all(),
         "issues": [{**issue.model_dump(), "is_cue": cue_id is not None} for issue, cue_id in issues],
     }}
+
+
+@router.patch("/{book_id}")
+def rename_book(book_id: str, payload: BookRename, session: Session = Depends(get_session)):
+    session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+    book = _require(session, book_id)
+    book.archive_name = book_archive_name(book)
+    book.project_title = payload.project_title
+    session.commit()
+    return {"success": True, "data": book}
 
 
 @router.delete("/{book_id}")

@@ -184,7 +184,7 @@ def _process_merge(session: Session) -> bool:
     batch_id = batch.id
     process_id = merge_process_id(batch_id)
     batch.status = "merging"
-    batch.merge_started_at = batch.merge_started_at or time.time()
+    batch.merge_started_at = time.time()
     process_runner.begin(process_id, "shot_media_merge")
     try:
         items = batch_timing(session, batch.book_id, json.loads(batch.items_json))
@@ -200,6 +200,7 @@ def _process_merge(session: Session) -> bool:
             if job is None or job.status != "succeeded":
                 raise ValueError(f"镜头 {item['shot_id']} 的归档视频记录缺失。")
             paths.append(image_path(job, "01.mp4"))
+        session.rollback()  # Release any read transaction before starting local FFmpeg.
         duration = _merge_clips(paths, output, process_id, items=items, narration=narration)
         status, error = "succeeded", ""
     except process_runner.TaskCancelledError:

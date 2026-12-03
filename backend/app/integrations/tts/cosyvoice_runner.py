@@ -12,10 +12,10 @@ from pathlib import Path
 
 try:
     from .cantonese_qc import start_verifier
-    from .runner_io import atomic_wav, sha256_file, write_json
+    from .runner_io import atomic_wav, report_device, sha256_file, write_json
 except ImportError:
     from cantonese_qc import start_verifier
-    from runner_io import atomic_wav, sha256_file, write_json
+    from runner_io import atomic_wav, report_device, sha256_file, write_json
 
 
 def progress_payload(
@@ -253,6 +253,8 @@ def main() -> int:
     parser.add_argument("--duration-outlier-ratio", type=float, default=1.45)
     parser.add_argument("--asr-python")
     parser.add_argument("--asr-model-dir")
+    parser.add_argument("--device-report")
+    parser.add_argument("--require-gpu", action="store_true")
     args = parser.parse_args()
     with ExitStack() as stack:
         return run_batch(args, stack)
@@ -288,6 +290,8 @@ def run_batch(args, stack) -> int:
 
         validate_runtime(torch, onnxruntime)
         model = AutoModel(model_dir=str(model_dir), fp16=args.fp16)
+        if args.device_report:
+            report_device(args.device_report, model.model.device, args.require_gpu)
         prompt_text = cosyvoice_prompt_text(
             model_dir, args.reference_text.strip(), args.instruction
         )

@@ -12,7 +12,7 @@ import app.models  # noqa: F401
 from app.config import DATABASE_PATH
 
 
-LATEST_SCHEMA_VERSION = 50
+LATEST_SCHEMA_VERSION = 52
 
 
 DATABASE_PATH.parent.mkdir(parents=True, exist_ok=True)
@@ -782,6 +782,8 @@ def _apply_migrations(*, target_version: int = LATEST_SCHEMA_VERSION, backup: bo
     migrations[48] = []
     migrations[49] = []
     migrations[50] = []
+    migrations[51] = []
+    migrations[52] = []
     with engine.begin() as connection:
         # Explicit BEGIN keeps DDL and the version marker in the same transaction.
         connection.exec_driver_sql("BEGIN IMMEDIATE")
@@ -869,6 +871,13 @@ def _apply_migrations(*, target_version: int = LATEST_SCHEMA_VERSION, backup: bo
                 connection.exec_driver_sql(
                     "ALTER TABLE shot_image_jobs ADD COLUMN remote_cancel_requested BOOLEAN NOT NULL DEFAULT 0"
                 )
+            if version == 52:
+                for table, column, definition in (
+                    ("shot_books", "archive_name", "VARCHAR NOT NULL DEFAULT ''"),
+                    ("shot_image_jobs", "remote_elapsed_ms", "INTEGER"),
+                ):
+                    if column not in {item["name"] for item in inspect(connection).get_columns(table)}:
+                        connection.exec_driver_sql(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
             connection.exec_driver_sql(
                 "INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)",
                 (version, utc_now_iso()),

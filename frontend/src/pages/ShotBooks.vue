@@ -10,7 +10,7 @@ import { ApiError } from '../api/client'
 import { confirmAction } from '../services/feedback'
 import {
   deleteBook, deleteShot, getBook, getShot, listBookAssets, listBooks,
-  mediaBatchVideoUrl, referenceImageUrl,
+  mediaBatchVideoUrl, referenceImageUrl, renameBook,
   saveShot, selectGeneratedReference, setReferenceRequirement, uploadReference, type AssetWithDependencies, type BookAsset,
   type BookDetails, type Reference, type ShotBook,
   type ShotDetails, type ShotFields,
@@ -30,6 +30,11 @@ const router = useRouter()
 const books = ref<ShotBook[]>([])
 const book = ref<BookDetails>()
 const bookQuery = ref('')
+const renameDialog = ref<HTMLDialogElement>()
+const renameInput = ref<HTMLInputElement>()
+const renameTitle = ref('')
+const renameError = ref('')
+const renaming = ref(false)
 const importOpen = ref(false)
 const pageHeading = ref<HTMLElement>()
 const workspaceHeading = ref<HTMLElement>()
@@ -505,6 +510,37 @@ async function save() {
   }
 }
 
+async function openRename() {
+  if (!book.value || renaming.value) return
+  renameTitle.value = book.value.book.project_title
+  renameError.value = ''
+  renameDialog.value?.showModal()
+  await nextTick()
+  renameInput.value?.select()
+}
+
+function closeRename() {
+  if (!renaming.value) renameDialog.value?.close()
+}
+
+async function saveBookName() {
+  const id = book.value?.book.id
+  const title = renameTitle.value.trim()
+  if (!id || !title || renaming.value) return
+  renaming.value = true
+  renameError.value = ''
+  try {
+    const updated = await renameBook(id, title)
+    books.value = books.value.map(item => item.id === id ? updated : item)
+    if (book.value?.book.id === id) book.value.book = updated
+    renameDialog.value?.close()
+  } catch (reason) {
+    renameError.value = (reason as Error).message
+  } finally {
+    renaming.value = false
+  }
+}
+
 async function remove(shotId?: string) {
   const current = book.value
   if (!current || deleteBlocked.value) return
@@ -601,6 +637,7 @@ async function remove(shotId?: string) {
       <button v-if="!bookId" type="button" class="shot-primary" aria-haspopup="dialog" @click="importOpen = true">
         <Plus :size="17" /> 导入分镜
       </button>
+      <button v-if="book" type="button" aria-haspopup="dialog" :disabled="deleting" @click="openRename">重命名</button>
       <details v-if="book" :key="book.book.id" class="document-actions">
         <summary class="action-trigger" aria-label="文档操作" title="文档操作"><MoreHorizontal :size="19" /></summary>
         <button type="button" class="shot-danger" :disabled="deleteBlocked" @click="remove()">删除分镜文档</button>
@@ -624,6 +661,20 @@ async function remove(shotId?: string) {
     <button v-if="error && !book && !loading" @click="refresh">重新读取</button>
     <ShotBookLibrary v-if="!bookId" v-model="bookQuery" :books="books" :loading="loading" :has-error="!!error" />
     <ShotBookImportDrawer v-if="importOpen && !bookId" @close="closeImport" @imported="openImportedBook" />
+    <dialog ref="renameDialog" class="rename-dialog" aria-labelledby="rename-book-title" @cancel.prevent="closeRename">
+      <form @submit.prevent="saveBookName">
+        <h2 id="rename-book-title">修改分镜文档名称</h2>
+        <label for="rename-book-input">文档名称</label>
+        <input id="rename-book-input" ref="renameInput" v-model="renameTitle" required autofocus :disabled="renaming">
+        <p v-if="renameError" class="shot-error" role="alert">{{ renameError }}</p>
+        <div class="rename-actions">
+          <button type="button" :disabled="renaming" @click="closeRename">取消</button>
+          <button type="submit" class="shot-primary" :disabled="renaming || !renameTitle.trim()">
+            {{ renaming ? '保存中…' : '保存' }}
+          </button>
+        </div>
+      </form>
+    </dialog>
 
     <section v-if="book && view === 'assets'" id="workspace-panel-assets" role="tabpanel" tabindex="0" aria-labelledby="workspace-tab-assets">
       <header class="section-heading">
@@ -764,9 +815,11 @@ async function remove(shotId?: string) {
                 <h3>{{ new Date(batchDetails.created_at * 1000).toLocaleString('zh-CN') }}</h3>
                 <small>{{ batchDetails.items.length }} 镜 · <span role="status">{{ batchStatus(batchDetails) }}</span></small>
               </div>
-              <small>总用时 {{ batchTime(batchDetails.elapsed_ms) }}
-                <span v-if="batchDetails.merge_elapsed_ms != null"> · 合并 {{ batchTime(batchDetails.merge_elapsed_ms) }}</span>
-              </small>
+            </div>
+            <div class="batch-timings">
+              <span title="累计已记录的 ComfyUI 执行时间，包含参考图">图片生成（云端） {{ batchTime(batchDetails.image_elapsed_ms) }}</span>
+              <span title="累计已记录的 ComfyUI 执行时间">视频生成（云端） {{ batchTime(batchDetails.video_elapsed_ms) }}</span>
+              <span>视频合并（本地） {{ batchTime(batchDetails.merge_elapsed_ms) }}</span>
             </div>
             <div class="batch-progress">
               <label><span><strong>图片</strong> {{ batchCompleted.images }} / {{ batchDetails.items.length }}</span>
@@ -789,7 +842,7 @@ async function remove(shotId?: string) {
             </button>
             <p v-if="batchDetails.status === 'failed'" class="notice">继续原批次时保留已归档的图片和视频，从未完成的任务接着生成。</p>
             <p v-if="batchDetails.status === 'queued'" class="notice">
-              {{ batchDetails.paused ? '已暂停，恢复排队后保留原顺序。' : '同一文档或云端连接上的前序任务结束后自动开始。' }}
+              {{ batchDetails.paused ? '已暂停，恢复后按队列顺序执行。' : '等待同一文档的前序批次结束及云端连接空闲。' }}
             </p>
             <p v-else-if="batchDetails.paused" class="notice">已开始提交或在云端运行的任务会继续处理并归档，剩余任务将在继续后执行。</p>
             <p v-if="batchDetails.error" role="alert">{{ batchDetails.error }}</p>
@@ -1070,6 +1123,12 @@ button:disabled { opacity: .52; cursor: default; }
 .shot-primary:hover:not(:disabled) { background: var(--primary-hover); border-color: var(--primary-hover); color: #fff; }
 .shot-danger { color: #a42335; }
 .document-actions { position: relative; }
+.rename-dialog { width: min(420px, calc(100% - 32px)); box-sizing: border-box; padding: 24px; border: 1px solid var(--line); border-radius: 12px; background: var(--surface); color: var(--ink); }
+.rename-dialog::backdrop { background: #19253745; }
+.rename-dialog form { display: grid; gap: 12px; }
+.rename-dialog h2 { margin: 0 0 4px; font-size: 20px; }
+.rename-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 4px; }
+.batch-timings { display: flex; flex-wrap: wrap; gap: 6px 16px; color: var(--ink-soft); font-size: 13px; font-variant-numeric: tabular-nums; }
 .document-actions .action-trigger { display: grid; place-items: center; width: 36px; height: 36px; border: 1px solid var(--line); border-radius: 8px; color: var(--ink-soft); list-style: none; }
 .document-actions[open] .action-trigger, .document-actions .action-trigger:hover { background: var(--surface-soft); }
 .document-actions button { position: absolute; right: 0; top: 100%; z-index: 3; white-space: nowrap; box-shadow: var(--shadow-card); }

@@ -20,6 +20,7 @@ const router = createRouter({
     { path: '/', redirect: '/voice-generation' },
     { path: '/cloud-gpu', redirect: '/settings/cloud-gpu' },
     { path: '/voice-generation', component: VoiceGeneration, meta: { title: '配音生成' } },
+    { path: '/cloud-tts-test', component: () => import('./pages/CloudTtsTest.vue'), meta: { title: '云 GPU 配音测试' } },
     { path: '/shot-books', component: () => import('./pages/ShotBooks.vue'), meta: { title: '分镜管理' } },
     { path: '/shot-books/import', redirect: to => ({ path: '/shot-books', query: { ...to.query, import: '1' } }) },
     { path: '/standard-prompts', component: () => import('./pages/StandardPrompts.vue'), meta: { title: '标准提示词' } },

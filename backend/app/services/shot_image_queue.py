@@ -24,7 +24,8 @@ from app.infrastructure.output_names import safe_file_stem
 from app.infrastructure.ffmpeg import probe_media
 from app.integrations import comfy_ltx23, comfyui, ssh_tunnel
 from app.models.shot_image import (
-    ACTIVE_ASSET_STATUSES, BATCH_RUNNING_STATUSES, ShotImageConnection, ShotImageJob, ShotMediaBatch,
+    ACTIVE_ASSET_STATUSES, BATCH_GPU_STATUSES, BATCH_RUNNING_STATUSES, ShotImageConnection, ShotImageJob,
+    ShotMediaBatch,
 )
 from app.services.shot_output_paths import book_archive_path
 from app.services.shot_references import reference_path, store_reference
@@ -321,8 +322,8 @@ def _poll(session: Session, job: ShotImageJob) -> None:
     try:
         with open_connection(session, job.port) as http:
             video = job.media_kind == "video"
-            outputs = comfyui.history(http, job.prompt_id, job.output_node, video=video)
-            if not outputs:
+            result = comfyui.history(http, job.prompt_id, job.output_node, video=video)
+            if result is None:
                 queue_state = comfyui.prompt_queue_state(http, job.prompt_id)
                 if queue_state == "pending":
                     # Time spent behind another prompt does not consume execution time.
@@ -341,28 +342,29 @@ def _poll(session: Session, job: ShotImageJob) -> None:
                     job.remote_missing_since = job.remote_missing_since or now
                     if now - job.remote_missing_since >= REMOTE_MISSING_GRACE:
                         # The prompt can finish between the history and queue reads.
-                        outputs = comfyui.history(http, job.prompt_id, job.output_node, video=video)
-                        if not outputs:
+                        result = comfyui.history(http, job.prompt_id, job.output_node, video=video)
+                        if result is None:
                             raise comfyui.RemoteWorkLost("云端历史和队列均已找不到原任务。")
     except comfyui.RemoteWorkLost as exc:
         _retry_generation(job, str(exc))
         return
     except (httpx.HTTPError, comfyui.ConnectionError, ValueError, AttributeError, TypeError):
-        outputs = None
+        result = None
         job.remote_missing_since = 0
         job.error = "暂时无法查询云端任务，请检查 SSH 隧道与 ComfyUI Token。"
     except comfyui.ComfyError as exc:
         job.status, job.error = "failed", str(exc)
         return
     else:
-        if outputs or queue_state:
+        if result is not None or queue_state:
             job.remote_missing_since = 0
             job.error = cancellation_notice
-            if not outputs and job.remote_cancel_requested and not job.error:
+            if result is None and job.remote_cancel_requested and not job.error:
                 job.error = "已尝试取消超时的云端任务，原任务仍在队列中，将继续查询。"
         else:
             job.error = "云端历史和队列暂未找到原任务，正在确认。"
-    if outputs:
+    if result is not None:
+        outputs, job.remote_elapsed_ms = result
         job.outputs_json = json.dumps(outputs)
         job.status = "downloading"
         job.next_check = 0
@@ -520,15 +522,21 @@ def _start_queued_batches(session: Session) -> None:
                           .order_by(ShotMediaBatch.created_at, ShotMediaBatch.id)).all()
     if not queued:
         return
-    busy = session.exec(select(ShotMediaBatch.port, ShotMediaBatch.book_id).where(
+    running = session.exec(select(ShotMediaBatch.port, ShotMediaBatch.book_id, ShotMediaBatch.status).where(
         ShotMediaBatch.status.in_(BATCH_RUNNING_STATUSES),
     )).all()
-    busy += session.exec(select(ShotImageJob.port, ShotImageJob.book_id).where(
+    busy = session.exec(select(ShotImageJob.port, ShotImageJob.book_id).where(
         ShotImageJob.status.in_((*ACTIVE_ASSET_STATUSES, "waiting_references")),
     ).distinct()).all()
     ports = {port for port, _ in busy}
     books = {book for _, book in busy}
+    ports.update(port for port, _, status in running if status in BATCH_GPU_STATUSES)
+    books.update(book for _, book, _ in running)
+    merging_books = {book for _, book, status in running if status not in BATCH_GPU_STATUSES}
     for batch in queued:
+        if batch.book_id in merging_books:
+            # A queued batch waiting on its own local merge cannot claim idle GPU capacity.
+            continue
         can_start = not batch.paused and batch.port not in ports and batch.book_id not in books
         # Keep the head of each book and connection queue in submission order.
         ports.add(batch.port)

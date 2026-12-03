@@ -19,7 +19,7 @@ from app.infrastructure.file_storage import ensure_inside_workspace
 from app.infrastructure.output_names import SHORT_ID_PATTERN, new_record_id, safe_file_stem, short_id
 from app.models.shot_book import BookShot, ShotBook
 from app.models.shot_image import (
-    ACTIVE_ASSET_STATUSES, BATCH_RUNNING_STATUSES, ShotImageJob, ShotMediaBatch,
+    ACTIVE_ASSET_STATUSES, BATCH_GPU_STATUSES, BATCH_RUNNING_STATUSES, ShotImageJob, ShotMediaBatch,
 )
 from app.services import shot_image_queue, shot_media_delivery
 
@@ -60,7 +60,8 @@ def _batch_summary(batch: ShotMediaBatch) -> dict:
             "paused": batch.paused,
             "created_at": batch.created_at, "elapsed_ms": shot_image_queue.elapsed_ms(
                 batch.created_at, batch.finished_at),
-            "merge_elapsed_ms": shot_image_queue.elapsed_ms(batch.merge_started_at, batch.finished_at),
+            "merge_elapsed_ms": shot_image_queue.elapsed_ms(
+                batch.merge_started_at, time.time() if batch.status == "merging" else batch.finished_at),
             "duration_ms": batch.duration_ms, "has_narration": bool(batch.narration_id)}
 
 
@@ -197,8 +198,12 @@ def list_media_batches(book_id: str, session: Session = Depends(get_session)):
 def get_media_batch(book_id: str, batch_id: str, session: Session = Depends(get_session)):
     batch = _require_batch(session, book_id, batch_id)
     jobs = {row.id: row for row in session.exec(select(
-        ShotImageJob.id, ShotImageJob.status, ShotImageJob.error, ShotImageJob.started_at, ShotImageJob.finished_at,
+        ShotImageJob.id, ShotImageJob.status, ShotImageJob.error, ShotImageJob.media_kind, ShotImageJob.remote_elapsed_ms,
     ).where(ShotImageJob.batch_id == batch.id))}
+    durations: dict[str, int] = {}
+    for job in jobs.values():
+        if job.remote_elapsed_ms is not None:
+            durations[job.media_kind] = durations.get(job.media_kind, 0) + job.remote_elapsed_ms
     items = []
     for item in json.loads(batch.items_json):
         shot = {"shot_id": item["shot_id"]}
@@ -206,11 +211,13 @@ def get_media_batch(book_id: str, batch_id: str, session: Session = Depends(get_
             job = jobs.get(item[f"{kind}_id"])
             shot[kind] = None if job is None else {
                 "status": job.status, "error": job.error,
-                "elapsed_ms": shot_image_queue.elapsed_ms(job.started_at, job.finished_at),
+                "elapsed_ms": job.remote_elapsed_ms,
             }
         items.append(shot)
     return {"success": True, "data": {
         **_batch_summary(batch), "items": items,
+        "image_elapsed_ms": durations.get("image"),
+        "video_elapsed_ms": durations.get("video"),
         "has_recoverable_jobs": any(job.status in ("waiting_remote", "waiting_download") for job in jobs.values()),
     }}
 
@@ -263,8 +270,8 @@ def _restore_failed_batch(session: Session, batch: ShotMediaBatch) -> None:
     if not items or any(item.get(key) not in jobs for item in items for key in required_keys):
         raise HTTPException(409, "原批次的镜头任务已缺失，无法继续。")
     if session.exec(select(ShotMediaBatch.id).where(
-        ShotMediaBatch.status.in_(BATCH_RUNNING_STATUSES),
-        (ShotMediaBatch.port == batch.port) | (ShotMediaBatch.book_id == batch.book_id),
+        ((ShotMediaBatch.port == batch.port) & ShotMediaBatch.status.in_(BATCH_GPU_STATUSES))
+        | ((ShotMediaBatch.book_id == batch.book_id) & ShotMediaBatch.status.in_(BATCH_RUNNING_STATUSES)),
     )).first() or session.exec(select(ShotImageJob.id).where(
         ShotImageJob.batch_id.is_distinct_from(batch.id),
         ShotImageJob.status.in_((*ACTIVE_ASSET_STATUSES, "waiting_references")),
@@ -279,6 +286,7 @@ def _restore_failed_batch(session: Session, batch: ShotMediaBatch) -> None:
         job.error = job.prompt_id = ""
         job.outputs_json = job.images_json = "[]"
         job.started_at = job.finished_at = job.deadline = job.next_check = 0
+        job.remote_elapsed_ms = None
         job.dispatch_retries = 0
         job.generation_retries = job.archive_retries = job.remote_missing_since = 0
         job.remote_cancel_requested = False

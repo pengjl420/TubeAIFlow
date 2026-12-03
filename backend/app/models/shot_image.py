@@ -8,7 +8,9 @@ ACTIVE_ASSET_STATUSES = (
     "pending", "submitting", "remote", "downloading",
     "waiting_remote", "waiting_download", "submission_unknown",
 )
-BATCH_RUNNING_STATUSES = ("images", "videos", "merge_pending", "merging")
+BATCH_GPU_STATUSES = ("images", "videos")
+BATCH_MERGE_STATUSES = ("merge_pending", "merging")
+BATCH_RUNNING_STATUSES = (*BATCH_GPU_STATUSES, *BATCH_MERGE_STATUSES)
 
 
 class ShotImageConnection(SQLModel, table=True):
@@ -84,6 +86,7 @@ class ShotImageJob(SQLModel, table=True):
     batch_id: str | None = Field(default=None, index=True)
     started_at: float = Field(default=0, sa_column_kwargs={"server_default": "0"})
     finished_at: float = Field(default=0, sa_column_kwargs={"server_default": "0"})
+    remote_elapsed_ms: int | None = None
     created_at: str = Field(default_factory=utc_now_iso)
 
 

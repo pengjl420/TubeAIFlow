@@ -1,0 +1,163 @@
+"""ComfyUI nodes for the isolated TubeAiFolw narration instance."""
+
+import json
+import subprocess
+import tempfile
+import uuid
+from pathlib import Path
+
+import folder_paths
+import soundfile
+import torch
+from aiohttp import web
+from server import PromptServer
+
+
+ROOT = Path(__file__).resolve().parents[3]
+MODELS = Path("/root/ComfyUI/models/TTS")
+
+
+@PromptServer.instance.routes.get("/tubeaifolw/narration/readiness")
+async def readiness(_request):
+    def files_present(engine, model_dir, weights, *required):
+        return ((ROOT / "env" / engine / "bin" / "python").is_file()
+                and all(path.is_file() for path in required)
+                and all((MODELS / model_dir / name).is_file() for name in weights))
+
+    return web.json_response({
+        "protocol": 1,
+        "engines": {
+            "IndexTTS": files_present("index", "IndexTTS",
+                                      ("config.yaml", "bigvgan_generator.pth", "gpt.pth", "bpe.model", "dvae.pth"),
+                                      ROOT / "runners/index_tts_runner.py", ROOT / "runners/runner_io.py",
+                                      ROOT / "engines/index/indextts/infer.py"),
+            "CosyVoice2": files_present("cosyvoice", "Cosyvoice2-Yue-ZoengJyutGaai",
+                                        ("cosyvoice2.yaml", "llm.pt", "flow.pt", "hift.pt",
+                                         "campplus.onnx", "speech_tokenizer_v2.onnx"),
+                                        ROOT / "runners/cosyvoice_runner.py",
+                                        ROOT / "runners/cantonese_qc.py", ROOT / "runners/runner_io.py",
+                                        ROOT / "engines/cosyvoice/cosyvoice/cli/cosyvoice.py"),
+        },
+        "alignment": files_present("align", "Qwen3-ForcedAligner-0.6B",
+                                   ("config.json", "model.safetensors"), ROOT / "runners/align.py"),
+    })
+
+
+def run_engine(engine, args):
+    executable = ROOT / "env" / engine / "bin" / "python"
+    script = ROOT / "runners" / args[0]
+    if not executable.is_file():
+        raise RuntimeError(f"Missing isolated Python environment: {engine}")
+    subprocess.run([str(executable), str(script), *map(str, args[1:])], check=True, timeout=600)
+
+
+def save_audio(audio, path):
+    waveform = audio["waveform"]
+    if waveform.ndim != 3 or waveform.shape[0] != 1:
+        raise ValueError("Provide one audio clip")
+    soundfile.write(path, waveform[0].detach().cpu().T.numpy(), audio["sample_rate"])
+
+
+class NarrationTTS:
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {"required": {
+            "engine": (["IndexTTS", "CosyVoice2"],),
+            "reference_audio": ("AUDIO",),
+            "text": ("STRING", {"multiline": True}),
+        }, "optional": {
+            "reference_text": ("STRING", {"multiline": True}),
+            "speed": ("FLOAT", {"default": 1.0, "min": 0.5, "max": 2.0}),
+            "require_gpu": ("BOOLEAN", {"default": False}),
+        }}
+
+    RETURN_TYPES = ("AUDIO", "STRING")
+    RETURN_NAMES = ("audio", "device")
+    FUNCTION = "generate"
+    CATEGORY = "TubeAiFolw/Narration"
+
+    def generate(self, engine, reference_audio, text, reference_text="", speed=1.0, require_gpu=False):
+        with tempfile.TemporaryDirectory(dir=ROOT / "tmp") as directory:
+            work = Path(directory)
+            voice, target, batch = (work / name for name in ("voice.wav", "segment.wav", "batch.json"))
+            save_audio(reference_audio, voice)
+            batch.write_text(json.dumps([{
+                "segment_id": "segment", "text": text, "output_path": str(target),
+            }]), encoding="utf-8")
+            device_file = work / "device.json"
+            common = ["--batch-file", batch, "--voice", voice, "--device-report", device_file,
+                      "--result-file", work / "result.json", "--progress-file", work / "progress.json"]
+            if require_gpu:
+                common.append("--require-gpu")
+            if engine == "IndexTTS":
+                run_engine("index", ["index_tts_runner.py", "--index-root", ROOT / "engines/index",
+                                     "--model-dir", MODELS / "IndexTTS", *common])
+            else:
+                if not reference_text.strip():
+                    raise ValueError("CosyVoice2 requires the reference transcript")
+                run_engine("cosyvoice", ["cosyvoice_runner.py", "--cosyvoice-root", ROOT / "engines/cosyvoice",
+                                        "--model-dir", MODELS / "Cosyvoice2-Yue-ZoengJyutGaai",
+                                        "--reference-text", reference_text, "--speed", speed, *common])
+            samples, rate = soundfile.read(target, dtype="float32", always_2d=True)
+            device = json.loads(device_file.read_text(encoding="utf-8"))
+            return ({"waveform": torch.from_numpy(samples.T.copy()).unsqueeze(0), "sample_rate": rate}, device)
+
+
+class NarrationAlign:
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {"required": {
+            "audio": ("AUDIO",),
+            "text": ("STRING", {"multiline": True}),
+            "language": (["Chinese", "English", "Cantonese"],),
+        }}
+
+    RETURN_TYPES = ("STRING",)
+    FUNCTION = "align"
+    OUTPUT_NODE = True
+    CATEGORY = "TubeAiFolw/Narration"
+
+    def align(self, audio, text, language):
+        with tempfile.TemporaryDirectory(dir=ROOT / "tmp") as directory:
+            work = Path(directory)
+            wav, transcript, result = (work / name for name in ("audio.wav", "text.txt", "alignment.json"))
+            save_audio(audio, wav)
+            transcript.write_text(text, encoding="utf-8")
+            try:
+                run_engine("align", ["align.py", MODELS / "Qwen3-ForcedAligner-0.6B",
+                                     wav, transcript, language, result])
+            except (subprocess.SubprocessError, OSError, RuntimeError):
+                return {"ui": {"alignment_error": ["Forced alignment failed"]}, "result": ("",)}
+            timestamps = result.read_text(encoding="utf-8")
+            return {"ui": {"timestamps": [timestamps]}, "result": (timestamps,)}
+
+
+class NarrationSaveWav:
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {"required": {"audio": ("AUDIO",)}, "optional": {"device": ("STRING", {"default": ""})}}
+
+    RETURN_TYPES = ()
+    FUNCTION = "save"
+    OUTPUT_NODE = True
+    CATEGORY = "TubeAiFolw/Narration"
+
+    def save(self, audio, device=""):
+        subfolder = "TubeAiFolwNarration"
+        directory = Path(folder_paths.get_output_directory()) / subfolder
+        directory.mkdir(parents=True, exist_ok=True)
+        filename = f"{uuid.uuid4().hex}.wav"
+        target = directory / filename
+        with tempfile.TemporaryDirectory(dir=directory) as temporary:
+            staged = Path(temporary) / filename
+            save_audio(audio, staged)
+            staged.replace(target)
+        return {"ui": {"audio": [{"filename": filename, "subfolder": subfolder, "type": "output"}],
+                       "device": [device]}}
+
+
+NODE_CLASS_MAPPINGS = {
+    "TubeAiFolwNarrationTTS": NarrationTTS,
+    "TubeAiFolwNarrationAlign": NarrationAlign,
+    "TubeAiFolwNarrationSaveWav": NarrationSaveWav,
+}

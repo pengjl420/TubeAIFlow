@@ -70,6 +70,8 @@ export const previewBook = (file: File) => upload<ImportPreview>(file, 'preview'
 export const importBook = (file: File) => upload<ShotBook>(file, 'import')
 export const listBooks = async () => unwrap<ShotBook[]>(await apiClient.get(base))
 export const getBook = async (id: string) => unwrap<BookDetails>(await apiClient.get(bookPath(id)))
+export const renameBook = async (id: string, projectTitle: string) =>
+  unwrap<ShotBook>(await apiClient.patch(bookPath(id), { project_title: projectTitle }))
 export const getShot = async (id: string, shot: string) => unwrap<ShotDetails>(await apiClient.get(shotPath(id, shot)))
 interface DeleteResult { unconfirmed_remote: number }
 async function deleteContent(path: string, terminateTasks: boolean) {
@@ -137,6 +139,8 @@ export interface MediaBatch {
 }
 interface BatchStage { status: string; error: string; elapsed_ms: number | null }
 export interface MediaBatchDetails extends MediaBatch {
+  image_elapsed_ms: number | null
+  video_elapsed_ms: number | null
   items: { shot_id: string; image: BatchStage | null; video: BatchStage | null }[]
   has_recoverable_jobs: boolean
 }

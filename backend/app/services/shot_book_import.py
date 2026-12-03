@@ -18,7 +18,10 @@ SHEETS = (
     ("镜头参考", BookShotAsset),
     ("校验问题", BookIssue),
 )
-METADATA = set(ShotBook.model_fields) - {"id", "workbook_name", "workbook_sha256", "created_at"}
+METADATA = {
+    "schema_version", "project_title", "source_kind", "source_name", "source_sha256",
+    "aspect_ratio", "style_prompt", "style_negative_prompt",
+}
 
 
 def _rows(workbook, sheet, fields):

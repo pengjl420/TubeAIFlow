@@ -12,11 +12,17 @@ const error = ref('')
 const dragging = ref(false)
 const previewHeading = ref<HTMLElement>()
 const fileInput = ref<HTMLInputElement>()
+let backdropPointerDown = false
 
 onMounted(() => dialog.value?.showModal())
 
 function close() {
   if (!action.value) dialog.value?.close()
+}
+
+function trackBackdrop(event: PointerEvent) {
+  const bounds = dialog.value?.getBoundingClientRect()
+  backdropPointerDown = event.target === dialog.value && !!bounds && event.clientX < bounds.left
 }
 
 function chooseFile(next?: File) {
@@ -63,7 +69,8 @@ async function submit(commit: boolean) {
 </script>
 
 <template>
-  <dialog ref="dialog" class="shot-import-drawer" aria-labelledby="shot-import-title" @cancel.prevent="close" @close="emit('close')">
+  <dialog ref="dialog" class="shot-import-drawer" aria-labelledby="shot-import-title" @cancel.prevent="close" @close="emit('close')"
+    @pointerdown="trackBackdrop" @click.self="backdropPointerDown && close()">
     <header class="import-header">
       <div>
         <h2 id="shot-import-title">导入分镜</h2>

@@ -1,3 +1,4 @@
+from app.models.cloud_tts import CloudTTSTest
 from app.models.compute import ComputeConnection, ComputePowerSchedule
 from app.models.narration import VoiceProfile
 from app.models.settings import SystemSetting
@@ -9,6 +10,7 @@ from app.models.voice_generation import VoiceGenerationTask
 __all__ = [
     "BOOK_TABLES",
     "BookAssetImage",
+    "CloudTTSTest",
     "ComputeConnection",
     "ComputePowerSchedule",
     "ShotGenerationDefaults",

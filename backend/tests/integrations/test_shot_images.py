@@ -12,7 +12,7 @@ from uuid import uuid4
 import httpx
 import paramiko
 import pytest
-from fastapi import UploadFile
+from fastapi import HTTPException, UploadFile
 from fastapi.testclient import TestClient
 from openpyxl import load_workbook
 from PIL import Image
@@ -97,6 +97,18 @@ def test_workbook_import_archives_input_and_deduplicates_by_content(setup, tmp_p
         duplicate = shot_books.import_book(UploadFile(io.BytesIO(data), filename="Renamed.xlsx"), session)["data"]
         assert duplicate.id == imported.id
         assert list(archive.glob("*.xlsx")) == [archive / "Storyboard.xlsx"]
+
+
+def test_book_rename_updates_list_and_preserves_archive_directory(setup):
+    api, engine = setup
+    url = "/api/shot-books/book"
+    assert api.patch(url, json={"project_title": "   "}).status_code == 422
+    assert api.patch(url, json={"project_title": "  New title  "}).status_code == 200
+    assert api.get(url).json()["data"]["book"]["project_title"] == "New title"
+    assert api.patch(url, json={"project_title": "Another title"}).status_code == 200
+    assert api.get("/api/shot-books").json()["data"][0]["project_title"] == "Another title"
+    with Session(engine) as session:
+        assert shot_books.book_archive_name(session.get(ShotBook, "book")) == "Example__book"
 
 
 def test_book_identifies_cue_issues_using_workbook_ids(setup):
@@ -439,6 +451,21 @@ def test_failed_batch_retries_and_resumes_without_replaying_completed_or_unknown
     assert [item["image"]["status"] for item in resumed["items"]] == ["succeeded", "submission_unknown", "pending"]
 
 
+@pytest.mark.parametrize("status", ["merge_pending", "merging"])
+def test_local_merge_allows_single_generation_on_the_same_connection(setup, tmp_path, status):
+    _, engine = setup
+    with Session(engine) as session:
+        session.add(ShotImageConnection(port=8189, credential_id="test"))
+        for batch_id, batch_status in (("current", status), ("next", "queued")):
+            session.add(ShotMediaBatch(id=batch_id, book_id="book", port=8189,
+                                       workspace=str(tmp_path), created_at=1, status=batch_status))
+        session.commit()
+        shot_images._reserve_generation(session, "other-book", 8189)
+        with pytest.raises(HTTPException) as conflict:
+            shot_images._reserve_generation(session, "book", 8189)
+        assert conflict.value.status_code == 409
+
+
 def test_batch_keeps_remote_queue_filled_while_archive_is_blocked(setup, monkeypatch, tmp_path):
     _, engine = setup
     job_ids = [f"job-{index}" for index in range(1, 5)]
@@ -753,7 +780,11 @@ def test_archives_only_formal_output_and_retries_temporary_download_failure(setu
             return httpx.Response(200, json={"prompt_id": "remote-1"})
         if request.url.path == "/history/remote-1":
             counts["history"] += 1
-            return httpx.Response(200, json={"remote-1": {"status": {"completed": True}, "outputs": {
+            messages = [
+                ["execution_start", {"timestamp": 105000}],
+                ["execution_success", {"timestamp": 107500}],
+            ]
+            return httpx.Response(200, json={"remote-1": {"status": {"completed": True, "messages": messages}, "outputs": {
                 "9": {"images": [{"filename": "name #1.png", "subfolder": "TubeAiFolw", "type": "output"}]},
                 "preview": {"images": [{"filename": "wrong.png", "type": "temp"}]},
             }}})
@@ -789,6 +820,8 @@ def test_archives_only_formal_output_and_retries_temporary_download_failure(setu
     result = api.get(JOBS).json()["data"][0]
     assert result["status"] == "succeeded"
     assert result["images"][0]["width"] == 8
+    with Session(engine) as session:
+        assert session.get(ShotImageJob, job_id).remote_elapsed_ms == 2500
     assert len(result["images"][0]["sha256"]) == 64
     assert api.get(f"{JOBS}/{job_id}/images/01.png").content == png.getvalue()
     assert api.get(f"{JOBS}/{job_id}/images/wrong.png").status_code == 404
@@ -1247,6 +1280,10 @@ def test_media_batch_waits_for_every_image_and_preserves_order_through_merge(set
     archived_videos = []
 
     def dispatch(session, job):
+        if job.book_id == "next-book":
+            job.status, job.prompt_id, job.next_check = "remote", "next-remote", queue.time.time() + 3600
+            session.commit()
+            return
         calls.append((job.shot_id or job.asset_id, "reference" if job.asset_id else job.media_kind))
         if job.media_kind == "image":
             compiled = json.loads(job.workflow_json)
@@ -1256,6 +1293,7 @@ def test_media_batch_waits_for_every_image_and_preserves_order_through_merge(set
                 assert reference["node"] == "1"
         job.status = "downloading"
         job.started_at = queue.time.time()
+        job.remote_elapsed_ms = 2000 if job.media_kind == "video" else 1000
         session.commit()
 
     download_interrupted = True
@@ -1343,6 +1381,7 @@ def test_media_batch_waits_for_every_image_and_preserves_order_through_merge(set
     assert calls == [("ref", "reference"), ("s2", "image"), ("s1", "image"), ("s2", "video"), ("s1", "video")]
     assert api.post(f"{batch_url}/pause").json()["data"]["status"] == "merge_pending"
     assert api.get(queued_url).json()["data"]["items"][0]["image"]["status"] == "queued"
+    assert api.get(f"{next_url}/{next_id}").json()["data"]["items"][0]["image"]["status"] == "remote"
     with Session(engine) as session:
         assert not delivery._process_merge(session)
     assert api.post(f"{batch_url}/resume").status_code == 200
@@ -1374,7 +1413,10 @@ def test_media_batch_waits_for_every_image_and_preserves_order_through_merge(set
     assert details["status"] == "succeeded" and details["duration_ms"] == 2000
     assert api.post(f"{batch_url}/pause").status_code == 409
     assert details["elapsed_ms"] >= details["merge_elapsed_ms"] >= 0
-    assert all(item[kind]["elapsed_ms"] >= 0 for item in details["items"] for kind in ("image", "video"))
+    assert details["image_elapsed_ms"] == 3000
+    assert details["video_elapsed_ms"] == 4000
+    assert all(item["image"]["elapsed_ms"] == 1000 and item["video"]["elapsed_ms"] == 2000
+               for item in details["items"])
     assert api.get(f"{url}/{batch_id}/video").content == b"merged mp4"
     monkeypatch.setattr(delivery, "narration_duration", lambda _: 2000)
     audio = api.post(f"{url}/narration", params={"batch_id": batch_id},
@@ -1387,11 +1429,10 @@ def test_media_batch_waits_for_every_image_and_preserves_order_through_merge(set
     assert api.get(f"{batch_url}/video").content == b"merged mp4"
     assert api.post(f"{queued_url}/pause").json()["data"]["paused"] is True
     assert not process(engine)
-    assert api.get(f"{next_url}/{next_id}").json()["data"]["status"] == "queued"
+    assert api.get(f"{next_url}/{next_id}").json()["data"]["status"] == "images"
     assert api.post(f"{queued_url}/resume").status_code == 200
-    assert process(engine)
-    assert api.get(queued_url).json()["data"]["status"] == "images"
-    assert api.get(f"{next_url}/{next_id}").json()["data"]["status"] == "queued"
+    assert not process(engine)
+    assert api.get(queued_url).json()["data"]["status"] == "queued"
 
 
 def test_merge_timing_quantizes_boundaries_and_rejects_discontinuous_narration():

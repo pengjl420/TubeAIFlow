@@ -6,9 +6,9 @@ import sys
 from pathlib import Path
 
 try:
-    from .runner_io import atomic_wav, sha256_file, write_json
+    from .runner_io import atomic_wav, report_device, sha256_file, write_json
 except ImportError:
-    from runner_io import atomic_wav, sha256_file, write_json
+    from runner_io import atomic_wav, report_device, sha256_file, write_json
 
 
 def _progress(tasks: list[dict], results: list[dict], current: str | None, status: str) -> dict:
@@ -32,6 +32,8 @@ def main() -> int:
     parser.add_argument("--result-file", required=True)
     parser.add_argument("--progress-file", required=True)
     parser.add_argument("--max-text-tokens", type=int, default=120)
+    parser.add_argument("--device-report")
+    parser.add_argument("--require-gpu", action="store_true")
     args = parser.parse_args()
 
     index_root = Path(args.index_root).resolve()
@@ -42,6 +44,8 @@ def main() -> int:
 
     model_dir = Path(args.model_dir).resolve()
     model = IndexTTS(model_dir=str(model_dir), cfg_path=str(model_dir / "config.yaml"))
+    if args.device_report:
+        report_device(args.device_report, model.device, args.require_gpu)
     tasks = json.loads(Path(args.batch_file).resolve().read_text(encoding="utf-8"))
     result_file = Path(args.result_file).resolve()
     progress_file = Path(args.progress_file).resolve()

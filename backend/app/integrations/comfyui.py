@@ -94,7 +94,7 @@ def retryable_request(exc: Exception) -> bool:
 def client(port: int, token: str) -> httpx.Client:
     return httpx.Client(
         base_url=f"http://127.0.0.1:{port}",
-        headers={"Authorization": f"Bearer {token}"},
+        headers={"Authorization": f"Bearer {token}"} if token else {},
         timeout=httpx.Timeout(12, connect=3),
         follow_redirects=False,
         trust_env=False,
@@ -210,7 +210,7 @@ def request_running_prompt_cancel(http: httpx.Client, prompt_id: str) -> bool:
     return isinstance(result, dict) and result.get("cancelled") is True
 
 
-def history(http: httpx.Client, prompt_id: str, output_node: str, *, video: bool = False) -> list[dict] | None:
+def _completed_history(http: httpx.Client, prompt_id: str) -> dict | None:
     response = http.get(f"/history/{prompt_id}")
     response.raise_for_status()
     entry = response.json().get(prompt_id)
@@ -235,6 +235,33 @@ def history(http: httpx.Client, prompt_id: str, output_node: str, *, video: bool
         raise ComfyError("ComfyUI 执行失败，请查看云端执行记录。")
     if status.get("completed") is not True:
         return None
+    return entry
+
+
+def completed_outputs(http: httpx.Client, prompt_id: str) -> dict | None:
+    entry = _completed_history(http, prompt_id)
+    return None if entry is None else entry.get("outputs", {})
+
+
+def _execution_elapsed_ms(entry: dict) -> int | None:
+    timestamps = {
+        name: detail.get("timestamp")
+        for name, detail in entry["status"].get("messages", [])
+        if name in ("execution_start", "execution_success") and isinstance(detail, dict)
+    }
+    start = timestamps.get("execution_start")
+    finish = timestamps.get("execution_success")
+    if type(start) is int and type(finish) is int and 0 < start <= finish:
+        return finish - start
+    return None
+
+
+def history(http: httpx.Client, prompt_id: str, output_node: str,
+            *, video: bool = False) -> tuple[list[dict], int | None] | None:
+    entry = _completed_history(http, prompt_id)
+    if entry is None:
+        return None
+    elapsed = _execution_elapsed_ms(entry)
     node = entry.get("outputs", {}).get(output_node, {})
     if video:
         videos = []
@@ -250,7 +277,7 @@ def history(http: httpx.Client, prompt_id: str, output_node: str, *, video: bool
         record = videos[0]
         if record.get("type") != "output" or not isinstance(record.get("subfolder"), str):
             raise ComfyError("正式输出节点返回了无效的视频信息。")
-        return [{key: record[key] for key in ("filename", "subfolder", "type")}]
+        return [{key: record[key] for key in ("filename", "subfolder", "type")}], elapsed
     images = node.get("images", [])
     if not isinstance(images, list) or not 1 <= len(images) <= 8:
         raise ComfyError("正式输出节点未返回图片，或返回超过 8 张图片。")
@@ -261,7 +288,7 @@ def history(http: httpx.Client, prompt_id: str, output_node: str, *, video: bool
                 or not isinstance(image.get("subfolder"), str)):
             raise ComfyError("正式输出节点返回了无效的图片信息。")
         outputs.append({key: image[key] for key in ("filename", "subfolder", "type")})
-    return outputs
+    return outputs, elapsed
 
 
 def download(http: httpx.Client, output: dict, check_cancelled: Callable[[], None]) -> bytes:

@@ -3,7 +3,7 @@ import time
 from pathlib import Path
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse
 from PIL import Image
 from pydantic import BaseModel, Field, StringConstraints
@@ -74,12 +74,22 @@ def _imported_book(session: Session, digest: str) -> ShotBook | None:
 
 
 @router.post("/import")
-def import_book(file: UploadFile, session: Session = Depends(get_session)):
+def import_book(
+    file: UploadFile,
+    session: Session = Depends(get_session),
+    project_title: Annotated[str | None, Form()] = None,
+):
+    if project_title is not None:
+        project_title = project_title.strip()
+        if not project_title:
+            raise HTTPException(422, "文档名称不能为空")
     book, tables, data = _read(file)
     digest = book.id
     existing = _imported_book(session, digest)
     if existing:
         return {"success": True, "data": existing}
+    if project_title is not None:
+        book.project_title = project_title
     book.workbook_sha256 = digest
     while True:
         book.id = new_record_id(session, ShotBook)
@@ -135,6 +145,7 @@ def rename_book(book_id: str, payload: BookRename, session: Session = Depends(ge
     book.archive_name = book_archive_name(book)
     book.project_title = payload.project_title
     session.commit()
+    session.refresh(book)
     return {"success": True, "data": book}
 
 

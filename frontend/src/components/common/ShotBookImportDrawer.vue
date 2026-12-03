@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { nextTick, onMounted, ref } from 'vue'
+import { computed, nextTick, onMounted, ref } from 'vue'
 import { Check, FileSpreadsheet, Upload, X } from 'lucide-vue-next'
 import { importBook, previewBook, type ImportPreview, type ShotBook } from '../../api/shotBooks'
 
@@ -7,11 +7,14 @@ const emit = defineEmits<{ close: []; imported: [book: ShotBook] }>()
 const dialog = ref<HTMLDialogElement>()
 const file = ref<File>()
 const preview = ref<ImportPreview>()
+const projectTitle = ref('')
 const action = ref<'preview' | 'import'>()
 const error = ref('')
 const dragging = ref(false)
 const previewHeading = ref<HTMLElement>()
+const titleInput = ref<HTMLInputElement>()
 const fileInput = ref<HTMLInputElement>()
+const canImport = computed(() => !!preview.value && (preview.value.imported || !!projectTitle.value.trim()))
 let backdropPointerDown = false
 
 onMounted(() => dialog.value?.showModal())
@@ -33,6 +36,7 @@ function chooseFile(next?: File) {
   }
   error.value = ''
   preview.value = undefined
+  projectTitle.value = ''
   file.value = next
 }
 
@@ -48,22 +52,24 @@ function dropFile(event: DragEvent) {
 }
 
 async function submit(commit: boolean) {
-  if (!file.value || action.value || (commit && !preview.value)) return
+  if (!file.value || action.value || (commit && !canImport.value)) return
   action.value = commit ? 'import' : 'preview'
   error.value = ''
   try {
     if (commit) {
-      const book = preview.value?.imported ? preview.value.book : await importBook(file.value)
+      const book = preview.value?.imported ? preview.value.book : await importBook(file.value, projectTitle.value.trim())
       emit('imported', book)
     } else {
       preview.value = await previewBook(file.value)
+      projectTitle.value = preview.value.book.project_title
     }
   } catch (reason) {
     error.value = (reason as Error).message
   } finally {
     action.value = undefined
     await nextTick()
-    previewHeading.value?.focus()
+    if (titleInput.value) titleInput.value.focus()
+    else previewHeading.value?.focus()
   }
 }
 </script>
@@ -97,8 +103,14 @@ async function submit(commit: boolean) {
       <template v-else>
         <section class="import-card">
           <div class="selected-workbook"><FileSpreadsheet :size="19" aria-hidden="true" /><strong>{{ file?.name }}</strong></div>
-          <div class="preview-heading"><h3 ref="previewHeading" tabindex="-1">{{ preview.book.project_title }}</h3>
-            <span v-if="preview.imported"><Check :size="15" /> 已导入</span></div>
+          <div v-if="preview.imported" class="preview-heading">
+            <h3 ref="previewHeading" tabindex="-1">{{ preview.book.project_title }}</h3>
+            <span><Check :size="15" aria-hidden="true" /> 已导入</span>
+          </div>
+          <label v-else class="document-name">
+            文档名称
+            <input ref="titleInput" v-model="projectTitle" type="text" required :readonly="!!action" @input="error = ''">
+          </label>
           <p v-if="preview.book.source_name || preview.book.aspect_ratio">{{ [preview.book.source_name, preview.book.aspect_ratio].filter(Boolean).join(' · ') }}</p>
         </section>
         <h3>将导入的内容</h3>
@@ -114,7 +126,7 @@ async function submit(commit: boolean) {
     </div>
     <footer class="import-footer">
       <button type="button" :disabled="!!action" @click="preview ? fileInput?.click() : close()">{{ preview ? '更换文件' : '取消' }}</button>
-      <button type="button" class="primary" :disabled="!file || !!action" @click="submit(!!preview)">
+      <button type="button" class="primary" :disabled="!file || !!action || (!!preview && !canImport)" @click="submit(!!preview)">
         {{ action === 'import' ? '正在保存…' : action === 'preview' ? '正在校验…' : preview?.imported ? '打开现有分镜' : preview ? '确认导入' : '校验并预览' }}
       </button>
     </footer>
@@ -147,7 +159,7 @@ async function submit(commit: boolean) {
 .drop-zone.locked { cursor: default; }
 .drop-zone:focus-within { outline: 2px solid var(--primary); outline-offset: 3px; }
 .drop-zone svg { color: var(--primary); }
-.drop-zone small, .preview-heading + p, dt { color: var(--ink-soft); }
+.drop-zone small, .import-card p, dt { color: var(--ink-soft); }
 .file-input { position: absolute; opacity: 0; width: 1px; height: 1px; }
 .import-footer { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 16px 24px; border-top: 1px solid var(--line); }
 .import-footer button, .drop-zone button { min-height: 36px; padding: 7px 13px; color: var(--ink); background: var(--surface); border: 1px solid var(--line); border-radius: 8px; cursor: pointer; }
@@ -156,6 +168,8 @@ button:disabled { opacity: .52; cursor: default; }
 .format-note { display: block; margin-top: 12px; color: var(--ink-soft); overflow-wrap: anywhere; }
 .selected-workbook { display: flex; align-items: center; gap: 8px; padding-bottom: 10px; margin-bottom: 10px; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
 .selected-workbook svg { flex: none; color: var(--primary); }
+.document-name { display: grid; gap: 6px; font-weight: 600; }
+.document-name input { box-sizing: border-box; width: 100%; min-height: 38px; padding: 8px 10px; border: 1px solid var(--line-strong); border-radius: 8px; background: var(--surface); color: var(--ink); font-weight: 400; }
 .import-warnings { color: #89500a; background: #fff2db; padding: 10px; border-radius: 8px; }
 .preview-heading { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
 .preview-heading h3 { margin: 0; font-size: 20px; overflow-wrap: anywhere; }

@@ -7,7 +7,7 @@ import ShotBookImportDrawer from '../components/common/ShotBookImportDrawer.vue'
 import ShotCloudTest from '../components/common/ShotCloudTest.vue'
 import { useShotMediaBatches } from '../workflows/useShotMediaBatches'
 import { ApiError } from '../api/client'
-import { confirmAction } from '../services/feedback'
+import { confirmAction, showToast } from '../services/feedback'
 import {
   deleteBook, deleteShot, getBook, getShot, listBookAssets, listBooks,
   mediaBatchVideoUrl, referenceImageUrl, renameBook,
@@ -35,6 +35,10 @@ const renameInput = ref<HTMLInputElement>()
 const renameTitle = ref('')
 const renameError = ref('')
 const renaming = ref(false)
+const canRename = computed(() => {
+  const title = renameTitle.value.trim()
+  return !!book.value && !!title && title !== book.value.book.project_title
+})
 const importOpen = ref(false)
 const pageHeading = ref<HTMLElement>()
 const workspaceHeading = ref<HTMLElement>()
@@ -175,7 +179,7 @@ async function createBatch() {
 }
 
 const deleteBlocked = computed(() => loading.value || fetchingShot.value || saving.value
-  || assetBusy.value || batchBusy.value || deleting.value)
+  || assetBusy.value || batchBusy.value || deleting.value || renaming.value)
 const shotIds = computed(() => new Set(book.value?.shots.map(shot => shot.shot_id)))
 const issueGroups = computed(() => {
   const groups: Record<'shots' | 'cues' | 'other', BookDetails['issues']> = { shots: [], cues: [], other: [] }
@@ -227,7 +231,7 @@ watch([page, selected], async () => {
   if (bounds.top < viewport.top) list.scrollTop += bounds.top - viewport.top
   else if (bounds.bottom > viewport.bottom) list.scrollTop += bounds.bottom - viewport.bottom
 })
-onBeforeRouteLeave(() => !saving.value && !assetBusy.value && !batchBusy.value && !deleting.value && confirmDiscard())
+onBeforeRouteLeave(() => !saving.value && !assetBusy.value && !batchBusy.value && !deleting.value && !renaming.value && confirmDiscard())
 onBeforeRouteUpdate((to, from) => to.query.book === from.query.book || (!deleteBlocked.value && confirmDiscard()))
 watch(bookId, async id => {
   detailRequest++
@@ -525,15 +529,16 @@ function closeRename() {
 
 async function saveBookName() {
   const id = book.value?.book.id
-  const title = renameTitle.value.trim()
-  if (!id || !title || renaming.value) return
+  if (!id || !canRename.value || renaming.value) return
   renaming.value = true
   renameError.value = ''
   try {
-    const updated = await renameBook(id, title)
+    const updated = await renameBook(id, renameTitle.value.trim())
     books.value = books.value.map(item => item.id === id ? updated : item)
     if (book.value?.book.id === id) book.value.book = updated
+    await nextTick()
     renameDialog.value?.close()
+    showToast({ title: '文档名称已更新', tone: 'success' })
   } catch (reason) {
     renameError.value = (reason as Error).message
   } finally {
@@ -665,11 +670,12 @@ async function remove(shotId?: string) {
       <form @submit.prevent="saveBookName">
         <h2 id="rename-book-title">修改分镜文档名称</h2>
         <label for="rename-book-input">文档名称</label>
-        <input id="rename-book-input" ref="renameInput" v-model="renameTitle" required autofocus :disabled="renaming">
-        <p v-if="renameError" class="shot-error" role="alert">{{ renameError }}</p>
+        <input id="rename-book-input" ref="renameInput" v-model="renameTitle" required autofocus :readonly="renaming"
+          :aria-describedby="renameError ? 'rename-book-error' : undefined" @input="renameError = ''">
+        <p v-if="renameError" id="rename-book-error" class="shot-error" role="alert">{{ renameError }}</p>
         <div class="rename-actions">
           <button type="button" :disabled="renaming" @click="closeRename">取消</button>
-          <button type="submit" class="shot-primary" :disabled="renaming || !renameTitle.trim()">
+          <button type="submit" class="shot-primary" :disabled="renaming || !canRename">
             {{ renaming ? '保存中…' : '保存' }}
           </button>
         </div>

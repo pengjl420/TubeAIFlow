@@ -72,7 +72,8 @@ JOBS = "/api/shot-books/book/shots/s1/image-jobs"
 TOKEN = "comfy-test-token"
 
 
-def test_workbook_import_archives_input_and_deduplicates_by_content(setup, tmp_path):
+@pytest.mark.parametrize(("project_title", "expected_title"), [(None, "Video.mp4"), ("  自定义分镜  ", "自定义分镜")])
+def test_workbook_import_archives_input_and_deduplicates_by_content(setup, tmp_path, project_title, expected_title):
     _, engine = setup
     template_dir = Path(__file__).resolve().parents[3] / "outputs" / "srt-storyboard-v1"
     workbook = load_workbook(next(template_dir.glob("*.xlsx")))
@@ -89,13 +90,19 @@ def test_workbook_import_archives_input_and_deduplicates_by_content(setup, tmp_p
     data = stream.getvalue()
 
     with Session(engine) as session:
-        imported = shot_books.import_book(UploadFile(io.BytesIO(data), filename="Storyboard.xlsx"), session)["data"]
+        imported = shot_books.import_book(
+            UploadFile(io.BytesIO(data), filename="Storyboard.xlsx"), session, project_title=project_title,
+        )["data"]
         assert re.fullmatch(r"[a-z0-9]{10}", imported.id)
+        assert imported.project_title == expected_title
         assert session.get(BookShot, (imported.id, "S1")) is not None
-        archive = tmp_path / "shot-books" / f"Video__{imported.id}"
+        archive = tmp_path / "shot-books" / f"{expected_title.removesuffix('.mp4')}__{imported.id}"
         assert (archive / "Storyboard.xlsx").read_bytes() == data
-        duplicate = shot_books.import_book(UploadFile(io.BytesIO(data), filename="Renamed.xlsx"), session)["data"]
+        duplicate = shot_books.import_book(
+            UploadFile(io.BytesIO(data), filename="Renamed.xlsx"), session, project_title="Another title",
+        )["data"]
         assert duplicate.id == imported.id
+        assert duplicate.project_title == expected_title
         assert list(archive.glob("*.xlsx")) == [archive / "Storyboard.xlsx"]
 
 
@@ -103,8 +110,12 @@ def test_book_rename_updates_list_and_preserves_archive_directory(setup):
     api, engine = setup
     url = "/api/shot-books/book"
     assert api.patch(url, json={"project_title": "   "}).status_code == 422
-    assert api.patch(url, json={"project_title": "  New title  "}).status_code == 200
-    assert api.get(url).json()["data"]["book"]["project_title"] == "New title"
+    response = api.patch(url, json={"project_title": "  New title  "})
+    assert response.status_code == 200
+    updated = response.json()["data"]
+    assert updated["id"] == "book"
+    assert updated["project_title"] == "New title"
+    assert updated == api.get(url).json()["data"]["book"]
     assert api.patch(url, json={"project_title": "Another title"}).status_code == 200
     assert api.get("/api/shot-books").json()["data"][0]["project_title"] == "Another title"
     with Session(engine) as session:

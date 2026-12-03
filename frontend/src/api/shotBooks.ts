@@ -60,14 +60,15 @@ const shotPath = (id: string, shot: string) => `${bookPath(id)}/shots/${encodeUR
 const assetsPath = (book: string) => `${bookPath(book)}/assets`
 const assetPath = (book: string, asset: string) => `${assetsPath(book)}/${encodeURIComponent(asset)}`
 
-async function upload<T>(file: File, action: 'preview' | 'import'): Promise<T> {
+async function upload<T>(file: File, action: 'preview' | 'import', projectTitle?: string): Promise<T> {
   const form = new FormData()
   form.append('file', file)
+  if (projectTitle !== undefined) form.append('project_title', projectTitle)
   return unwrap(await apiClient.post(`${base}/${action}`, form, { timeout: 60000 }))
 }
 
 export const previewBook = (file: File) => upload<ImportPreview>(file, 'preview')
-export const importBook = (file: File) => upload<ShotBook>(file, 'import')
+export const importBook = (file: File, projectTitle: string) => upload<ShotBook>(file, 'import', projectTitle)
 export const listBooks = async () => unwrap<ShotBook[]>(await apiClient.get(base))
 export const getBook = async (id: string) => unwrap<BookDetails>(await apiClient.get(bookPath(id)))
 export const renameBook = async (id: string, projectTitle: string) =>

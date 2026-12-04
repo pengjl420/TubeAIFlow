@@ -64,9 +64,13 @@ def run_due(stop: threading.Event, execute: ExecuteSchedule) -> None:
                 logger.exception("Scheduled GPU operation failed: %s", schedule_id)
                 status, result = "unknown", "执行异常，请检查平台实例状态"
             session.rollback()
-            session.exec(update(schedule).where(
+            completion = update(schedule).where(
                 schedule.id == schedule_id, schedule.status == "running",
-            ).values(status=status, finished_at=int(time.time()), result=result))
+            )
+            if status == "deferred":
+                session.exec(completion.values(status="pending", started_at=None, result=result))
+            else:
+                session.exec(completion.values(status=status, finished_at=int(time.time()), result=result))
             session.commit()
 
 

@@ -9,6 +9,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from sqlmodel import Session
 
 from app.api import (
+    cloud_gpu,
     cloud_tts,
     compute,
     settings,
@@ -126,6 +127,7 @@ async def unexpected_exception_handler(request: Request, exc: Exception) -> JSON
 
 app.include_router(compute.router, prefix="/api")
 app.include_router(cloud_tts.router, prefix="/api")
+app.include_router(cloud_gpu.router, prefix="/api")
 app.include_router(settings.router, prefix="/api")
 app.include_router(voices.router, prefix="/api")
 app.include_router(voice_generation.router, prefix="/api")

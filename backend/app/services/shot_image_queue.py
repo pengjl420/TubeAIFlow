@@ -27,6 +27,7 @@ from app.models.shot_image import (
     ACTIVE_ASSET_STATUSES, BATCH_GPU_STATUSES, BATCH_RUNNING_STATUSES, ShotImageConnection, ShotImageJob,
     ShotMediaBatch,
 )
+from app.services import cloud_gpu
 from app.services.shot_output_paths import book_archive_path
 from app.services.shot_references import reference_path, store_reference
 from app.shared.time import utc_now_iso
@@ -43,7 +44,7 @@ MAX_BATCH_INFLIGHT = 3
 DISPATCH_RETRY_DELAYS = (3, 8, 20)
 ARCHIVE_RETRY_DELAYS = (3, 8, 20, 45, 90)
 GENERATION_RETRY_DELAYS = (3, 8, 20)
-REMOTE_STATUSES = ("submitting", "remote", "waiting_remote", "submission_unknown")
+REMOTE_STATUSES = cloud_gpu.VISUAL_REMOTE
 ARCHIVE_STATUSES = ("downloading", "waiting_download")
 FORMATS = {"PNG": "png", "JPEG": "jpg", "WEBP": "webp"}
 
@@ -227,11 +228,18 @@ def _dispatch(session: Session, job: ShotImageJob) -> None:
             _upload_references(http, job, workflow)
             # Persist the point of no safe replay before the first POST.
             try:
+                cloud_gpu.lock_database(session)
+                if not cloud_gpu.can_submit_locked(session, port, "visual", job.batch_id):
+                    session.rollback()
+                    return
                 claim = session.exec(update(ShotImageJob).where(
                     ShotImageJob.id == job.id, ShotImageJob.status == "pending",
                     _can_start_job(), _has_dispatch_capacity(),
                 ).values(status="submitting", started_at=started_at))
-                session.commit()
+                if claim.rowcount:
+                    session.commit()
+                else:
+                    session.rollback()
             except IntegrityError:
                 session.rollback()
                 return
@@ -636,6 +644,12 @@ def process_next(session: Session, archive_ready: Event | None = None) -> bool:
     if job is None:
         return False
     if job.status == "pending":
+        if not cloud_gpu.prepare_dispatch(session, job.port, "visual", job.batch_id):
+            session.exec(update(ShotImageJob).where(
+                ShotImageJob.id == job.id, ShotImageJob.status == "pending", ShotImageJob.next_check <= now,
+            ).values(next_check=time.time() + cloud_gpu.RETRY_SECONDS))
+            session.commit()
+            return True
         _dispatch(session, job)
         return True
     status = job.status

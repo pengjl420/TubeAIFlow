@@ -1,8 +1,9 @@
 from pathlib import Path
+from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import FileResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, StringConstraints
 from sqlmodel import Session
 
 from app.database import get_session
@@ -17,6 +18,10 @@ class SubtitleRequest(BaseModel):
     mode: forced_subtitles.SubtitleMode
 
 
+class TaskRename(BaseModel):
+    display_name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)]
+
+
 @router.get("/tasks")
 def list_tasks(
     limit: int = Query(default=100, ge=1, le=500), session: Session = Depends(get_session)
@@ -29,6 +34,15 @@ def _get_task_or_404(session: Session, task_id: str) -> VoiceGenerationTask:
     if not task:
         raise HTTPException(status_code=404, detail={"success": False, "error": "配音任务不存在"})
     return task
+
+
+@router.patch("/tasks/{task_id}")
+def rename_task(task_id: str, payload: TaskRename, session: Session = Depends(get_session)) -> dict:
+    session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+    task = _get_task_or_404(session, task_id)
+    task.display_name = payload.display_name
+    session.commit()
+    return {"success": True, "data": voice_generation_queue.serialize_task(session, task)}
 
 
 @router.get("/tasks/{task_id}/subtitles")

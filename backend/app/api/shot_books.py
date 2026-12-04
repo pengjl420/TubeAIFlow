@@ -7,7 +7,7 @@ from fastapi import APIRouter, Depends, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse
 from PIL import Image
 from pydantic import BaseModel, Field, StringConstraints
-from sqlalchemy import case, delete, update
+from sqlalchemy import case, delete, func, update
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.orm import aliased
 from sqlmodel import Session, select
@@ -77,7 +77,12 @@ def _imported_book(session: Session, digest: str) -> ShotBook | None:
 
 
 def _voice_tasks():
-    return select(VoiceGenerationTask.id, VoiceGenerationTask.output_filename, VideoPlan.title).outerjoin(
+    return select(
+        VoiceGenerationTask.id,
+        func.coalesce(
+            VoiceGenerationTask.display_name, func.nullif(VideoPlan.title, ""), VoiceGenerationTask.output_filename,
+        ).label("title"),
+    ).outerjoin(
         VideoPlan, VideoPlan.id == VoiceGenerationTask.plan_id,
     )
 
@@ -85,7 +90,7 @@ def _voice_tasks():
 @router.get("/voice-tasks")
 def list_voice_tasks(session: Session = Depends(get_session)):
     rows = session.exec(_voice_tasks().order_by(VoiceGenerationTask.created_at.desc(), VoiceGenerationTask.id))
-    return {"success": True, "data": [{"id": task_id, "title": title or filename} for task_id, filename, title in rows]}
+    return {"success": True, "data": [{"id": task_id, "title": title} for task_id, title in rows]}
 
 
 @router.post("/import")
@@ -111,7 +116,7 @@ def import_book(
         if voice is None:
             raise HTTPException(422, "所选配音任务已不存在，请重新选择。")
         book.voice_task_id = voice.id
-        book.project_title = voice.title or voice.output_filename
+        book.project_title = voice.title
     if project_title is not None:
         book.project_title = project_title
     book.workbook_sha256 = digest
@@ -182,7 +187,7 @@ def get_book(book_id: str, session: Session = Depends(get_session)):
     )
     return {"success": True, "data": {
         "book": book,
-        "voice_title": (voice.title or voice.output_filename) if voice else None,
+        "voice_title": voice.title if voice else None,
         "shots": session.exec(select(BookShot).where(BookShot.book_id == book_id).order_by(BookShot.shot_order)).all(),
         "issues": [{**issue.model_dump(), "is_cue": cue_id is not None} for issue, cue_id in issues],
     }}

@@ -143,6 +143,7 @@ def test_power_checks_live_resource_without_binding(monkeypatch, start, state, s
     from app.providers.compute import ComputeInstance, InstancePage
     row = ComputeConnection(id="connection", credential_id="secret", instance_id="unrelated")
     monkeypatch.setattr(compute, "_connection", lambda *args: row)
+    monkeypatch.setattr(compute.cloud_gpu, "instance_binding", lambda *_: None)
     monkeypatch.setattr(compute, "_query", lambda *args, **kwargs: InstancePage(total=1, instances=[
         ComputeInstance(instance_id="host-1", state=state, is_spot=spot, region="r", zone="z")]))
     calls = []

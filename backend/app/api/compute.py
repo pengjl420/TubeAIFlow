@@ -14,6 +14,7 @@ from app.infrastructure import credential_store
 from app.integrations.compshare import CompShareClient
 from app.models.compute import ComputeConnection, ComputePowerSchedule
 from app.providers.compute import ComputeError
+from app.services import cloud_gpu
 from app.services.compute_power_scheduler import GRACE_SECONDS, MISSED_RESULT
 
 router = APIRouter(prefix="/compute/connections", tags=["compute"])
@@ -150,12 +151,25 @@ def _power_connection(connection_id, payload, session, *, start, deadline_at=Non
         raise HTTPException(409, detail={"code": "COMPUTE_STATE_CONFLICT", "error": "当前状态不允许此操作，抢占式实例不支持主动关机"})
     try:
         client = _client(row)
+        if not start:
+            try:
+                port = cloud_gpu.reserve_shutdown(session, instance.instance_id)
+            except cloud_gpu.InstanceBusy as exc:
+                if deadline_at is not None:
+                    return "deferred", str(exc)
+                raise HTTPException(409, detail={"code": "COMPUTE_INSTANCE_BUSY", "error": str(exc)}) from exc
+            if deadline_at is not None and time.time() >= deadline_at:
+                if port is not None:
+                    cloud_gpu.set_power_state(session, port, "")
+                return "missed", MISSED_RESULT
         operation = client.start_instance if start else client.stop_instance
         operation(region=instance.region or row.region, zone=instance.zone or row.zone,
                   project_id=row.project_id, instance_id=instance.instance_id)
     except ComputeError as exc:
         raise HTTPException(502, detail={"code": exc.code,
             "error": "启停请求未确认成功，请先检查实例状态，不要直接重复提交"}) from None
+    if start and (binding := cloud_gpu.instance_binding(session, instance.instance_id)) is not None:
+        cloud_gpu.set_power_state(session, binding.visual_port, "")
     if deadline_at is not None:
         return "accepted", "平台已受理，请查看实例状态"
     return {"success": True, "data": {"instance_id": instance.instance_id,

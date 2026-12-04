@@ -11,25 +11,34 @@ export TORCH_HOME="$root/cache/torch"
 export TMPDIR="$root/tmp"
 export PYTHONNOUSERSITE=1
 export HF_HUB_OFFLINE=1
+export NARRATION_ENV_ROOT="${NARRATION_ENV_ROOT:-$root/env}"
 mkdir -p "$HOME" "$XDG_CACHE_HOME" "$TMPDIR"
 
 device=(--cpu)
 export CUDA_VISIBLE_DEVICES=""
-if [[ "${1:-}" == "--dedicated-gpu" ]]; then
+unset NARRATION_MANAGED_GPU_UUID
+if [[ $# -eq 1 && ( "$1" == "--dedicated-gpu" || "$1" == "--managed-gpu" ) ]]; then
     : "${NARRATION_GPU_UUID:?Set the UUID of a GPU reserved for narration}"
-    if [[ "$(nvidia-smi --query-gpu=uuid --format=csv,noheader | wc -l)" -lt 2 ]]; then
+    gpus="$(nvidia-smi --query-gpu=uuid --format=csv,noheader)"
+    if [[ "$1" == "--managed-gpu" ]]; then
+        if [[ "$gpus" != "$NARRATION_GPU_UUID" ]]; then
+            printf 'Managed GPU mode requires exactly one physical GPU with the configured UUID.\n' >&2
+            exit 1
+        fi
+        export NARRATION_MANAGED_GPU_UUID="$NARRATION_GPU_UUID"
+    elif [[ "$(wc -l <<< "$gpus")" -lt 2 ]]; then
         printf 'GPU launch requires a separate GPU on this server.\n' >&2
         exit 1
     fi
-    nvidia-smi --query-gpu=uuid --format=csv,noheader | grep -Fx -- "$NARRATION_GPU_UUID" >/dev/null
+    grep -Fx -- "$NARRATION_GPU_UUID" <<< "$gpus" >/dev/null
     export CUDA_VISIBLE_DEVICES="$NARRATION_GPU_UUID"
     device=()
 elif [[ $# -ne 0 ]]; then
-    printf 'Usage: bash launch.sh [--dedicated-gpu]\n' >&2
+    printf 'Usage: bash launch.sh [--dedicated-gpu|--managed-gpu]\n' >&2
     exit 2
 fi
 
-exec "$root/env/comfy/bin/python" "$root/comfy/main.py" \
-    --base-directory "$root/state" --listen 127.0.0.1 --port 8191 \
+exec "$NARRATION_ENV_ROOT/comfy/bin/python" "$root/comfy/main.py" \
+    --base-directory "$root/state" --listen 127.0.0.1 --port "${NARRATION_PORT:-8191}" \
     --disable-all-custom-nodes --whitelist-custom-nodes TubeAiFolwNarration \
     --disable-api-nodes "${device[@]}"

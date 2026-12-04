@@ -19,6 +19,7 @@ class VoiceGenerationTask(SQLModel, table=True):
     voice_profile_name: str
     text: str
     output_filename: str
+    display_name: str | None = None
     output_path: str | None = None
     duration: float | None = None
     status: str = "queued"

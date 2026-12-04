@@ -159,6 +159,7 @@ def serialize_task(session: Session, task: VoiceGenerationTask) -> dict:
         data = task.model_dump()
         plan = session.get(VideoPlan, task.plan_id) if task.plan_id else None
         data["video_title"] = plan.title if plan else None
+        data["display_name"] = task.display_name or data["video_title"] or task.output_filename
         profile = _plan_voice(plan) if plan else voice_profile_service.get_profile(session, task.voice_profile_id)
         profile_config = voice_profile_service.load_profile_config(profile) if profile else {}
         data["tts_engine"] = str(profile_config.get("tts_engine") or "qwen3_tts")

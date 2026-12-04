@@ -4,8 +4,10 @@ import { checkNarration, createNarrationTest, listNarrationTests, narrationAudio
   type NarrationReadiness, type NarrationTest } from '../api/cloudTts'
 import { listShotImageConnections, type ShotImageConnection } from '../api/shotBooks'
 import { listVoices, type VoiceProfile } from '../api/voices'
+import { listCloudGPUInstances, type CloudGPUInstance } from '../api/cloudGpu'
 
 const connections = ref<ShotImageConnection[]>([])
+const managedInstances = ref<CloudGPUInstance[]>([])
 const voices = ref<VoiceProfile[]>([])
 const tasks = ref<NarrationTest[]>([])
 const connectionPort = ref<number>()
@@ -33,19 +35,20 @@ const statusLabels: Record<string, string> = {
 }
 const engineName = (voice: VoiceProfile) => voice.tts_engine === 'index_tts' ? 'IndexTTS' : 'CosyVoice2'
 const selectedVoice = computed(() => voices.value.find(voice => voice.id === voiceId.value))
+const managed = computed(() => managedInstances.value.find(row => row.visual_port === connectionPort.value))
 const connection = computed(() => ({
   connection_port: connectionPort.value || 0,
-  local_port: localPort.value,
+  local_port: managed.value?.narration_local_port ?? localPort.value,
 }))
 const validPorts = computed(() => connection.value.connection_port > 0 &&
-  Number.isInteger(localPort.value) && localPort.value >= 1024 && localPort.value <= 65535)
+  Number.isInteger(connection.value.local_port) && connection.value.local_port >= 1024 && connection.value.local_port <= 65535)
 const engineReady = computed(() => selectedVoice.value &&
   readiness.value?.engines[engineName(selectedVoice.value)])
 const canSubmit = computed(() => validPorts.value && engineReady.value && !!text.value.trim() &&
   (!requireGpu.value || readiness.value?.cuda_visible) &&
   (!align.value || readiness.value?.alignment) && !checking.value && !submitting.value)
 
-watch([connectionPort, localPort], () => {
+watch(connection, () => {
   readiness.value = undefined
   actionError.value = ''
 })
@@ -54,8 +57,9 @@ async function loadSetup() {
   loading.value = true
   setupError.value = ''
   try {
-    const [allConnections, allVoices] = await Promise.all([listShotImageConnections(), listVoices()])
+    const [allConnections, allVoices, instances] = await Promise.all([listShotImageConnections(), listVoices(), listCloudGPUInstances()])
     connections.value = allConnections.filter(row => row.ssh_host && row.ssh_user)
+    managedInstances.value = instances
     voices.value = allVoices.filter(voice =>
       (voice.tts_engine === 'index_tts' && voice.language === 'zh-CN') ||
       (voice.tts_engine === 'cosyvoice' && voice.language === 'yue-HK'))
@@ -159,14 +163,15 @@ onUnmounted(() => {
             </select>
           </label>
           <label>本地配音转发端口
-            <input v-model.number="localPort" type="number" min="1024" max="65535" :disabled="checking || submitting">
+            <input v-if="managed" :value="managed.narration_local_port" type="number" readonly>
+            <input v-else v-model.number="localPort" type="number" min="1024" max="65535" :disabled="checking || submitting">
           </label>
         </div>
         <div class="test-actions">
           <button type="button" :disabled="!validPorts || checking || submitting" @click="check">
             {{ checking ? '正在检测…' : '检测配音连接' }}
           </button>
-          <span>远端配音端口 8191</span>
+          <span>远端配音端口 {{ managed?.narration_remote_port ?? 8191 }}</span>
         </div>
         <p v-if="readiness" role="status">
           实例设备 {{ readiness.devices.join('、') || '未报告' }}。

@@ -13,6 +13,7 @@ from app.config import get_settings
 from app.database import get_session
 from app.infrastructure.output_names import new_record_id
 from app.integrations import comfyui, ssh_tunnel
+from app.models.cloud_gpu import CloudGPUInstance
 from app.models.cloud_tts import CloudTTSTest
 from app.models.shot_image import ShotImageConnection
 from app.services.narration import cloud_tts, voice_profile_service as voices
@@ -77,6 +78,9 @@ def create_test(payload: CreateTest, session: Session = Depends(get_session)):
     connection = session.get(ShotImageConnection, payload.connection_port)
     if not connection or not connection.ssh_host or not connection.ssh_user:
         raise HTTPException(422, "请选择已保存的 SSH 连接。")
+    instance = session.get(CloudGPUInstance, payload.connection_port)
+    if instance and payload.local_port != instance.narration_local_port:
+        raise HTTPException(422, "请使用该 GPU 实例已保存的配音转发端口。")
     if session.get(ShotImageConnection, payload.local_port):
         raise HTTPException(409, "本地转发端口与现有 ComfyUI 连接冲突。")
     profile = voices.get_profile(session, payload.voice_id)

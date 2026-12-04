@@ -17,8 +17,10 @@ from app.database import engine
 from app.infrastructure import credential_store
 from app.infrastructure.file_storage import ensure_inside_workspace
 from app.integrations import comfyui, ssh_tunnel
+from app.models.cloud_gpu import CloudGPUInstance
 from app.models.cloud_tts import CloudTTSTest
 from app.models.shot_image import ShotImageConnection
+from app.services import cloud_gpu
 from app.services.narration.forced_subtitles import srt_from_spoken_alignment, spoken_alignment_text
 
 REMOTE_PORT = 8191
@@ -37,6 +39,13 @@ def open_connection(session: Session, connection_port: int, local_port: int) -> 
     row = session.get(ShotImageConnection, connection_port)
     if not row or not row.ssh_host or not row.ssh_user:
         raise comfyui.ComfyError("请选择已保存的 SSH 连接。")
+    instance = session.get(CloudGPUInstance, connection_port)
+    if instance and local_port != instance.narration_local_port:
+        raise comfyui.ComfyError("请使用该 GPU 实例已保存的配音转发端口。")
+    if not instance and session.exec(select(CloudGPUInstance.visual_port).where(
+        CloudGPUInstance.narration_local_port == local_port,
+    )).first() is not None:
+        raise comfyui.ComfyError("该配音转发端口已绑定到其他 GPU 实例。")
     if session.get(ShotImageConnection, local_port):
         raise comfyui.ComfyError("配音转发端口与现有 ComfyUI 连接冲突，请更换本地端口。")
     password = None
@@ -44,7 +53,8 @@ def open_connection(session: Session, connection_port: int, local_port: int) -> 
         password = credential_store.load_secret(row.ssh_password_credential_id)
         if not password:
             raise comfyui.ComfyError("SSH 登录密码缺失，请重新保存连接。")
-    target = ssh_tunnel.Target(row.ssh_host, row.ssh_user, row.ssh_port, REMOTE_PORT)
+    remote_port = instance.narration_remote_port if instance else REMOTE_PORT
+    target = ssh_tunnel.Target(row.ssh_host, row.ssh_user, row.ssh_port, remote_port)
     ssh_tunnel.tunnels.ensure(local_port, target, password=password)
     return comfyui.client(local_port, "")
 
@@ -54,7 +64,7 @@ def readiness(http: httpx.Client) -> dict:
     response = http.get("/tubeaifolw/narration/readiness")
     response.raise_for_status()
     data = response.json()
-    if data.get("protocol") != 1:
+    if not isinstance(data, dict) or data.get("protocol") != 1:
         raise comfyui.ComfyError("请更新独立配音实例的 TubeAiFolw 节点。")
     response = http.get("/object_info")
     response.raise_for_status()
@@ -104,6 +114,10 @@ def _submit(session: Session, http: httpx.Client, task: CloudTTSTest) -> None:
     result = response.json()
     if (result.get("name"), result.get("subfolder"), result.get("type")) != (filename, "", "input"):
         raise comfyui.ComfyError("云端没有确认保存参考音频。")
+    cloud_gpu.lock_database(session)
+    if not cloud_gpu.can_submit_locked(session, task.connection_port, "narration"):
+        session.rollback()
+        return
     task.status = "submitting"
     task.updated_at = time.time()
     session.commit()
@@ -231,6 +245,12 @@ def process_next(session: Session) -> bool:
     if task is None:
         return False
     phase = task.status
+    if phase == "queued" and not cloud_gpu.prepare_dispatch(session, task.connection_port, "narration"):
+        session.exec(update(CloudTTSTest).where(
+            CloudTTSTest.id == task.id, CloudTTSTest.status == "queued", CloudTTSTest.next_check <= now,
+        ).values(next_check=time.time() + cloud_gpu.RETRY_SECONDS))
+        session.commit()
+        return True
     claimed = session.exec(update(CloudTTSTest).where(
         CloudTTSTest.id == task.id, CloudTTSTest.status == phase, CloudTTSTest.next_check == task.next_check,
     ).values(next_check=now + 120))

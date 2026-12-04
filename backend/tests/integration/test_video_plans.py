@@ -2,14 +2,52 @@ from types import SimpleNamespace
 
 import pytest
 from fastapi import HTTPException
+from pydantic import ValidationError
 from sqlalchemy import event
 from sqlmodel import Session, create_engine
 
 from app import database
-from app.api import standard_prompts, video_plans, voice_generation
+from app.api import shot_books, standard_prompts, video_plans, voice_generation
 from app.models.narration import VoiceProfile
 from app.models.video_plan import TRANSCRIPT_PROMPT_KEY
 from app.services.narration import voice_generation_queue as queue
+
+
+def test_rename_historical_voice_task_after_upgrade(tmp_path, monkeypatch):
+    engine = create_engine(f"sqlite:///{tmp_path / 'legacy.db'}")
+    monkeypatch.setattr(database, "engine", engine)
+    monkeypatch.setattr(queue, "get_settings", lambda: SimpleNamespace(workspace_dir=tmp_path))
+    database._apply_migrations(target_version=53)
+    wav = tmp_path / "original.wav"
+    wav.write_bytes(b"RIFF")
+    with engine.begin() as connection:
+        connection.exec_driver_sql(
+            "INSERT INTO voice_generation_tasks "
+            "(id, voice_profile_id, voice_profile_name, text, output_filename, output_path, "
+            "status, queue_sequence, attempt_count, created_at, updated_at) "
+            "VALUES ('old', 'voice', 'Narrator', 'Script', ?, ?, 'completed', 1, 1, '', '')",
+            (wav.name, str(wav)),
+        )
+    database._apply_migrations()
+
+    with pytest.raises(ValidationError):
+        voice_generation.TaskRename(display_name="  ")
+    payload = voice_generation.TaskRename(display_name="  新名称  ")
+    with Session(engine) as session:
+        assert voice_generation.list_tasks(limit=100, session=session)["data"][0]["display_name"] == wav.name
+        with pytest.raises(HTTPException) as error:
+            voice_generation.rename_task("missing", payload, session)
+        assert error.value.status_code == 404
+        session.rollback()
+        assert voice_generation.rename_task("old", payload, session)["data"]["display_name"] == "新名称"
+
+    with Session(engine) as session:
+        task = voice_generation.list_tasks(limit=100, session=session)["data"][0]
+        assert (task["display_name"], task["output_filename"], task["status"]) == ("新名称", wav.name, "completed")
+        assert shot_books.list_voice_tasks(session)["data"] == [{"id": "old", "title": "新名称"}]
+        audio = voice_generation.get_audio("old", download=True, session=session)
+        assert audio.path.read_bytes() == b"RIFF"
+        assert audio.headers["content-disposition"] == 'attachment; filename="original.wav"'
 
 
 @pytest.mark.parametrize("direct", [False, True])
@@ -131,6 +169,12 @@ def test_plan_feeds_tts_queue_and_keeps_segment_results(tmp_path, monkeypatch, d
         session.expire_all()
         completed = queue.list_tasks(session)[0]
         assert completed["status"] == "completed"
+        assert completed["display_name"] == payload.title
+        renamed = voice_generation.rename_task(
+            task_id, voice_generation.TaskRename(display_name="新配音名称"), session
+        )["data"]
+        assert renamed["display_name"] == "新配音名称"
+        assert renamed["video_title"] == payload.title
         assert [row["text"] for row in completed["segments"]] == final_texts
         assert voice_generation.get_audio(task_id, session=session).path == tmp_path / "narration.wav"
         assert completed["subtitle_error"] == subtitle_error

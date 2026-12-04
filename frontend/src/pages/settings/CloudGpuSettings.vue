@@ -2,6 +2,7 @@
 import { computed, nextTick, onMounted, onUnmounted, reactive, ref } from 'vue'
 import { RefreshCw, Power, Square, X, ScrollText, Clock } from 'lucide-vue-next'
 import ComputePowerSchedules from '../../components/ComputePowerSchedules.vue'
+import CloudGPUDispatch from '../../components/CloudGPUDispatch.vue'
 import CloudGenerationSettings from '../../components/common/CloudGenerationSettings.vue'
 import { confirmAction } from '../../services/feedback'
 import { ApiError } from '../../api/client'
@@ -192,6 +193,7 @@ onUnmounted(() => { disposed = true })
       </section>
     </section>
 
+    <CloudGPUDispatch :resources="resources" />
     <CloudGenerationSettings />
     <dialog v-if="logTarget" ref="logDialog" class="log-drawer" aria-labelledby="gpu-log-title" @close="logTarget = null"><div class="section-heading"><h2 id="gpu-log-title">操作日志</h2><button autofocus aria-label="关闭操作日志" @click="logDialog?.close()"><X :size="18" /></button></div><p>{{ logTarget.connection.name }} · {{ logTarget.name || logTarget.instance_id }}</p><p class="muted">{{ logTarget.instance_id }} · 本次页面会话全部操作记录</p><p v-if="!logs.length" class="empty">此实例暂无操作记录。</p><ol class="log-list"><li v-for="(entry, index) in logs" :key="index"><time>{{ entry.time }}</time><strong>{{ entry.operation }}</strong><p>{{ entry.result }}</p></li></ol></dialog>
     <ComputePowerSchedules v-if="scheduleTarget" :instance="scheduleTarget" :connection-id="scheduleTarget.connection.id"

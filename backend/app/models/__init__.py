@@ -1,3 +1,4 @@
+from app.models.cloud_gpu import CloudGPUInstance
 from app.models.cloud_tts import CloudTTSTest
 from app.models.compute import ComputeConnection, ComputePowerSchedule
 from app.models.narration import VoiceProfile
@@ -11,6 +12,7 @@ __all__ = [
     "BOOK_TABLES",
     "BookAssetImage",
     "CloudTTSTest",
+    "CloudGPUInstance",
     "ComputeConnection",
     "ComputePowerSchedule",
     "ShotGenerationDefaults",

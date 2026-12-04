@@ -1,13 +1,14 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { onBeforeRouteLeave } from 'vue-router'
-import { AudioLines, CheckCircle2, ChevronLeft, ChevronRight, Clock3, Copy, Download, FileText, Loader2, MoreVertical, Pause, Play, Plus, RefreshCw, RotateCcw, Search, Trash2, X, XCircle } from 'lucide-vue-next'
+import { AudioLines, CheckCircle2, ChevronLeft, ChevronRight, Clock3, Copy, Download, FileText, Loader2, MoreVertical, Pause, Pencil, Play, Plus, RefreshCw, RotateCcw, Search, Trash2, X, XCircle } from 'lucide-vue-next'
 import { listVoices, type VoiceProfile } from '../api/voices'
 import { voiceTagText } from '../utils/tts'
 import {
   deleteVoiceGenerationTask,
   listVoiceGenerationTasks,
   pauseVoiceGenerationTask,
+  renameVoiceGenerationTask,
   resumeVoiceGenerationTask,
   voiceGenerationAudioUrl,
   voiceGenerationSegmentAudioUrl,
@@ -47,6 +48,14 @@ const taskPanel = ref<TaskPanel>('details')
 const drawerCopyFeedback = ref('')
 const taskMenuId = ref('')
 let taskMenuTrigger: HTMLButtonElement | null = null
+const renameDialog = ref<HTMLDialogElement | null>(null)
+const renameInput = ref<HTMLInputElement | null>(null)
+const renameTaskId = ref('')
+const originalTaskName = ref('')
+const taskName = ref('')
+const renameError = ref('')
+const renaming = ref(false)
+const canRename = computed(() => !!taskName.value.trim() && taskName.value.trim() !== originalTaskName.value)
 const audioErrors = ref<Record<string, boolean>>({})
 let playingAudio: HTMLAudioElement | null = null
 const operatingTaskId = ref('')
@@ -152,7 +161,8 @@ const filteredTasks = computed(() => {
   const query = taskSearch.value.trim().toLocaleLowerCase()
   const priority: Record<string, number> = { running: 0, queued: 1, paused: 2, failed: 3, completed: 4 }
   return tasks.value.filter(task => statusFilter.value === 'all' || task.status === statusFilter.value)
-    .filter(task => !query || [task.id, task.video_title || '', task.output_filename, task.voice_profile_name, task.text].some(value => value.toLocaleLowerCase().includes(query)))
+    .filter(task => !query || [task.id, task.display_name, task.video_title || '', task.output_filename, task.voice_profile_name, task.text]
+      .some(value => value.toLocaleLowerCase().includes(query)))
     .slice().sort((a, b) => (priority[a.status] ?? 9) - (priority[b.status] ?? 9) || (a.status === 'queued' && b.status === 'queued' ? a.queue_sequence - b.queue_sequence : new Date(b.created_at).getTime() - new Date(a.created_at).getTime()))
 })
 const totalPages = computed(() => Math.max(1, Math.ceil(filteredTasks.value.length / pageSize.value)))
@@ -450,6 +460,37 @@ function replaceTask(task: VoiceGenerationTask) {
   tasks.value = tasks.value.map(item => item.id === task.id ? task : item)
 }
 
+function openRename(task: VoiceGenerationTask) {
+  closeTaskMenu(true)
+  renameTaskId.value = task.id
+  originalTaskName.value = task.display_name
+  taskName.value = task.display_name
+  renameError.value = ''
+  renameDialog.value?.showModal()
+  renameInput.value?.select()
+}
+
+function closeRename() {
+  if (!renaming.value) renameDialog.value?.close()
+}
+
+async function saveTaskName() {
+  if (renaming.value || !canRename.value) return
+  renaming.value = true
+  renameError.value = ''
+  try {
+    const task = await renameVoiceGenerationTask(renameTaskId.value, taskName.value.trim())
+    replaceTask(task)
+    renameDialog.value?.close()
+    notify({ title: '配音任务已重命名', tone: 'success' })
+    void refreshAfterMutation()
+  } catch (err) {
+    renameError.value = message(err, '重命名失败，请稍后重试。')
+  } finally {
+    renaming.value = false
+  }
+}
+
 async function pauseTask(task: VoiceGenerationTask) {
   if (operationBusy.value) return
   operatingTaskId.value = task.id
@@ -483,7 +524,7 @@ async function deleteTask(task: VoiceGenerationTask) {
   taskConfirming.value = true
   const confirmed = await confirmAction({
     title: '删除配音任务',
-    description: `确定删除“${task.output_filename}”吗？`,
+    description: `确定删除“${task.display_name}”吗？`,
     detail: '任务记录将永久删除，已有生成文件会移入系统回收站。' + (task.plan_id ? ' 保存的视频计划可再次提交。' : ''),
     confirmText: '删除任务',
     tone: 'danger',
@@ -731,7 +772,7 @@ onBeforeUnmount(() => {
         <article v-for="task in pagedTasks" :key="task.id" class="task-card" :class="{ selected: taskDrawerId === task.id }">
           <header class="task-heading">
             <div class="task-title">
-              <h3>{{ task.video_title || task.output_filename }}</h3>
+              <h3>{{ task.display_name }}</h3>
               <p>{{ task.voice_profile_name }} · {{ voiceTagText(task.tts_engine, task.language) }} · {{ taskSegmentCount(task) }} 段</p>
             </div>
             <span class="task-status" :class="task.status">
@@ -796,10 +837,11 @@ onBeforeUnmount(() => {
                 <button v-if="task.status === 'paused' || task.status === 'failed'" class="voice-button compact" type="button" :disabled="operationBusy" @click="resumeTask(task)"><RotateCcw :size="14" /> {{ operatingTaskId === task.id ? '正在处理…' : task.status === 'failed' ? '重试' : '继续' }}</button>
               </div>
               <div class="task-menu" @keydown.esc.stop="closeTaskMenu(true)">
-                <button class="voice-button compact square" type="button" :aria-label="`更多操作：${task.video_title || task.output_filename}`"
+                <button class="voice-button compact square" type="button" :aria-label="`更多操作：${task.display_name}`"
                   :aria-expanded="taskMenuId === task.id" :aria-controls="taskMenuId === task.id ? `task-menu-${task.id}` : undefined"
                   @click="toggleTaskMenu(task.id, $event)"><MoreVertical :size="17" /></button>
                 <div v-if="taskMenuId === task.id" :id="`task-menu-${task.id}`" class="task-menu-items">
+                  <button class="voice-button" type="button" aria-haspopup="dialog" @click="openRename(task)"><Pencil :size="15" /> 重命名</button>
                   <button class="voice-button" type="button" @click="closeTaskMenu(true); copyText(task.id, '任务 ID 已复制')"><Copy :size="15" /> 复制任务 ID</button>
                   <button class="voice-button" type="button" @click="closeTaskMenu(true); copyText(task.text, '逐字稿已复制')"><Copy :size="15" /> 复制逐字稿</button>
                   <button v-if="task.status !== 'running'" class="voice-button danger" type="button" :disabled="operationBusy"
@@ -826,7 +868,7 @@ onBeforeUnmount(() => {
       <template v-if="drawerTask">
         <header class="plan-drawer-header">
           <div>
-            <h2 id="voice-task-drawer-title" ref="taskDrawerHeading" tabindex="-1">{{ drawerTask.video_title || drawerTask.output_filename }}</h2>
+            <h2 id="voice-task-drawer-title" ref="taskDrawerHeading" tabindex="-1">{{ drawerTask.display_name }}</h2>
             <p>{{ drawerTask.voice_profile_name }} · {{ voiceTagText(drawerTask.tts_engine, drawerTask.language) }} · {{ taskSegmentCount(drawerTask) }} 段</p>
           </div>
           <button class="voice-button square compact" type="button" aria-label="关闭任务详情" @click="closeTaskDrawer()"><X :size="18" /></button>
@@ -877,6 +919,19 @@ onBeforeUnmount(() => {
         </footer>
       </template>
     </dialog>
+    <dialog ref="renameDialog" class="task-rename-dialog" aria-labelledby="task-rename-title" @cancel.prevent="closeRename">
+      <form @submit.prevent="saveTaskName">
+        <h2 id="task-rename-title">重命名配音任务</h2>
+        <label for="task-rename-input">任务名称</label>
+        <input id="task-rename-input" ref="renameInput" v-model="taskName" required maxlength="200" autofocus
+          :readonly="renaming" :aria-describedby="renameError ? 'task-rename-error' : undefined" @input="renameError = ''" />
+        <p v-if="renameError" id="task-rename-error" class="invalid" role="alert">{{ renameError }}</p>
+        <div class="task-rename-actions">
+          <button class="voice-button" type="button" :disabled="renaming" @click="closeRename">取消</button>
+          <button class="voice-button primary" type="submit" :disabled="!canRename || renaming">{{ renaming ? '保存中…' : '保存' }}</button>
+        </div>
+      </form>
+    </dialog>
   </section>
 </template>
 <style scoped>
@@ -921,6 +976,20 @@ onBeforeUnmount(() => {
 }
 .voice-plan-drawer[open] { animation: plan-drawer-slide .18s ease-out; display: flex; flex-direction: column; }
 .voice-plan-drawer::backdrop { background: #19294455; }
+.task-rename-dialog {
+  background: #fff;
+  border: 1px solid var(--voice-border);
+  border-radius: 12px;
+  box-sizing: border-box;
+  color: var(--voice-text);
+  padding: 24px;
+  width: min(420px, calc(100% - 32px));
+}
+.task-rename-dialog::backdrop { background: #19294455; }
+.task-rename-dialog form { display: grid; gap: 12px; }
+.task-rename-dialog h2 { font-size: 20px; margin: 0 0 4px; }
+.task-rename-dialog p { margin: 0; }
+.task-rename-actions { display: flex; gap: 8px; justify-content: flex-end; margin-top: 4px; }
 :global(body:has(.voice-plan-drawer[open])) { overflow: hidden; }
 @keyframes plan-drawer-slide { from { transform: translateX(100%); } }
 .plan-drawer-header {

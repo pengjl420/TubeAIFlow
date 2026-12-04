@@ -1,6 +1,8 @@
 """ComfyUI nodes for the isolated TubeAiFolw narration instance."""
 
+import asyncio
 import json
+import os
 import subprocess
 import tempfile
 import uuid
@@ -15,12 +17,35 @@ from server import PromptServer
 
 ROOT = Path(__file__).resolve().parents[3]
 MODELS = Path("/root/ComfyUI/models/TTS")
+ENV_ROOT = Path(os.environ.get("NARRATION_ENV_ROOT", ROOT / "env"))
+
+
+def managed_gpu_status():
+    uuid = os.environ.get("NARRATION_MANAGED_GPU_UUID")
+    if not uuid:
+        return {}
+    try:
+        output = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=uuid,memory.used", "--format=csv,noheader,nounits"],
+            text=True, timeout=3,
+        )
+        actual_uuid, used = map(str.strip, output.strip().split(","))
+        if actual_uuid == uuid:
+            return {"gpu_uuid": uuid, "vram_used_mib": int(used)}
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    return {}
+
+
+@PromptServer.instance.routes.get("/tubeaifolw/narration/gpu")
+async def gpu(_request):
+    return web.json_response(await asyncio.to_thread(managed_gpu_status))
 
 
 @PromptServer.instance.routes.get("/tubeaifolw/narration/readiness")
 async def readiness(_request):
     def files_present(engine, model_dir, weights, *required):
-        return ((ROOT / "env" / engine / "bin" / "python").is_file()
+        return ((ENV_ROOT / engine / "bin" / "python").is_file()
                 and all(path.is_file() for path in required)
                 and all((MODELS / model_dir / name).is_file() for name in weights))
 
@@ -44,7 +69,7 @@ async def readiness(_request):
 
 
 def run_engine(engine, args):
-    executable = ROOT / "env" / engine / "bin" / "python"
+    executable = ENV_ROOT / engine / "bin" / "python"
     script = ROOT / "runners" / args[0]
     if not executable.is_file():
         raise RuntimeError(f"Missing isolated Python environment: {engine}")

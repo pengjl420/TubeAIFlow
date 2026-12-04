@@ -6,6 +6,7 @@ export interface VoiceGenerationTask {
   id: string
   plan_id?: string | null
   video_title?: string | null
+  display_name: string
   voice_profile_id: string
   voice_profile_name: string
   tts_engine: import('./voices').VoiceTtsEngine
@@ -48,6 +49,12 @@ export async function listVoiceGenerationTasks(limit = 100) {
 
 export async function pauseVoiceGenerationTask(taskId: string) {
   return unwrap<VoiceGenerationTask>(await apiClient.post(`/tools/voice-generation/tasks/${taskId}/pause`))
+}
+
+export async function renameVoiceGenerationTask(taskId: string, displayName: string) {
+  return unwrap<VoiceGenerationTask>(
+    await apiClient.patch(`/tools/voice-generation/tasks/${taskId}`, { display_name: displayName }),
+  )
 }
 
 export async function resumeVoiceGenerationTask(taskId: string) {

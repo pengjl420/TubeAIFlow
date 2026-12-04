@@ -67,6 +67,28 @@ def schedules(client):
     return {row["action"]: row for row in client.get(ROOT, params={"instance_id": "gpu"}).json()["data"]}
 
 
+def test_busy_shutdown_is_deferred_and_can_run_after_drain(setup_scheduler, monkeypatch):
+    client, state, _ = setup_scheduler
+    state.instance = "Running"
+    assert client.post(ROOT, json={"instance_id": "gpu", "stop_at": at(state.now + 30)}).status_code == 201
+
+    def busy(*_):
+        raise compute.cloud_gpu.InstanceBusy("等待配音完成")
+
+    monkeypatch.setattr(compute.cloud_gpu, "reserve_shutdown", busy)
+    state.now += 30
+    run_worker()
+    assert not state.calls
+    assert schedules(client)["stop"]["status"] == "pending"
+    assert schedules(client)["stop"]["result"] == "等待配音完成"
+
+    monkeypatch.setattr(compute.cloud_gpu, "reserve_shutdown", lambda *_: None)
+    state.now += 5
+    run_worker()
+    assert state.calls == ["stop"]
+    assert schedules(client)["stop"]["status"] == "accepted"
+
+
 def test_due_operations_are_claimed_once_and_results_persist(setup_scheduler):
     client, state, _ = setup_scheduler
     start, stop = state.now + 30, state.now + 120

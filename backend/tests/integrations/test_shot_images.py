@@ -27,6 +27,7 @@ from app.database import get_session
 from app.infrastructure import ffmpeg
 from app.integrations import comfyui, ssh_password, ssh_tunnel
 from app.main import app
+from app.models.cloud_gpu import CloudGPUInstance
 from app.models.shot_book import (
     BookAsset, BookAssetImage, BookCue, BookIssue, BookShot, BookShotAsset, BookShotCue, ShotBook,
 )
@@ -40,7 +41,7 @@ from app.services import shot_image_queue as queue
 def setup(tmp_path, monkeypatch):
     engine = create_engine(f"sqlite:///{tmp_path / 'db.sqlite'}")
     for model in (VideoPlan, VoiceGenerationTask, ShotBook, BookShot, BookAsset, BookAssetImage, BookShotAsset, BookCue, BookShotCue, BookIssue,
-                  ShotImageConnection, ShotGenerationDefaults, ShotImageJob, ShotMediaBatch):
+                  ShotImageConnection, ShotGenerationDefaults, ShotImageJob, ShotMediaBatch, CloudGPUInstance):
         model.__table__.create(engine)
     with Session(engine) as session:
         session.add(ShotBook(id="book", workbook_name="shots.xlsx", project_title="Example", schema_version="1",

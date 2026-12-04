@@ -7,7 +7,7 @@ from uuid import uuid4
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field, SecretStr
-from sqlalchemy import update
+from sqlalchemy import func, update
 from sqlalchemy.dialects.sqlite import insert
 from sqlmodel import Session, select
 
@@ -15,6 +15,7 @@ from app.database import get_session
 from app.infrastructure import credential_store
 from app.integrations import comfy_ltx23, comfyui, ssh_tunnel
 from app.integrations.comfyui import output_dependencies as _output_dependencies
+from app.models.cloud_gpu import CloudGPUInstance
 from app.models.shot_image import ShotGenerationDefaults, ShotImageConnection
 from app.services import shot_image_queue
 from app.services.shot_references import MAX_REFERENCES
@@ -114,6 +115,13 @@ def generation_connection(session: Session, port: int | None) -> ShotImageConnec
 @router.post(CONNECTIONS + "/check")
 def check_connection(payload: TunnelSettings, session: Session = Depends(get_session)):
     row = session.get(ShotImageConnection, payload.port)
+    if row is None and session.exec(select(CloudGPUInstance.visual_port).join(ShotImageConnection).where(
+        (CloudGPUInstance.narration_local_port == payload.port) | (
+            (func.lower(ShotImageConnection.ssh_host) == payload.ssh_host.lower())
+            & (ShotImageConnection.ssh_port == payload.ssh_port)
+        ),
+    )).first() is not None:
+        raise HTTPException(409, "该主机或本地转发端口已用于共享 GPU 调度，请使用已保存的实例。")
     new_token = payload.token.get_secret_value().strip() if payload.token else ""
     if bool(payload.ssh_host) != bool(payload.ssh_user):
         raise HTTPException(422, "应用内 SSH 连接需要主机和用户名。")

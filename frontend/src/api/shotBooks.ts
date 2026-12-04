@@ -44,7 +44,8 @@ export interface BookAsset {
 export interface Reference extends BookAsset { usage_note: string; required: boolean }
 export interface AssetWithDependencies extends BookAsset { required_by: string[] }
 
-export interface BookDetails { book: ShotBook; shots: Shot[]; issues: Issue[] }
+export interface BookDetails { book: ShotBook; shots: Shot[]; issues: Issue[]; voice_title?: string | null }
+export interface ShotBookVoiceTask { id: string; title: string }
 export interface ShotDetails { shot: Shot; cues: Cue[]; references: Reference[] }
 export interface ImportPreview {
   book: ShotBook
@@ -61,15 +62,19 @@ const shotPath = (id: string, shot: string) => `${bookPath(id)}/shots/${encodeUR
 const assetsPath = (book: string) => `${bookPath(book)}/assets`
 const assetPath = (book: string, asset: string) => `${assetsPath(book)}/${encodeURIComponent(asset)}`
 
-async function upload<T>(file: File, action: 'preview' | 'import', projectTitle?: string): Promise<T> {
+async function upload<T>(file: File, action: 'preview' | 'import', projectTitle?: string, voiceTaskId?: string): Promise<T> {
   const form = new FormData()
   form.append('file', file)
   if (projectTitle !== undefined) form.append('project_title', projectTitle)
+  if (voiceTaskId) form.append('voice_task_id', voiceTaskId)
   return unwrap(await apiClient.post(`${base}/${action}`, form, { timeout: 60000 }))
 }
 
 export const previewBook = (file: File) => upload<ImportPreview>(file, 'preview')
-export const importBook = (file: File, projectTitle: string) => upload<ShotBook>(file, 'import', projectTitle)
+export const importBook = (file: File, projectTitle: string, voiceTaskId?: string) =>
+  upload<ShotBook>(file, 'import', projectTitle, voiceTaskId)
+export const listShotBookVoiceTasks = async () =>
+  unwrap<ShotBookVoiceTask[]>(await apiClient.get(`${base}/voice-tasks`))
 export const listBooks = async () => unwrap<ShotBook[]>(await apiClient.get(base))
 export const getBook = async (id: string) => unwrap<BookDetails>(await apiClient.get(bookPath(id)))
 export const renameBook = async (id: string, projectTitle: string) =>
@@ -137,7 +142,6 @@ export interface MediaBatch {
   elapsed_ms: number
   merge_elapsed_ms: number | null
   duration_ms: number | null
-  has_narration: boolean
 }
 interface BatchStage { status: string; error: string; elapsed_ms: number | null }
 export interface MediaBatchDetails extends MediaBatch {
@@ -146,21 +150,14 @@ export interface MediaBatchDetails extends MediaBatch {
   items: { shot_id: string; image: BatchStage | null; video: BatchStage | null }[]
   has_recoverable_jobs: boolean
 }
-export const createMediaBatch = async (book: string, input: ShotImageRequest & { shot_ids?: string[]; narration_id?: string }) =>
+export const createMediaBatch = async (book: string, input: ShotImageRequest & { shot_ids?: string[] }) =>
   unwrap<MediaBatch>(await apiClient.post(mediaBatches(book), input, { timeout: 120000 }))
-export const uploadBatchNarration = async (book: string, file: File, batchId?: string) => {
-  const form = new FormData()
-  form.append('file', file)
-  return unwrap<{ id: string; duration_ms: number }>(await apiClient.post(`${mediaBatches(book)}/narration`, form, {
-    params: { batch_id: batchId }, timeout: 600000,
-  }))
-}
 export const listMediaBatches = async (book: string) =>
   unwrap<MediaBatch[]>(await apiClient.get(mediaBatches(book)))
 export const getMediaBatch = async (book: string, id: string) =>
   unwrap<MediaBatchDetails>(await apiClient.get(`${mediaBatches(book)}/${encodeURIComponent(id)}`))
 export const updateMediaBatch = async (book: string, id: string, action: 'pause' | 'resume' | 'merge',
-  input?: { narration_id?: string; use_latest_videos?: boolean }) =>
+  input?: { use_latest_videos?: boolean }) =>
   unwrap<MediaBatch>(await apiClient.post(`${mediaBatches(book)}/${encodeURIComponent(id)}/${action}`, input))
 export const mediaBatchVideoUrl = (book: string, id: string) =>
   `${API_BASE_URL}${mediaBatches(book)}/${encodeURIComponent(id)}/video`

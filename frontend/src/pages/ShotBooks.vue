@@ -136,12 +136,12 @@ const dirty = computed(() => fields.some(({ key }) => draft.value?.[key] !== det
 const {
   batchQuery, batchMatches, allBatchMatchesSelected, toggleBatchMatches, batchBusy,
   batchConnection, batchConfigLoading, batchConfigError, batchScope, batchShots,
-  batchNarrationFile, mergeNarrationFile, useLatestVideos, batchHistory, batchId,
+  useLatestVideos, batchHistory, batchId,
   batchDetails, batchRefreshError, batchResult, activeBatch, canPauseBatch,
   batchHistoryError, overviewBatch, queuedBatches,
-  batchCount, canAddBatchNarration, canAddMergeNarration, batchCompleted, batchLabels,
+  batchCount, batchCompleted, batchLabels,
   batchStatus, batchBlock, batchHasLoaded, refreshBatchConfig, refreshBatches,
-  resetBatchState, selectedFile, submitBatch, changeBatch,
+  resetBatchState, submitBatch, changeBatch,
   batchTime,
 } = useShotMediaBatches({ book, batchMode, dirty, assetBusy, deleting })
 const batchOverviewLabel = computed(() => {
@@ -672,6 +672,7 @@ async function remove(shotId?: string) {
             <span>{{ book.book.workbook_name }}</span>
             <span v-if="book.book.source_name">{{ book.book.source_name }}</span>
             <span v-if="book.book.aspect_ratio">{{ book.book.aspect_ratio }}</span>
+            <span v-if="book.voice_title">关联配音 · {{ book.voice_title }}</span>
             <span>{{ book.shots.length }} 镜</span>
           </p>
         </div>
@@ -902,10 +903,6 @@ async function remove(shotId?: string) {
               </div>
               <details class="merge-options">
                 <summary>{{ batchDetails.status === 'merge_failed' ? '重试合并' : '重新合并' }}</summary>
-                <label v-if="canAddMergeNarration">{{ batchDetails.has_narration ? '替换完整配音（可选）' : '添加完整配音（可选）' }}
-                  <input type="file" accept="audio/*,.wav,.mp3,.m4a,.flac,.ogg,.aac" :disabled="batchBusy || !!activeBatch"
-                    @change="mergeNarrationFile = selectedFile($event)">
-                </label>
                 <label><input v-model="useLatestVideos" type="checkbox" :disabled="batchBusy || !!activeBatch"> 使用各镜头最新归档视频</label>
                 <button type="button" :disabled="batchBusy || !!activeBatch || deleting" @click="changeBatch('merge')">
                   {{ batchDetails.status === 'merge_failed' ? '重试合并' : '重新合并' }}
@@ -975,22 +972,9 @@ async function remove(shotId?: string) {
               </label>
             </div>
           </div>
-          <div v-if="canAddBatchNarration" class="narration-picker">
-            <strong>完整配音（可选）</strong>
-            <div class="links">
-              <label class="upload-trigger asset-upload">
-                <Upload :size="16" /> {{ batchNarrationFile ? '更换音频文件' : '选择音频文件' }}
-                <input type="file" aria-label="完整配音" accept="audio/*,.wav,.mp3,.m4a,.flac,.ogg,.aac"
-                  :disabled="batchBusy" @change="batchNarrationFile = selectedFile($event); ($event.target as HTMLInputElement).value = ''">
-              </label>
-              <button v-if="batchNarrationFile" type="button" :disabled="batchBusy" @click="batchNarrationFile = undefined">移除音频</button>
-            </div>
-            <small v-if="batchNarrationFile" role="status">{{ batchNarrationFile.name }}</small>
-          </div>
           <details class="disclosure">
             <summary>合并配置与时长规则</summary>
-            <p>图片全部归档后生成视频。合并时按分镜裁切至 30 fps，上传完整配音后用它作为成片音轨。</p>
-            <p v-if="canAddBatchNarration">配音比末镜最多长 1 秒时，用末帧补齐片尾。</p>
+            <p>图片全部归档后生成视频。合并时按分镜裁切至 30 fps，导出无音轨 MP4。</p>
           </details>
           <p v-if="batchBlock" class="notice">
             {{ batchConfigError || batchBlock }}
@@ -1289,7 +1273,6 @@ progress.complete { accent-color: #218162; }
 .batch-controls { flex: 1; overflow: auto; overscroll-behavior: contain; padding: 16px 22px; }
 .batch-controls fieldset { border: 0; padding: 0; margin: 0 0 12px; min-width: 0; }
 .batch-controls legend { padding: 0; margin-bottom: 8px; font-weight: 650; }
-.narration-picker { display: grid; gap: 8px; overflow-wrap: anywhere; }
 .upload-trigger { display: inline-flex; align-items: center; gap: 6px; min-height: 36px; padding: 6px 11px; border: 1px solid var(--line); border-radius: 8px; cursor: pointer; }
 .picker-toolbar { margin-top: 8px; }
 .picker-toolbar small { margin-right: auto; }

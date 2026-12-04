@@ -12,6 +12,7 @@ class ShotBook(SQLModel, table=True):
     workbook_name: str
     workbook_sha256: str | None = None
     project_title: str
+    voice_task_id: str | None = Field(default=None, foreign_key="voice_generation_tasks.id", ondelete="SET NULL")
     archive_name: str = Field(default="", sa_column_kwargs={"server_default": ""})
     schema_version: str
     source_kind: str

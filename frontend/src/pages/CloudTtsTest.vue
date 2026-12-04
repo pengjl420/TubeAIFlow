@@ -142,7 +142,7 @@ onUnmounted(() => {
 
 <template>
   <div class="narration-page">
-    <header><h1>云 GPU 配音测试</h1></header>
+    <header><h1>云配音</h1></header>
     <form class="test-panel" @submit.prevent="submit">
       <section aria-labelledby="narration-connection">
         <h2 id="narration-connection">配音连接</h2>

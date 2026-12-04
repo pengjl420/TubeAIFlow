@@ -10,8 +10,8 @@ const mainContent = ref<HTMLElement>()
 const navigation = [
   { label: '独立工具', items: [
     { to: '/voice-generation', label: '配音生成', icon: Mic2 },
-    { to: '/cloud-tts-test', label: '云 GPU 配音测试', icon: Cloud },
     { to: '/shot-books', label: '分镜管理', icon: Clapperboard },
+    { to: '/cloud-tts-test', label: '云配音', icon: Cloud },
   ] },
   { label: '资源与系统', items: [
     { to: '/voices', label: '音色中心', icon: AudioLines },

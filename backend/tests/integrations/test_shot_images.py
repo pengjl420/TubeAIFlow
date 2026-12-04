@@ -31,13 +31,15 @@ from app.models.shot_book import (
     BookAsset, BookAssetImage, BookCue, BookIssue, BookShot, BookShotAsset, BookShotCue, ShotBook,
 )
 from app.models.shot_image import ShotGenerationDefaults, ShotImageConnection, ShotImageJob, ShotMediaBatch
+from app.models.video_plan import VideoPlan
+from app.models.voice_generation import VoiceGenerationTask
 from app.services import shot_image_queue as queue
 
 
 @pytest.fixture
 def setup(tmp_path, monkeypatch):
     engine = create_engine(f"sqlite:///{tmp_path / 'db.sqlite'}")
-    for model in (ShotBook, BookShot, BookAsset, BookAssetImage, BookShotAsset, BookCue, BookShotCue, BookIssue,
+    for model in (VideoPlan, VoiceGenerationTask, ShotBook, BookShot, BookAsset, BookAssetImage, BookShotAsset, BookCue, BookShotCue, BookIssue,
                   ShotImageConnection, ShotGenerationDefaults, ShotImageJob, ShotMediaBatch):
         model.__table__.create(engine)
     with Session(engine) as session:
@@ -72,9 +74,14 @@ JOBS = "/api/shot-books/book/shots/s1/image-jobs"
 TOKEN = "comfy-test-token"
 
 
-@pytest.mark.parametrize(("project_title", "expected_title"), [(None, "Video.mp4"), ("  自定义分镜  ", "自定义分镜")])
-def test_workbook_import_archives_input_and_deduplicates_by_content(setup, tmp_path, project_title, expected_title):
-    _, engine = setup
+@pytest.mark.parametrize(("project_title", "voice_id", "expected_title"), [
+    (None, None, "Video.mp4"),
+    ("  自定义分镜  ", None, "自定义分镜"),
+    (None, "voice", "配音.wav"),
+    ("  自定义分镜  ", "voice", "自定义分镜"),
+])
+def test_workbook_import_archives_input_and_deduplicates_by_content(setup, tmp_path, project_title, voice_id, expected_title):
+    api, engine = setup
     template_dir = Path(__file__).resolve().parents[3] / "outputs" / "srt-storyboard-v1"
     workbook = load_workbook(next(template_dir.glob("*.xlsx")))
     workbook["项目"]["B3"] = "Video.mp4"
@@ -89,12 +96,25 @@ def test_workbook_import_archives_input_and_deduplicates_by_content(setup, tmp_p
     workbook.save(stream)
     data = stream.getvalue()
 
+    if voice_id:
+        with Session(engine) as session:
+            session.add(VoiceGenerationTask(id=voice_id, voice_profile_id="profile", voice_profile_name="Voice",
+                                            text="Hello", output_filename="配音.wav", queue_sequence=1))
+            session.commit()
+        base = "/api/shot-books"
+        assert api.get(f"{base}/voice-tasks").json()["data"] == [{"id": voice_id, "title": "配音.wav"}]
+        missing = api.post(f"{base}/import", files={"file": ("Storyboard.xlsx", data)},
+                           data={"voice_task_id": "deleted"})
+        assert missing.status_code == 422
+
     with Session(engine) as session:
         imported = shot_books.import_book(
-            UploadFile(io.BytesIO(data), filename="Storyboard.xlsx"), session, project_title=project_title,
+            UploadFile(io.BytesIO(data), filename="Storyboard.xlsx"), session,
+            project_title=project_title, voice_task_id=voice_id,
         )["data"]
         assert re.fullmatch(r"[a-z0-9]{10}", imported.id)
         assert imported.project_title == expected_title
+        assert imported.voice_task_id == voice_id
         assert session.get(BookShot, (imported.id, "S1")) is not None
         archive = tmp_path / "shot-books" / f"{expected_title.removesuffix('.mp4')}__{imported.id}"
         assert (archive / "Storyboard.xlsx").read_bytes() == data
@@ -104,6 +124,13 @@ def test_workbook_import_archives_input_and_deduplicates_by_content(setup, tmp_p
         assert duplicate.id == imported.id
         assert duplicate.project_title == expected_title
         assert list(archive.glob("*.xlsx")) == [archive / "Storyboard.xlsx"]
+        book_id = imported.id
+    if voice_id:
+        url = f"/api/shot-books/{book_id}"
+        assert api.get(url).json()["data"]["voice_title"] == "配音.wav"
+        renamed = api.patch(url, json={"project_title": "另一个分镜名称"}).json()["data"]
+        assert renamed["project_title"] == "另一个分镜名称" and renamed["voice_task_id"] == voice_id
+        assert (archive / "Storyboard.xlsx").is_file()
 
 
 def test_book_rename_updates_list_and_preserves_archive_directory(setup):
@@ -1436,13 +1463,11 @@ def test_media_batch_waits_for_every_image_and_preserves_order_through_merge(set
     assert api.get(f"{url}/{batch_id}").json()["data"]["status"] == "merge_failed"
     assert api.post(f"{url}/{batch_id}/merge").status_code == 200
 
-    def merge(paths, output, _process_id, *, items, narration):
+    def merge(paths, output, _process_id, *, items):
         assert paths == archived_videos
         assert output.name == f"Example__{batch_id}.mp4"
         assert {path.parent for path in paths} == {output.parent / "视频"}
         assert [(item["start_ms"], item["end_ms"]) for item in items] == [(0, 1000), (1000, 2000)]
-        assert narration is None or narration.read_bytes() == b"complete narration"
-        assert narration is None or narration.parent == output.parent / "旁白"
         output.parent.mkdir(parents=True, exist_ok=True)
         output.write_bytes(b"merged mp4")
         return 2000
@@ -1459,12 +1484,11 @@ def test_media_batch_waits_for_every_image_and_preserves_order_through_merge(set
     assert all(item["image"]["elapsed_ms"] == 1000 and item["video"]["elapsed_ms"] == 2000
                for item in details["items"])
     assert api.get(f"{url}/{batch_id}/video").content == b"merged mp4"
-    monkeypatch.setattr(delivery, "narration_duration", lambda _: 2000)
-    audio = api.post(f"{url}/narration", params={"batch_id": batch_id},
-                     files={"file": ("voice.wav", b"complete narration", "audio/wav")})
-    assert audio.status_code == 201
-    remerge = api.post(f"{batch_url}/merge", json={"narration_id": audio.json()["data"]["id"]})
-    assert remerge.status_code == 200 and remerge.json()["data"]["has_narration"]
+    with Session(engine) as session:
+        legacy = session.get(ShotMediaBatch, batch_id)
+        legacy.narration_id = "missing-file"
+        session.commit()
+    assert api.post(f"{batch_url}/merge").status_code == 200
     with Session(engine) as session:
         assert delivery._process_merge(session)
     assert api.get(f"{batch_url}/video").content == b"merged mp4"
@@ -1476,38 +1500,31 @@ def test_media_batch_waits_for_every_image_and_preserves_order_through_merge(set
     assert api.get(queued_url).json()["data"]["status"] == "queued"
 
 
-def test_merge_timing_quantizes_boundaries_and_rejects_discontinuous_narration():
+def test_merge_timing_quantizes_boundaries_for_all_or_selected_shots():
     items = [{"shot_id": "a", "start_ms": 0, "end_ms": 1017},
              {"shot_id": "b", "start_ms": 1017, "end_ms": 2034},
              {"shot_id": "c", "start_ms": 2034, "end_ms": 3051}]
-    assert delivery.merge_timing(items, 3251) == ([31, 30, 31], 6)
-    assert delivery.merge_timing(items[::2]) == ([31, 30], 0)
-    with pytest.raises(ValueError, match="时间轴"):
-        delivery.merge_timing(items[::2], 3251)
-    with pytest.raises(ValueError, match="差异过大"):
-        delivery.merge_timing(items, 4100)
+    assert delivery.merge_timing(items) == [31, 30, 31]
+    assert delivery.merge_timing(items[::2]) == [31, 30]
 
 
-def test_merge_clips_preserves_frame_boundaries_and_full_narration(tmp_path, monkeypatch):
+def test_merge_clips_preserves_frame_boundaries_and_removes_audio(tmp_path, monkeypatch):
     settings = ffmpeg.get_settings()
     if not all(shutil.which(path) for path in (settings.ffmpeg_path, settings.ffprobe_path)):
         pytest.skip("FFmpeg and ffprobe are required for media validation")
     paths = [tmp_path / "source-a.mp4", tmp_path / "source-b.mp4"]
-    for path, color in zip(paths, ("red", "blue"), strict=True):
-        ffmpeg.run_ffmpeg(["-f", "lavfi", "-i", f"color={color}:s=96x64:r=25:d=2", "-c:v", "libx264", str(path)])
-    narration = tmp_path / "voice.wav"
-    ffmpeg.run_ffmpeg(["-f", "lavfi", "-i", "sine=frequency=440:duration=2.117", str(narration)])
+    ffmpeg.run_ffmpeg(["-f", "lavfi", "-i", "color=red:s=96x64:r=25:d=2",
+                       "-f", "lavfi", "-i", "sine=frequency=440:duration=2", "-c:v", "libx264", str(paths[0])])
+    ffmpeg.run_ffmpeg(["-f", "lavfi", "-i", "color=blue:s=96x64:r=25:d=2", "-c:v", "libx264", str(paths[1])])
+    assert ffmpeg.probe_media(paths[0])["audio_stream_count"] == 1
     items = [{"shot_id": "a", "start_ms": 0, "end_ms": 1017},
              {"shot_id": "b", "start_ms": 1017, "end_ms": 2034}]
     monkeypatch.setattr(delivery.process_runner, "check_cancelled", lambda _: None)
-    silent = tmp_path / "silent.mp4"
-    assert delivery._merge_clips(paths, silent, "test", items=items) == 2033
-    assert ffmpeg.probe_media(silent)["frame_count"] == 61
     output = tmp_path / "video.mp4"
-    assert delivery._merge_clips(paths, output, "test", items=items, narration=narration) == 2133
+    assert delivery._merge_clips(paths, output, "test", items=items) == 2033
     media = ffmpeg.probe_media(output)
-    assert media["frame_count"] == 64
-    assert abs(media["audio_duration_ms"] - 2117) <= 2
+    assert media["frame_count"] == 61
+    assert media["audio_stream_count"] == 0
     padded = [{**items[0], "end_ms": 2333}]
     padded_output = tmp_path / "padded.mp4"
     assert delivery._merge_clips(paths[:1], padded_output, "test", items=padded) == 2333
@@ -1515,7 +1532,7 @@ def test_merge_clips_preserves_frame_boundaries_and_full_narration(tmp_path, mon
     short = [{**items[0], "end_ms": 2367}]
     with pytest.raises(ValueError, match="镜头 a 的归档视频偏短"):
         delivery._merge_clips(paths[:1], output, "test", items=short)
-    assert ffmpeg.probe_media(output)["frame_count"] == 64
+    assert ffmpeg.probe_media(output)["frame_count"] == 61
 
 
 def test_ambiguous_submission_never_posts_again(setup, monkeypatch):

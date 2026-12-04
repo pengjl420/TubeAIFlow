@@ -1,13 +1,19 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, ref } from 'vue'
 import { Check, FileSpreadsheet, Upload, X } from 'lucide-vue-next'
-import { importBook, previewBook, type ImportPreview, type ShotBook } from '../../api/shotBooks'
+import {
+  importBook, listShotBookVoiceTasks, previewBook, type ImportPreview, type ShotBook, type ShotBookVoiceTask,
+} from '../../api/shotBooks'
 
 const emit = defineEmits<{ close: []; imported: [book: ShotBook] }>()
 const dialog = ref<HTMLDialogElement>()
 const file = ref<File>()
 const preview = ref<ImportPreview>()
 const projectTitle = ref('')
+const voiceTaskId = ref('')
+const voiceTasks = ref<ShotBookVoiceTask[]>([])
+const loadingVoices = ref(false)
+const voiceError = ref('')
 const action = ref<'preview' | 'import'>()
 const error = ref('')
 const dragging = ref(false)
@@ -37,6 +43,7 @@ function chooseFile(next?: File) {
   error.value = ''
   preview.value = undefined
   projectTitle.value = ''
+  voiceTaskId.value = ''
   file.value = next
 }
 
@@ -51,17 +58,37 @@ function dropFile(event: DragEvent) {
   chooseFile(event.dataTransfer?.files[0])
 }
 
+async function loadVoiceTasks() {
+  loadingVoices.value = true
+  voiceError.value = ''
+  try {
+    voiceTasks.value = await listShotBookVoiceTasks()
+  } catch (reason) {
+    voiceError.value = (reason as Error).message
+  } finally {
+    loadingVoices.value = false
+  }
+}
+
+function applyVoiceTitle() {
+  const voice = voiceTasks.value.find(task => task.id === voiceTaskId.value)
+  projectTitle.value = voice?.title ?? preview.value?.book.project_title ?? ''
+  error.value = ''
+}
+
 async function submit(commit: boolean) {
   if (!file.value || action.value || (commit && !canImport.value)) return
   action.value = commit ? 'import' : 'preview'
   error.value = ''
   try {
     if (commit) {
-      const book = preview.value?.imported ? preview.value.book : await importBook(file.value, projectTitle.value.trim())
+      const book = preview.value?.imported ? preview.value.book :
+        await importBook(file.value, projectTitle.value.trim(), voiceTaskId.value)
       emit('imported', book)
     } else {
       preview.value = await previewBook(file.value)
       projectTitle.value = preview.value.book.project_title
+      if (!preview.value.imported && !loadingVoices.value) void loadVoiceTasks()
     }
   } catch (reason) {
     error.value = (reason as Error).message
@@ -107,10 +134,23 @@ async function submit(commit: boolean) {
             <h3 ref="previewHeading" tabindex="-1">{{ preview.book.project_title }}</h3>
             <span><Check :size="15" aria-hidden="true" /> 已导入</span>
           </div>
-          <label v-else class="document-name">
-            文档名称
-            <input ref="titleInput" v-model="projectTitle" type="text" required :readonly="!!action" @input="error = ''">
-          </label>
+          <template v-else>
+            <label class="document-name voice-choice">
+              关联配音（可选）
+              <select v-model="voiceTaskId" :disabled="!!action || loadingVoices || !!voiceError" @change="applyVoiceTitle">
+                <option value="">{{ loadingVoices ? '正在加载配音任务…' : '不关联配音' }}</option>
+                <option v-for="task in voiceTasks" :key="task.id" :value="task.id">{{ task.title }}</option>
+              </select>
+            </label>
+            <p v-if="voiceError" role="status">
+              {{ voiceError }}
+              <button type="button" :disabled="!!action" @click="loadVoiceTasks">重试</button>
+            </p>
+            <label class="document-name">
+              文档名称
+              <input ref="titleInput" v-model="projectTitle" type="text" required :readonly="!!action" @input="error = ''">
+            </label>
+          </template>
           <p v-if="preview.book.source_name || preview.book.aspect_ratio">{{ [preview.book.source_name, preview.book.aspect_ratio].filter(Boolean).join(' · ') }}</p>
         </section>
         <h3>将导入的内容</h3>
@@ -169,6 +209,7 @@ button:disabled { opacity: .52; cursor: default; }
 .selected-workbook { display: flex; align-items: center; gap: 8px; padding-bottom: 10px; margin-bottom: 10px; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
 .selected-workbook svg { flex: none; color: var(--primary); }
 .document-name { display: grid; gap: 6px; font-weight: 600; }
+.voice-choice { margin-bottom: 12px; }
 .document-name input { box-sizing: border-box; width: 100%; min-height: 38px; padding: 8px 10px; border: 1px solid var(--line-strong); border-radius: 8px; background: var(--surface); color: var(--ink); font-weight: 400; }
 .import-warnings { color: #89500a; background: #fff2db; padding: 10px; border-radius: 8px; }
 .preview-heading { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }

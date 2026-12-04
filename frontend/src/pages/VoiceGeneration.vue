@@ -418,7 +418,13 @@ async function submitTask(plan?: VideoPlanSummary) {
       }
     }
     tasks.value = [task, ...tasks.value.filter(item => item.id !== task.id)]
-    showPlanTask(task.id)
+    if (plan) {
+      showPlanTask(task.id)
+    } else {
+      planDrawer.value?.close()
+      clearFilters()
+      focusHistory()
+    }
     void refreshAfterMutation()
     notify({
       title: `已提交 ${taskSegmentCount(task)} 个分段`,

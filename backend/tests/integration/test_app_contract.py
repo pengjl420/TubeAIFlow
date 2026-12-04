@@ -23,7 +23,7 @@ class ProductionAppContractTests(unittest.TestCase):
             ("POST", "/api/shot-books/import"),
             ("POST", "/api/shot-books/{book_id}/shots/{shot_id}/image-jobs"),
             ("POST", "/api/shot-books/{book_id}/shots/{shot_id}/image-jobs/video"),
-            ("POST", "/api/shot-books/{book_id}/media-batches/narration"),
+            ("GET", "/api/shot-books/voice-tasks"),
             ("POST", "/api/shot-books/{book_id}/media-batches/{batch_id}/merge"),
             ("GET", "/api/shot-books/{book_id}/media-batches/{batch_id}/video"),
             ("POST", "/api/shot-image-connections/check"),
@@ -38,6 +38,7 @@ class ProductionAppContractTests(unittest.TestCase):
         self.assertTrue(required.issubset(routes), required - routes)
         self.assertNotIn(("POST", "/api/tools/voice-generation/tasks"), routes)
         paths = {path for _, path in routes}
+        self.assertNotIn("/api/shot-books/{book_id}/media-batches/narration", paths)
 
         active_prefixes = (
             "/api/health",

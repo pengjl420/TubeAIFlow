@@ -22,6 +22,8 @@ from app.models.shot_book import (
     BookAsset, BookAssetImage, BookCue, BookIssue, BookShot, BookShotAsset, BookShotCue, ShotBook, ShotFields,
 )
 from app.models.shot_image import ACTIVE_ASSET_STATUSES, BATCH_RUNNING_STATUSES, ShotImageJob, ShotMediaBatch
+from app.models.video_plan import VideoPlan
+from app.models.voice_generation import VoiceGenerationTask
 from app.services.shot_image_queue import cancel_remote, image_path, inspect_image
 from app.services.shot_media_delivery import merge_process_id
 from app.services.shot_references import describe_asset, image_status, load_references, reference_path, store_reference
@@ -74,11 +76,24 @@ def _imported_book(session: Session, digest: str) -> ShotBook | None:
     )).first()
 
 
+def _voice_tasks():
+    return select(VoiceGenerationTask.id, VoiceGenerationTask.output_filename, VideoPlan.title).outerjoin(
+        VideoPlan, VideoPlan.id == VoiceGenerationTask.plan_id,
+    )
+
+
+@router.get("/voice-tasks")
+def list_voice_tasks(session: Session = Depends(get_session)):
+    rows = session.exec(_voice_tasks().order_by(VoiceGenerationTask.created_at.desc(), VoiceGenerationTask.id))
+    return {"success": True, "data": [{"id": task_id, "title": title or filename} for task_id, filename, title in rows]}
+
+
 @router.post("/import")
 def import_book(
     file: UploadFile,
     session: Session = Depends(get_session),
     project_title: Annotated[str | None, Form()] = None,
+    voice_task_id: Annotated[str | None, Form()] = None,
 ):
     if project_title is not None:
         project_title = project_title.strip()
@@ -86,9 +101,17 @@ def import_book(
             raise HTTPException(422, "文档名称不能为空")
     book, tables, data = _read(file)
     digest = book.id
+    if voice_task_id:
+        session.connection().exec_driver_sql("BEGIN IMMEDIATE")
     existing = _imported_book(session, digest)
     if existing:
         return {"success": True, "data": existing}
+    if voice_task_id:
+        voice = session.exec(_voice_tasks().where(VoiceGenerationTask.id == voice_task_id)).first()
+        if voice is None:
+            raise HTTPException(422, "所选配音任务已不存在，请重新选择。")
+        book.voice_task_id = voice.id
+        book.project_title = voice.title or voice.output_filename
     if project_title is not None:
         book.project_title = project_title
     book.workbook_sha256 = digest
@@ -149,6 +172,8 @@ def list_books(session: Session = Depends(get_session)):
 @router.get("/{book_id}")
 def get_book(book_id: str, session: Session = Depends(get_session)):
     book = _require(session, book_id)
+    voice = (session.exec(_voice_tasks().where(VoiceGenerationTask.id == book.voice_task_id)).first()
+             if book.voice_task_id else None)
     issues = session.exec(
         select(BookIssue, BookCue.cue_id)
         .outerjoin(BookCue, (BookCue.book_id == BookIssue.book_id) & (BookCue.cue_id == BookIssue.object_id))
@@ -157,6 +182,7 @@ def get_book(book_id: str, session: Session = Depends(get_session)):
     )
     return {"success": True, "data": {
         "book": book,
+        "voice_title": (voice.title or voice.output_filename) if voice else None,
         "shots": session.exec(select(BookShot).where(BookShot.book_id == book_id).order_by(BookShot.shot_order)).all(),
         "issues": [{**issue.model_dump(), "is_cue": cue_id is not None} for issue, cue_id in issues],
     }}

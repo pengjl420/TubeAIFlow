@@ -12,7 +12,7 @@ import app.models  # noqa: F401
 from app.config import DATABASE_PATH
 
 
-LATEST_SCHEMA_VERSION = 52
+LATEST_SCHEMA_VERSION = 53
 
 
 DATABASE_PATH.parent.mkdir(parents=True, exist_ok=True)
@@ -784,6 +784,7 @@ def _apply_migrations(*, target_version: int = LATEST_SCHEMA_VERSION, backup: bo
     migrations[50] = []
     migrations[51] = []
     migrations[52] = []
+    migrations[53] = []
     with engine.begin() as connection:
         # Explicit BEGIN keeps DDL and the version marker in the same transaction.
         connection.exec_driver_sql("BEGIN IMMEDIATE")
@@ -878,6 +879,13 @@ def _apply_migrations(*, target_version: int = LATEST_SCHEMA_VERSION, backup: bo
                 ):
                     if column not in {item["name"] for item in inspect(connection).get_columns(table)}:
                         connection.exec_driver_sql(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+            if version == 53 and "voice_task_id" not in {
+                column["name"] for column in inspect(connection).get_columns("shot_books")
+            }:
+                connection.exec_driver_sql(
+                    "ALTER TABLE shot_books ADD COLUMN voice_task_id VARCHAR "
+                    "REFERENCES voice_generation_tasks (id) ON DELETE SET NULL"
+                )
             connection.exec_driver_sql(
                 "INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)",
                 (version, utc_now_iso()),

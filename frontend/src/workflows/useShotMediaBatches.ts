@@ -1,7 +1,7 @@
 import { computed, onBeforeUnmount, ref, watch, type Ref } from 'vue'
 import {
   createMediaBatch, getDefaultShotConnection, getMediaBatch, listMediaBatches, updateMediaBatch,
-  uploadBatchNarration, type BookDetails, type MediaBatch, type MediaBatchDetails, type ShotImageConnection,
+  type BookDetails, type MediaBatch, type MediaBatchDetails, type ShotImageConnection,
 } from '../api/shotBooks'
 
 const batchLabels: Record<string, string> = {
@@ -49,10 +49,7 @@ export function useShotMediaBatches({ book, batchMode, dirty, assetBusy, deletin
   let batchConfigRequest = 0
   const batchScope = ref<'all' | 'selected'>('all')
   const batchShots = ref<string[]>([])
-  const batchNarrationFile = ref<File>()
-  const mergeNarrationFile = ref<File>()
   const useLatestVideos = ref(false)
-  let uploadedNarration: { bookId: string; batchId?: string; file: File; id: string } | undefined
   const batchHistory = ref<MediaBatch[]>([])
   const batchHistoryError = ref(false)
   const batchId = ref('')
@@ -66,10 +63,6 @@ export function useShotMediaBatches({ book, batchMode, dirty, assetBusy, deletin
     queuedBatches.value[0] || batchHistory.value[0])
   const canPauseBatch = computed(() => ['queued', 'images', 'videos', 'merge_pending'].includes(batchDetails.value?.status || ''))
   const batchCount = computed(() => batchScope.value === 'all' ? book.value?.shots.length || 0 : batchShots.value.length)
-  const canAddBatchNarration = computed(() => batchCount.value > 0 && batchCount.value === book.value?.shots.length)
-  const canAddMergeNarration = computed(() => !!batchDetails.value?.items.length &&
-    batchDetails.value.items.length === book.value?.shots.length &&
-    batchDetails.value.items.every(item => shotIds.value.has(item.shot_id)))
   const batchCompleted = computed(() => (batchDetails.value?.items || []).reduce((counts, item) => ({
     images: counts.images + Number(item.image?.status === 'succeeded'),
     videos: counts.videos + Number(item.video?.status === 'succeeded'),
@@ -78,15 +71,12 @@ export function useShotMediaBatches({ book, batchMode, dirty, assetBusy, deletin
   let batchRequestId = ''
   let batchRefresh = 0
   let disposed = false
-  const shotIds = computed(() => new Set(book.value?.shots.map(shot => shot.shot_id)))
 
   function resetBatchState() {
     batchHasLoaded.value = false
     batchQuery.value = ''
     batchScope.value = 'all'
     batchShots.value = []
-    batchNarrationFile.value = undefined
-    uploadedNarration = undefined
     batchHistory.value = []
     batchHistoryError.value = false
     batchDetails.value = undefined
@@ -125,8 +115,7 @@ export function useShotMediaBatches({ book, batchMode, dirty, assetBusy, deletin
     return ''
   })
   const batchHasLoaded = ref(false)
-  watch(canAddBatchNarration, allowed => { if (!allowed) batchNarrationFile.value = undefined })
-  watch(batchId, () => { mergeNarrationFile.value = undefined; useLatestVideos.value = false })
+  watch(batchId, () => { useLatestVideos.value = false })
 
   async function refreshBatchConfig() {
     const request = ++batchConfigRequest
@@ -170,20 +159,6 @@ export function useShotMediaBatches({ book, batchMode, dirty, assetBusy, deletin
     }
   }
 
-  function selectedFile(event: Event) {
-    return (event.target as HTMLInputElement).files?.[0]
-  }
-
-  async function narrationId(bookId: string, file?: File, batchId?: string) {
-    if (!file) return undefined
-    if (uploadedNarration?.bookId === bookId && uploadedNarration.file === file && uploadedNarration.batchId === batchId) {
-      return uploadedNarration.id
-    }
-    const { id } = await uploadBatchNarration(bookId, file, batchId)
-    uploadedNarration = { bookId, batchId, file, id }
-    return id
-  }
-
   async function submitBatch() {
     if (!book.value || deleting.value || batchBusy.value || assetBusy.value || !batchHasLoaded.value || batchRefreshError.value || batchBlock.value) return false
     const bookId = book.value.book.id
@@ -194,11 +169,9 @@ export function useShotMediaBatches({ book, batchMode, dirty, assetBusy, deletin
       const batch = await createMediaBatch(bookId, {
         request_id: batchRequestId,
         shot_ids: batchScope.value === 'selected' ? batchShots.value : undefined,
-        narration_id: await narrationId(bookId, batchNarrationFile.value),
       })
       if (book.value?.book.id !== bookId) return false
       batchRequestId = ''
-      batchNarrationFile.value = undefined
       batchId.value = batch.id
       batchDetails.value = undefined
       await refreshBatches()
@@ -220,13 +193,11 @@ export function useShotMediaBatches({ book, batchMode, dirty, assetBusy, deletin
       const id = batchDetails.value.id
       const useLatest = useLatestVideos.value
       const input = action === 'merge' ? {
-        narration_id: await narrationId(bookId, mergeNarrationFile.value, id),
         use_latest_videos: useLatest,
       } : undefined
       const updated = await updateMediaBatch(bookId, id, action, input)
       if (book.value?.book.id !== bookId) return
       if (action === 'merge' && batchId.value === id) {
-        mergeNarrationFile.value = undefined
         useLatestVideos.value = false
       }
       batchHistory.value = batchHistory.value.map(item => item.id === updated.id ? updated : item)
@@ -249,12 +220,12 @@ export function useShotMediaBatches({ book, batchMode, dirty, assetBusy, deletin
   return {
     batchQuery, batchMatches, allBatchMatchesSelected, toggleBatchMatches, batchBusy,
     batchConnection, batchConfigLoading, batchConfigError, batchScope, batchShots,
-    batchNarrationFile, mergeNarrationFile, useLatestVideos, batchHistory, batchId,
+    useLatestVideos, batchHistory, batchId,
     batchDetails, batchRefreshError, batchResult, activeBatch, canPauseBatch,
     batchHistoryError, overviewBatch, queuedBatches,
-    batchCount, canAddBatchNarration, canAddMergeNarration, batchCompleted, batchLabels,
+    batchCount, batchCompleted, batchLabels,
     batchStatus, batchBlock, batchHasLoaded, refreshBatchConfig, refreshBatches,
-    resetBatchState, selectedFile, submitBatch, changeBatch,
+    resetBatchState, submitBatch, changeBatch,
     batchTime,
   }
 }

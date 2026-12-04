@@ -40,6 +40,7 @@ def main() -> int:
     sys.path.insert(0, str(index_root))
     sys.path.insert(0, str(index_root / "indextts"))
 
+    import soundfile
     from indextts.infer import IndexTTS
 
     model_dir = Path(args.model_dir).resolve()
@@ -61,13 +62,15 @@ def main() -> int:
         write_json(progress_file, _progress(tasks, results, segment_id, "running"))
         try:
             with atomic_wav(output_path) as temporary:
-                model.infer(
+                sample_rate, samples = model.infer(
                     audio_prompt=voice,
                     text=task["text"],
-                    output_path=str(temporary),
+                    output_path=None,
                     verbose=False,
                     max_text_tokens_per_sentence=args.max_text_tokens,
                 )
+                # IndexTTS returns int16 PCM. TorchAudio's TorchCodec writer expects normalized floats.
+                soundfile.write(str(temporary), samples, sample_rate, subtype="PCM_16")
             results.append({"segment_id": segment_id, "success": True, "sha256": sha256_file(output_path)})
         except Exception as exc:
             output_path.unlink(missing_ok=True)

@@ -3,7 +3,6 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { onBeforeRouteLeave } from 'vue-router'
 import { AudioLines, CheckCircle2, ChevronLeft, ChevronRight, Clock3, Copy, Download, FileText, Loader2, MoreVertical, Pause, Pencil, Play, Plus, RefreshCw, RotateCcw, Search, Trash2, X, XCircle } from 'lucide-vue-next'
 import { listVoices, type VoiceProfile } from '../api/voices'
-import { listCloudGPUInstances, type CloudGPUInstance } from '../api/cloudGpu'
 import { voiceTagText } from '../utils/tts'
 import {
   deleteVoiceGenerationTask,
@@ -23,9 +22,6 @@ import { ApiError } from '../api/client'
 import { confirmAction, dismissToast, showToast, type ToastOptions } from '../services/feedback'
 
 const voices = ref<VoiceProfile[]>([])
-const cloudInstances = ref<CloudGPUInstance[]>([])
-const cloudPort = ref<number>()
-const cloudError = ref('')
 const tasks = ref<VoiceGenerationTask[]>([])
 const voiceProfileId = ref('')
 const text = ref('')
@@ -388,20 +384,9 @@ function dismissTaskMenu(event: Event) {
 function openPlanDrawer(view: 'new' | 'saved') {
   if (submitting.value) return
   planDrawerView.value = view
-  void loadCloudInstances()
   drawerError.value = ''
   if (!planDrawer.value?.open) planDrawer.value?.showModal()
   void nextTick(() => planDrawerHeading.value?.focus())
-}
-
-async function loadCloudInstances() {
-  cloudError.value = ''
-  try {
-    cloudInstances.value = await listCloudGPUInstances()
-    if (!cloudInstances.value.some(instance => instance.visual_port === cloudPort.value)) cloudPort.value = undefined
-  } catch (err) {
-    cloudError.value = message(err, '无法读取云 GPU 实例')
-  }
 }
 
 async function retrySubtitles(task: VoiceGenerationTask) {
@@ -442,12 +427,11 @@ async function submitTask(plan?: VideoPlanSummary) {
   submitting.value = true
   drawerError.value = ''
   try {
-    const task = plan ? await generatePlanAudio(plan.id, cloudPort.value) : await createPlanAndGenerateAudio({
+    const task = plan ? await generatePlanAudio(plan.id) : await createPlanAndGenerateAudio({
       title: title.value,
       voice_profile_id: voiceProfileId.value,
       original_transcript: text.value,
       output_filename: normalizedFilename.value,
-      cloud_port: cloudPort.value,
     })
     pageRevision++
     plansRevision++
@@ -683,10 +667,6 @@ onBeforeUnmount(() => {
         <button class="voice-button queue-link" type="button" @click="clearFilters(); focusHistory()">
           <Clock3 :size="17" /> {{ !lastUpdatedAt && loading ? '读取队列…' : `${runningCount} 生成中 · ${queuedCount} 排队中` }}
         </button>
-        <button class="voice-button" type="button" :disabled="loading" @click="refreshTasks(true); loadPlans()">
-          <RefreshCw :class="{ spin: loading }" :size="15" /> {{ loading ? '刷新中' : '刷新' }}
-        </button>
-        <button class="voice-button" type="button" aria-haspopup="dialog" @click="openPlanDrawer('saved')">已保存计划</button>
         <button class="voice-button primary" type="button" aria-haspopup="dialog" @click="openPlanDrawer('new')">
           <Plus :size="17" /> 新建视频计划
         </button>
@@ -728,13 +708,11 @@ onBeforeUnmount(() => {
               <small v-if="filenameError" id="filename-hint" class="invalid">{{ filenameError }}</small>
             </label>
             <label class="plan-field wide">
-              <span>执行位置</span>
-              <select v-model="cloudPort">
-                <option :value="undefined">本地配音</option>
-                <option v-for="instance in cloudInstances" :key="instance.visual_port" :value="instance.visual_port">云 GPU · {{ instance.instance_id }}</option>
+              <span>TTS 执行位置</span>
+              <select>
+                <option value="local" selected>本地配音</option>
+                <option value="cloud" disabled>云 GPU（调试中，暂不可用）</option>
               </select>
-              <small v-if="cloudPort !== undefined">逐字稿和参考音频将发送到所选实例。支持普通话 IndexTTS 与粤语 CosyVoice2。</small>
-              <small v-else-if="cloudError" role="status">{{ cloudError }}</small>
             </label>
           </fieldset>
           <fieldset class="form-card" :disabled="submitting">
@@ -793,13 +771,11 @@ onBeforeUnmount(() => {
               <span v-else>提交后加入生成队列。</span>
             </div>
             <label v-if="selectedPlan && !selectedPlan.task_id" class="plan-field">
-              <span>执行位置</span>
-              <select v-model="cloudPort" :disabled="submitting">
-                <option :value="undefined">本地配音</option>
-                <option v-for="instance in cloudInstances" :key="instance.visual_port" :value="instance.visual_port">云 GPU · {{ instance.instance_id }}</option>
+              <span>TTS 执行位置</span>
+              <select :disabled="submitting">
+                <option value="local" selected>本地配音</option>
+                <option value="cloud" disabled>云 GPU（调试中，暂不可用）</option>
               </select>
-              <small v-if="cloudPort !== undefined">逐字稿和参考音频将发送到所选实例。</small>
-              <small v-else-if="cloudError" role="status">{{ cloudError }}</small>
             </label>
             <p v-else-if="!planLoading && !planError" class="plan-empty">可从「新建视频计划」直接提交配音。</p>
           </section>
@@ -818,6 +794,9 @@ onBeforeUnmount(() => {
     <section ref="historyPanel" class="history-panel" aria-label="生成记录" tabindex="-1">
       <div v-if="taskError" class="inline-message warning" role="status">
         <span>{{ lastUpdatedAt ? '刷新失败，正在显示上次获取的记录。' : '暂时无法加载生成记录。' }} {{ taskError }}</span>
+        <button class="voice-button" type="button" :disabled="loading" @click="refreshTasks(true)">
+          <RefreshCw :class="{ spin: loading }" :size="15" /> {{ loading ? '重试中' : '重试' }}
+        </button>
       </div>
       <div v-if="tasks.length" class="task-toolbar">
         <label class="task-search"><Search :size="16" /><input v-model="taskSearch" type="search" aria-label="搜索配音任务" placeholder="搜索标题、文件、音色、逐字稿或任务 ID" /></label>

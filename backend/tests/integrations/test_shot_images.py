@@ -122,6 +122,36 @@ def test_book_rename_updates_list_and_preserves_archive_directory(setup):
         assert shot_books.book_archive_name(session.get(ShotBook, "book")) == "Example__book"
 
 
+def test_book_list_prefers_active_then_queued_then_latest_batch(setup):
+    _, engine = setup
+    with Session(engine) as session:
+        original = session.get(ShotBook, "book")
+        session.add(ShotBook.model_validate(original.model_dump() | {"id": "empty"}))
+        session.add_all([
+            ShotMediaBatch(id="active", book_id="book", port=1, workspace="", status="videos", created_at=1),
+            ShotMediaBatch(id="waiting", book_id="book", port=1, workspace="", status="queued", created_at=2),
+            ShotMediaBatch(id="paused", book_id="book", port=1, workspace="", status="queued", paused=True, created_at=3),
+            ShotMediaBatch(id="latest", book_id="book", port=1, workspace="", status="merge_failed", created_at=4),
+        ])
+        session.commit()
+
+    def listed_statuses():
+        with Session(engine) as session:
+            result = shot_books.list_books(session)
+        return {book["id"]: book["batch_status"] for book in result["data"]}
+
+    assert listed_statuses() == {"book": {"status": "videos", "paused": False}, "empty": None}
+    for finished_id, expected in [
+        ("active", {"status": "queued", "paused": False}),
+        ("waiting", {"status": "queued", "paused": True}),
+        ("paused", {"status": "merge_failed", "paused": False}),
+    ]:
+        with Session(engine) as session:
+            session.get(ShotMediaBatch, finished_id).status = "succeeded"
+            session.commit()
+        assert listed_statuses()["book"] == expected
+
+
 def test_book_identifies_cue_issues_using_workbook_ids(setup):
     _, engine = setup
     with Session(engine) as session:

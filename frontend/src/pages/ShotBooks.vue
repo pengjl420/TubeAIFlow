@@ -28,6 +28,7 @@ const promptFields = fields.filter(field => field.key !== 'review_note')
 const route = useRoute()
 const router = useRouter()
 const books = ref<ShotBook[]>([])
+const listRefreshFailed = ref(false)
 const book = ref<BookDetails>()
 const bookQuery = ref('')
 const renameDialog = ref<HTMLDialogElement>()
@@ -137,11 +138,21 @@ const {
   batchConnection, batchConfigLoading, batchConfigError, batchScope, batchShots,
   batchNarrationFile, mergeNarrationFile, useLatestVideos, batchHistory, batchId,
   batchDetails, batchRefreshError, batchResult, activeBatch, canPauseBatch,
+  batchHistoryError, overviewBatch, queuedBatches,
   batchCount, canAddBatchNarration, canAddMergeNarration, batchCompleted, batchLabels,
   batchStatus, batchBlock, batchHasLoaded, refreshBatchConfig, refreshBatches,
-  startBatchPolling, resetBatchState, selectedFile, submitBatch, changeBatch,
+  resetBatchState, selectedFile, submitBatch, changeBatch,
   batchTime,
 } = useShotMediaBatches({ book, batchMode, dirty, assetBusy, deleting })
+const batchOverviewLabel = computed(() => {
+  const run = overviewBatch.value
+  if (batchHistoryError.value) return run ? `${batchStatus(run)} · 更新失败` : '读取失败'
+  if (!batchHasLoaded.value) return '读取中…'
+  if (!run) return '暂无批次'
+  return activeBatch.value && queuedBatches.value.length
+    ? `${batchStatus(run)} · ${queuedBatches.value.length} 个待执行`
+    : batchStatus(run)
+})
 const batchDialog = ref<HTMLDialogElement>()
 const batchDrawerOpen = ref(false)
 const batchPage = ref(1)
@@ -253,10 +264,32 @@ watch(bookId, async id => {
   await nextTick()
   if (!disposed && bookId.value === id) pageHeading.value?.focus()
 })
-onMounted(async () => {
-  await refresh()
-  if (!disposed) startBatchPolling()
-})
+onMounted(refresh)
+watch(bookId, (id, previous, onCleanup) => {
+  if (id) return
+  let stopped = false
+  let timer: number | undefined
+  onCleanup(() => {
+    stopped = true
+    window.clearTimeout(timer)
+  })
+  async function pollList() {
+    if (!loading.value) {
+      try {
+        const result = await listBooks()
+        if (stopped || bookId.value) return
+        books.value = result
+        listRefreshFailed.value = false
+        error.value = ''
+      } catch {
+        if (!stopped && !bookId.value) listRefreshFailed.value = true
+      }
+    }
+    if (!stopped) timer = window.setTimeout(() => void pollList(), 3000)
+  }
+  if (previous) void pollList()
+  else timer = window.setTimeout(() => void pollList(), 3000)
+}, { immediate: true })
 onBeforeUnmount(() => {
   disposed = true
 })
@@ -311,7 +344,7 @@ async function openBook(id: string) {
   }
   try {
     const [data, inventory] = await Promise.all([getBook(id), listBookAssets(id)])
-    if (disposed) return
+    if (disposed || bookId.value !== id) return
     book.value = data
     assets.value = inventory
     assetId.value = orderedAssets.value[0]?.asset_id || ''
@@ -328,13 +361,17 @@ async function openBook(id: string) {
     page.value = 1
     await openShot(data.shots[0]?.shot_id || '', true)
   } catch (reason) {
-    error.value = (reason as Error).message
+    if (!disposed && bookId.value === id) error.value = (reason as Error).message
   }
 }
 
 async function setView(next: typeof view.value) {
+  const overviewId = !batchMode.value ? overviewBatch.value?.id : undefined
   view.value = next
-  const refresh = next === 'batch' ? Promise.all([refreshBatchConfig(), refreshBatches()]) : undefined
+  const refresh = next === 'batch' ? Promise.all([
+    refreshBatchConfig(),
+    overviewId && overviewId !== batchId.value ? selectBatch(overviewId) : refreshBatches(),
+  ]) : undefined
   await nextTick()
   const panel = document.getElementById(`workspace-panel-${next}`)
   if (panel && panel.getBoundingClientRect().top < workspaceHeadingHeight.value) {
@@ -654,8 +691,10 @@ async function remove(shotId?: string) {
           @click="setView(tab.id)" @keydown="focusWorkspaceTab($event, index)">
           <component :is="tab.icon" :size="16" aria-hidden="true" /> {{ tab.label }}
           <small v-if="tab.id === 'assets'">{{ availableCount }}/{{ assets.length }}</small>
-          <small v-else-if="tab.id === 'batch' && activeBatch">{{ activeBatch.paused ? '已暂停' : '运行中' }}</small>
-          <small v-else-if="tab.id === 'batch' && batchHistory.some(run => run.status === 'queued')">有待执行批次</small>
+          <small v-else-if="tab.id === 'batch'" class="batch-overview" role="status" :class="{
+            'status-success': !batchHistoryError && overviewBatch?.status === 'succeeded',
+            'status-warning': batchHistoryError || overviewBatch?.paused || !!overviewBatch?.error,
+          }">{{ batchOverviewLabel }}</small>
           <small v-else-if="tab.id === 'issues'">{{ book.issues.length }}</small>
         </button>
       </div>
@@ -664,7 +703,8 @@ async function remove(shotId?: string) {
     <p v-if="deleting || deleteFeedback" class="notice" role="status">{{ deleting ? '正在删除…' : deleteFeedback }}</p>
     <p v-if="error" role="alert" class="shot-error">{{ error }}</p>
     <button v-if="error && !book && !loading" @click="refresh">重新读取</button>
-    <ShotBookLibrary v-if="!bookId" v-model="bookQuery" :books="books" :loading="loading" :has-error="!!error" />
+    <ShotBookLibrary v-if="!bookId" v-model="bookQuery" :books="books" :loading="loading" :has-error="!!error"
+      :refresh-failed="listRefreshFailed" />
     <ShotBookImportDrawer v-if="importOpen && !bookId" @close="closeImport" @imported="openImportedBook" />
     <dialog ref="renameDialog" class="rename-dialog" aria-labelledby="rename-book-title" @cancel.prevent="closeRename">
       <form @submit.prevent="saveBookName">
@@ -1183,8 +1223,8 @@ select, input:not([type=checkbox]), textarea { color: inherit; border: 1px solid
 .section-heading { margin: 18px 0 16px; }
 .section-heading h2 { font-size: 24px; line-height: 1.3; }
 .section-heading p { color: var(--ink-soft); margin: 4px 0 0; }
-.status-success { color: #17684f; background: #e8f5ee; }
-.status-warning { color: #89500a; background: #fff2db; }
+.status-success, .workspace-nav .status-success { color: #17684f; background: #e8f5ee; }
+.status-warning, .workspace-nav .status-warning { color: #89500a; background: #fff2db; }
 .asset-layout, .batch-layout { display: grid; gap: 14px; align-items: start; }
 .asset-list, .batch-library { padding: 14px; }
 .asset-filters { display: grid; grid-template-columns: minmax(0, 1fr) minmax(116px, .55fr); align-items: center; gap: 8px; }

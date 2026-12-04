@@ -4,6 +4,18 @@ import {
   uploadBatchNarration, type BookDetails, type MediaBatch, type MediaBatchDetails, type ShotImageConnection,
 } from '../api/shotBooks'
 
+const batchLabels: Record<string, string> = {
+  images: '生成图片', videos: '生成视频', merge_pending: '等待合并', merging: '正在合并',
+  succeeded: '已完成', failed: '失败', merge_failed: '合并失败', batch_skipped: '已停止', cancelled: '已终止',
+  queued: '排队中', pending: '排队中', waiting_references: '准备参考图', submitting: '提交中', remote: '云端生成中',
+  downloading: '归档中', waiting_remote: '等待恢复查询', waiting_download: '等待恢复下载',
+  submission_unknown: '提交状态未知', closed: '已人工结束',
+}
+
+export function batchStatus(batch: Pick<MediaBatch, 'status' | 'paused'>) {
+  return batch.paused ? '已暂停' : batchLabels[batch.status] || batch.status
+}
+
 export function useShotMediaBatches({ book, batchMode, dirty, assetBusy, deleting }: {
   book: Ref<BookDetails | undefined>
   batchMode: Ref<boolean>
@@ -42,12 +54,16 @@ export function useShotMediaBatches({ book, batchMode, dirty, assetBusy, deletin
   const useLatestVideos = ref(false)
   let uploadedNarration: { bookId: string; batchId?: string; file: File; id: string } | undefined
   const batchHistory = ref<MediaBatch[]>([])
+  const batchHistoryError = ref(false)
   const batchId = ref('')
   const batchDetails = ref<MediaBatchDetails>()
   const batchRefreshError = ref('')
   const batchResult = ref('')
   const activeBatch = computed(() => batchHistory.value.find(item =>
     ['images', 'videos', 'merge_pending', 'merging'].includes(item.status)))
+  const queuedBatches = computed(() => batchHistory.value.filter(item => item.status === 'queued'))
+  const overviewBatch = computed(() => activeBatch.value || queuedBatches.value.find(item => !item.paused) ||
+    queuedBatches.value[0] || batchHistory.value[0])
   const canPauseBatch = computed(() => ['queued', 'images', 'videos', 'merge_pending'].includes(batchDetails.value?.status || ''))
   const batchCount = computed(() => batchScope.value === 'all' ? book.value?.shots.length || 0 : batchShots.value.length)
   const canAddBatchNarration = computed(() => batchCount.value > 0 && batchCount.value === book.value?.shots.length)
@@ -58,18 +74,8 @@ export function useShotMediaBatches({ book, batchMode, dirty, assetBusy, deletin
     images: counts.images + Number(item.image?.status === 'succeeded'),
     videos: counts.videos + Number(item.video?.status === 'succeeded'),
   }), { images: 0, videos: 0 }))
-  const batchLabels: Record<string, string> = {
-    images: '生成图片', videos: '生成视频', merge_pending: '等待合并', merging: '正在合并',
-    succeeded: '已完成', failed: '失败', merge_failed: '合并失败', batch_skipped: '已停止', cancelled: '已终止',
-    queued: '排队中', pending: '排队中', waiting_references: '准备参考图', submitting: '提交中', remote: '云端生成中',
-    downloading: '归档中', waiting_remote: '等待恢复查询', waiting_download: '等待恢复下载',
-    submission_unknown: '提交状态未知', closed: '已人工结束',
-  }
-  function batchStatus(batch: MediaBatch) {
-    return batch.paused ? '已暂停' : batchLabels[batch.status]
-  }
+  const bookId = computed(() => book.value?.book.id)
   let batchRequestId = ''
-  let batchTimer: number | undefined
   let batchRefresh = 0
   let disposed = false
   const shotIds = computed(() => new Set(book.value?.shots.map(shot => shot.shot_id)))
@@ -82,6 +88,7 @@ export function useShotMediaBatches({ book, batchMode, dirty, assetBusy, deletin
     batchNarrationFile.value = undefined
     uploadedNarration = undefined
     batchHistory.value = []
+    batchHistoryError.value = false
     batchDetails.value = undefined
     batchId.value = ''
     batchRequestId = ''
@@ -89,13 +96,23 @@ export function useShotMediaBatches({ book, batchMode, dirty, assetBusy, deletin
     batchResult.value = ''
   }
 
-  function startBatchPolling() {
-    if (!disposed) void pollBatches()
-  }
-
   onBeforeUnmount(() => {
     disposed = true
-    window.clearTimeout(batchTimer)
+  })
+
+  watch(bookId, (id, _, onCleanup) => {
+    if (!id) return
+    let stopped = false
+    let timer: number | undefined
+    onCleanup(() => {
+      stopped = true
+      window.clearTimeout(timer)
+    })
+    async function poll() {
+      await refreshBatches()
+      if (!stopped && !disposed) timer = window.setTimeout(() => void poll(), 3000)
+    }
+    void poll()
   })
 
   const batchBlock = computed(() => {
@@ -130,11 +147,14 @@ export function useShotMediaBatches({ book, batchMode, dirty, assetBusy, deletin
     if (!bookId) return
     const request = ++batchRefresh
     const current = () => !disposed && request === batchRefresh && book.value?.book.id === bookId
+    let historyLoaded = false
     try {
       const history = await listMediaBatches(bookId)
       if (!current()) return
+      historyLoaded = true
       batchHistory.value = history
-      const id = batchId.value || history[0]?.id
+      batchHistoryError.value = false
+      const id = batchId.value || overviewBatch.value?.id
       batchHasLoaded.value = true
       batchRefreshError.value = ''
       if (id && batchMode.value) {
@@ -143,13 +163,11 @@ export function useShotMediaBatches({ book, batchMode, dirty, assetBusy, deletin
         if (current() && batchId.value === id) batchDetails.value = result
       }
     } catch (reason) {
-      if (current()) batchRefreshError.value = (reason as Error).message
+      if (current()) {
+        batchHistoryError.value = !historyLoaded
+        batchRefreshError.value = (reason as Error).message
+      }
     }
-  }
-
-  async function pollBatches() {
-    await refreshBatches()
-    if (!disposed) batchTimer = window.setTimeout(() => void pollBatches(), 3000)
   }
 
   function selectedFile(event: Event) {
@@ -233,9 +251,10 @@ export function useShotMediaBatches({ book, batchMode, dirty, assetBusy, deletin
     batchConnection, batchConfigLoading, batchConfigError, batchScope, batchShots,
     batchNarrationFile, mergeNarrationFile, useLatestVideos, batchHistory, batchId,
     batchDetails, batchRefreshError, batchResult, activeBatch, canPauseBatch,
+    batchHistoryError, overviewBatch, queuedBatches,
     batchCount, canAddBatchNarration, canAddMergeNarration, batchCompleted, batchLabels,
     batchStatus, batchBlock, batchHasLoaded, refreshBatchConfig, refreshBatches,
-    startBatchPolling, resetBatchState, selectedFile, submitBatch, changeBatch,
+    resetBatchState, selectedFile, submitBatch, changeBatch,
     batchTime,
   }
 }

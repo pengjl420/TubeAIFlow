@@ -2,8 +2,9 @@
 import { computed } from 'vue'
 import { ChevronRight, FileSpreadsheet, Search } from 'lucide-vue-next'
 import type { ShotBook } from '../../api/shotBooks'
+import { batchStatus } from '../../workflows/useShotMediaBatches'
 
-const props = defineProps<{ books: ShotBook[]; loading: boolean; hasError: boolean }>()
+const props = defineProps<{ books: ShotBook[]; loading: boolean; hasError: boolean; refreshFailed: boolean }>()
 const bookQuery = defineModel<string>({ required: true })
 const matchingBooks = computed(() => {
   const term = bookQuery.value.trim().toLowerCase()
@@ -28,8 +29,9 @@ const matchingBooks = computed(() => {
       </label>
       <small role="status">{{ bookQuery.trim() ? `匹配 ${matchingBooks.length} / ${books.length} 份文档` : `共 ${books.length} 份文档` }}</small>
     </div>
+    <p v-if="refreshFailed" class="refresh-notice" role="status">生成状态暂时无法更新，正在自动重试。</p>
     <div v-if="matchingBooks.length" class="book-columns" aria-hidden="true">
-      <span>文档名称</span><span>字幕来源</span><span>画幅</span><span>操作</span>
+      <span>文档名称</span><span>字幕来源</span><span>画幅</span><span>生成状态</span><span>操作</span>
     </div>
     <ul v-if="matchingBooks.length" class="book-list">
       <li v-for="item in matchingBooks" :key="item.id">
@@ -40,6 +42,14 @@ const matchingBooks = computed(() => {
           </span>
           <small class="book-source">{{ item.source_name || '—' }}</small>
           <span class="book-ratio"><small>{{ item.aspect_ratio || '—' }}</small></span>
+          <span class="book-status">
+            <small class="mobile-status-label">生成状态</small>
+            <small class="status-badge" :class="{
+              success: !item.batch_status?.paused && item.batch_status?.status === 'succeeded',
+              warning: item.batch_status?.paused || ['failed', 'merge_failed'].includes(item.batch_status?.status || ''),
+              active: item.batch_status && !item.batch_status.paused && ['queued', 'images', 'videos', 'merge_pending', 'merging'].includes(item.batch_status.status),
+            }">{{ item.batch_status ? batchStatus(item.batch_status) : '暂无批次' }}</small>
+          </span>
           <span class="book-action"><span>打开工作区</span><ChevronRight :size="16" aria-hidden="true" /></span>
         </RouterLink>
       </li>
@@ -61,9 +71,9 @@ small { color: var(--ink-soft); }
 :where(a, input):focus-visible { outline: 2px solid var(--primary); outline-offset: -2px; }
 .book-list { list-style: none; padding: 0; margin: 0; }
 .book-list li { border-top: 1px solid var(--line); }
-.book-row, .book-columns { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 1fr) minmax(44px, .5fr) auto; align-items: center; gap: 14px; padding: 13px 18px; }
-.book-columns { grid-template-columns: minmax(0, 2fr) minmax(0, 1fr) minmax(44px, .5fr) 96px; font-size: 13px; font-weight: 600; background: var(--surface-soft); color: var(--ink-soft); }
-.book-row { grid-template-columns: minmax(0, 2fr) minmax(0, 1fr) minmax(44px, .5fr) 96px; color: var(--ink); text-decoration: none; }
+.book-row, .book-columns { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 1fr) minmax(44px, .5fr) minmax(84px, .7fr) 96px; align-items: center; gap: 14px; padding: 13px 18px; }
+.book-columns { font-size: 13px; font-weight: 600; background: var(--surface-soft); color: var(--ink-soft); }
+.book-row { color: var(--ink); text-decoration: none; }
 .book-list li:last-child .book-row { border-radius: 0 0 12px 12px; }
 .book-row:hover { background: var(--primary-soft); }
 .book-name, .book-action { display: flex; align-items: center; gap: 10px; min-width: 0; }
@@ -71,12 +81,21 @@ small { color: var(--ink-soft); }
 .book-icon { display: grid; place-items: center; width: 39px; height: 39px; flex: none; color: var(--primary); background: var(--primary-soft); border-radius: 8px; }
 .book-source { overflow-wrap: anywhere; }
 .book-ratio small { display: inline-block; padding: 3px 7px; border-radius: 6px; background: var(--surface-soft); }
+.book-status { display: flex; align-items: center; gap: 6px; }
+.mobile-status-label { display: none; }
+.status-badge { padding: 3px 7px; border-radius: 6px; background: var(--surface-soft); }
+.status-badge.active { color: var(--primary); background: var(--primary-soft); }
+.status-badge.success { color: #17684f; background: #e8f5ee; }
+.status-badge.warning { color: #89500a; background: #fff2db; }
+.refresh-notice { margin: 0; padding: 0 18px 10px; color: var(--ink-soft); font-size: 13px; }
 .book-action { color: var(--primary); font-size: 13px; font-weight: 650; white-space: nowrap; }
 @container (max-width: 620px) {
   .book-columns { display: none; }
   .book-row { grid-template-columns: minmax(0, 1fr) auto auto; gap: 5px 10px; }
   .book-name { grid-column: 1 / -1; }
   .book-source { padding-left: 49px; }
+  .book-status { grid-column: 1 / -1; grid-row: 2; padding-left: 49px; }
+  .mobile-status-label { display: inline; }
 }
 @container (max-width: 360px) {
   .book-row { padding-inline: 10px; }

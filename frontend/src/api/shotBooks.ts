@@ -8,6 +8,7 @@ export interface ShotBook {
   aspect_ratio: string
   style_prompt: string
   style_negative_prompt: string
+  batch_status?: Pick<MediaBatch, 'status' | 'paused'> | null
 }
 
 export interface ShotFields {

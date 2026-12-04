@@ -7,8 +7,9 @@ from fastapi import APIRouter, Depends, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse
 from PIL import Image
 from pydantic import BaseModel, Field, StringConstraints
-from sqlalchemy import delete, update
+from sqlalchemy import case, delete, update
 from sqlalchemy.dialects.sqlite import insert
+from sqlalchemy.orm import aliased
 from sqlmodel import Session, select
 
 from app.config import get_settings
@@ -20,7 +21,7 @@ from app.integrations.comfyui import MAX_IMAGE_BYTES
 from app.models.shot_book import (
     BookAsset, BookAssetImage, BookCue, BookIssue, BookShot, BookShotAsset, BookShotCue, ShotBook, ShotFields,
 )
-from app.models.shot_image import ACTIVE_ASSET_STATUSES, ShotImageJob, ShotMediaBatch
+from app.models.shot_image import ACTIVE_ASSET_STATUSES, BATCH_RUNNING_STATUSES, ShotImageJob, ShotMediaBatch
 from app.services.shot_image_queue import cancel_remote, image_path, inspect_image
 from app.services.shot_media_delivery import merge_process_id
 from app.services.shot_references import describe_asset, image_status, load_references, reference_path, store_reference
@@ -117,9 +118,32 @@ def import_book(
 
 @router.get("")
 def list_books(session: Session = Depends(get_session)):
-    return {"success": True, "data": session.exec(
-        select(ShotBook).order_by(ShotBook.created_at.desc(), ShotBook.id)
-    ).all()}
+    candidate = aliased(ShotMediaBatch)
+    overview_id = (
+        select(candidate.id)
+        .where(candidate.book_id == ShotBook.id)
+        .order_by(
+            case(
+                (candidate.status.in_(BATCH_RUNNING_STATUSES), 0),
+                ((candidate.status == "queued") & candidate.paused.is_(False), 1),
+                (candidate.status == "queued", 2),
+                else_=3,
+            ),
+            candidate.created_at.desc(),
+            candidate.id,
+        )
+        .limit(1)
+        .scalar_subquery()
+    )
+    rows = session.exec(
+        select(ShotBook, ShotMediaBatch.status, ShotMediaBatch.paused)
+        .outerjoin(ShotMediaBatch, ShotMediaBatch.id == overview_id)
+        .order_by(ShotBook.created_at.desc(), ShotBook.id)
+    )
+    return {"success": True, "data": [
+        {**book.model_dump(), "batch_status": {"status": status, "paused": paused} if status else None}
+        for book, status, paused in rows
+    ]}
 
 
 @router.get("/{book_id}")

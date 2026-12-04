@@ -118,7 +118,7 @@ def submit(http: httpx.Client, workflow: dict, job_id: str) -> str:
     except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
         raise SubmissionNotSent("未能连接 SSH 隧道，任务尚未提交。") from exc
     except httpx.HTTPError as exc:
-        raise SubmissionUnknown("提交响应未收到，请先核对云端队列。") from exc
+        raise SubmissionUnknown("提交响应未收到，将自动核对云端队列和历史。") from exc
 
     if response.status_code in (401, 403):
         raise ComfyError("ComfyUI 拒绝认证，请检查 Bearer Token。")
@@ -137,7 +137,7 @@ def submit(http: httpx.Client, workflow: dict, job_id: str) -> str:
             return prompt_id
     except (httpx.HTTPError, ValueError, AttributeError):
         pass
-    raise SubmissionUnknown("未取得有效的云端任务 ID，请先核对云端队列。")
+    raise SubmissionUnknown("未取得有效的云端任务 ID，将自动核对云端队列和历史。")
 
 
 def cancel_prompt(http: httpx.Client, prompt_id: str) -> bool:
@@ -196,6 +196,36 @@ def prompt_queue_state(http: httpx.Client, prompt_id: str) -> str | None:
         if state is None and any(row[1] == prompt_id for row in rows):
             state = label
     return state
+
+
+def find_prompt_by_client_id(http: httpx.Client, client_id: str) -> str | None:
+    def matching_ids(rows) -> set[str]:
+        return {
+            row[1] for row in rows
+            if isinstance(row, list) and len(row) >= 4
+            and isinstance(row[1], str) and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", row[1])
+            and isinstance(row[3], dict) and row[3].get("client_id") == client_id
+        }
+
+    response = http.get("/queue")
+    response.raise_for_status()
+    queue = response.json()
+    if not isinstance(queue, dict) or any(
+        not isinstance(queue.get(key), list) for key in ("queue_running", "queue_pending")
+    ):
+        raise ValueError("Invalid ComfyUI queue")
+    matches = matching_ids(queue["queue_running"] + queue["queue_pending"])
+    if not matches:
+        # A prompt may finish between the queue and history requests.
+        response = http.get("/history", params={"max_items": 100})
+        response.raise_for_status()
+        history = response.json()
+        if not isinstance(history, dict):
+            raise ValueError("Invalid ComfyUI history")
+        matches = matching_ids(
+            entry.get("prompt") for entry in history.values() if isinstance(entry, dict)
+        ) & history.keys()
+    return next(iter(matches)) if len(matches) == 1 else None
 
 
 def request_running_prompt_cancel(http: httpx.Client, prompt_id: str) -> bool:

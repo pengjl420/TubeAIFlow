@@ -22,6 +22,7 @@ const router = createRouter({
     { path: '/voice-generation', component: VoiceGeneration, meta: { title: '配音生成' } },
     { path: '/shot-books', component: () => import('./pages/ShotBooks.vue'), meta: { title: '分镜管理' } },
     { path: '/shot-books/import', redirect: to => ({ path: '/shot-books', query: { ...to.query, import: '1' } }) },
+    { path: '/youtube-downloads', component: () => import('./pages/YouTubeDownloads.vue'), meta: { title: 'YouTube 下载' } },
     { path: '/standard-prompts', component: () => import('./pages/StandardPrompts.vue'), meta: { title: '标准提示词' } },
     { path: '/voices', component: VoiceProfiles, meta: { title: '音色中心' } },
     {
@@ -31,6 +32,7 @@ const router = createRouter({
       children: [
         { path: '', redirect: '/settings/general' },
         { path: 'cloud-gpu', component: () => import('./pages/settings/CloudGpuSettings.vue') },
+        { path: 'download-tools', component: () => import('./pages/settings/DownloadToolsSettings.vue') },
         { path: ':section(general|tts|diagnostics)', component: SystemSettings },
       ],
     },

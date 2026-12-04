@@ -422,7 +422,7 @@ def test_lost_remote_prompt_is_retried_only_after_confirmed_absence(setup, monke
     with Session(engine) as session:
         job = session.get(ShotImageJob, "job")
         assert (job.status, job.prompt_id, job.generation_retries) == ("remote", "new", 1)
-    assert submissions == [{"prompt": {}, "client_id": "job"}]
+    assert submissions == [{"prompt": {}, "client_id": "job-r1"}]
 
 
 @pytest.mark.parametrize("kind", ["image", "video"])
@@ -1568,6 +1568,61 @@ def test_ambiguous_submission_never_posts_again(setup, monkeypatch):
     assert len(submits) == 1
     assert api.post(f"{JOBS}/{job_id}/resume").status_code == 409
     assert api.post(f"{JOBS}/{job_id}/resolve-unknown").json()["data"]["status"] == "closed"
+
+
+@pytest.mark.parametrize("location", ["queue", "history"])
+def test_ambiguous_submission_recovers_original_result(setup, monkeypatch, location):
+    api, engine = setup
+    clock = SimpleNamespace(value=100)
+    monkeypatch.setattr(queue, "time", SimpleNamespace(time=lambda: clock.value))
+    submissions = []
+    state = "offline"
+    image = io.BytesIO()
+    Image.new("RGB", (16, 9)).save(image, format="PNG")
+
+    def remote(request):
+        path = request.url.path
+        if path == "/system_stats":
+            return httpx.Response(200, json={"devices": []})
+        if path == "/prompt":
+            submissions.append(json.loads(request.content)["client_id"])
+            raise httpx.ReadTimeout("response lost", request=request)
+        prompt = [0, "original", {}, {"client_id": submissions[0]}, ["9"]]
+        if path == "/queue":
+            if state == "offline":
+                return httpx.Response(503)
+            pending = [prompt] if state == "visible" and location == "queue" else []
+            return httpx.Response(200, json={"queue_pending": pending, "queue_running": []})
+        entry = {"prompt": prompt, "status": {"completed": True}, "outputs": {
+            "9": {"images": [{"filename": "original.png", "subfolder": "", "type": "output"}]},
+        }}
+        if path == "/history":
+            return httpx.Response(200, json={"original": entry} if state == "visible" else {})
+        if path == "/history/original":
+            return httpx.Response(200, json={"original": entry})
+        assert path == "/view"
+        return httpx.Response(200, content=image.getvalue(), headers={"content-type": "image/png"})
+
+    mock_http(monkeypatch, remote)
+    assert check(api).status_code == 200
+    save_test_image_workflow(engine)
+    job_id = api.post(JOBS, json={"port": 8189, "request_id": str(uuid4())}).json()["data"]["id"]
+    assert process(engine)
+    # A failed lookup and an empty lookup must both leave the original submission intact.
+    clock.value += queue.REMOTE_RETRY_SECONDS
+    assert process(engine)
+    assert not process(engine)
+    state = "missing"
+    clock.value += queue.SUBMISSION_LOOKUP_INTERVAL
+    assert process(engine)
+    assert api.get(JOBS).json()["data"][0]["status"] == "submission_unknown"
+    state = "visible"
+    clock.value += queue.SUBMISSION_LOOKUP_INTERVAL
+    assert process(engine)
+    assert process(engine)
+    assert process(engine)
+    job = api.get(JOBS).json()["data"][0]
+    assert (job["status"], job["prompt_id"], submissions) == ("succeeded", "original", [job_id])
 
 
 def test_restart_preserves_an_interrupted_submission_as_unknown(setup, monkeypatch):

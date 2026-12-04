@@ -12,7 +12,7 @@ import app.models  # noqa: F401
 from app.config import DATABASE_PATH
 
 
-LATEST_SCHEMA_VERSION = 56
+LATEST_SCHEMA_VERSION = 58
 
 
 DATABASE_PATH.parent.mkdir(parents=True, exist_ok=True)
@@ -788,6 +788,8 @@ def _apply_migrations(*, target_version: int = LATEST_SCHEMA_VERSION, backup: bo
     migrations[54] = []
     migrations[55] = []
     migrations[56] = []
+    migrations[57] = []
+    migrations[58] = []
     with engine.begin() as connection:
         # Explicit BEGIN keeps DDL and the version marker in the same transaction.
         connection.exec_driver_sql("BEGIN IMMEDIATE")
@@ -903,6 +905,10 @@ def _apply_migrations(*, target_version: int = LATEST_SCHEMA_VERSION, backup: bo
                 SQLModel.metadata.tables["cloud_voice_batches"].create(connection, checkfirst=True)
                 if "voice_audio_sha256" not in {item["name"] for item in inspect(connection).get_columns("shot_media_batches")}:
                     connection.exec_driver_sql("ALTER TABLE shot_media_batches ADD COLUMN voice_audio_sha256 VARCHAR NOT NULL DEFAULT ''")
+            if version == 57:
+                SQLModel.metadata.tables["youtube_download_tasks"].create(connection, checkfirst=True)
+            if version == 58:
+                _migrate_youtube_download_timings(connection)
             connection.exec_driver_sql(
                 "INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)",
                 (version, utc_now_iso()),
@@ -912,6 +918,13 @@ def _apply_migrations(*, target_version: int = LATEST_SCHEMA_VERSION, backup: bo
             SQLModel.metadata.create_all(connection)
             _install_referential_integrity_triggers(connection)
             _validate_database(connection)
+
+
+def _migrate_youtube_download_timings(connection) -> None:
+    columns = {item["name"] for item in inspect(connection).get_columns("youtube_download_tasks")}
+    for name in ("started_at", "finished_at", "output_filename"):
+        if name not in columns:
+            connection.exec_driver_sql(f"ALTER TABLE youtube_download_tasks ADD COLUMN {name} VARCHAR")
 
 
 def _migrate_output_archives(connection) -> None:

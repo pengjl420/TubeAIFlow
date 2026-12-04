@@ -1,0 +1,61 @@
+<script setup lang="ts">
+import { onMounted, ref } from 'vue'
+import { getDownloadTools, saveDownloadTools, type DownloadTools } from '../../api/youtubeDownloads'
+
+const tools = ref<DownloadTools>()
+const ytDlpPath = ref('')
+const denoPath = ref('')
+const busy = ref(true)
+const error = ref('')
+
+async function checkTools(save = false) {
+  busy.value = true
+  error.value = ''
+  try {
+    const result = save
+      ? await saveDownloadTools({ yt_dlp_path: ytDlpPath.value, deno_path: denoPath.value })
+      : await getDownloadTools()
+    tools.value = result
+    ytDlpPath.value = result.yt_dlp_path
+    denoPath.value = result.deno_path
+  } catch (reason) {
+    error.value = reason instanceof Error ? reason.message : '工具检测失败'
+  } finally {
+    busy.value = false
+  }
+}
+
+onMounted(() => void checkTools())
+</script>
+
+<template>
+  <section class="settings-page settings-design-page">
+    <form class="setting-card form-list download-tools" @submit.prevent="checkTools(true)">
+      <h3>工具路径</h3>
+      <p>路径留空时，优先在项目工具目录查找，再从系统 PATH 查找。FFmpeg 使用系统设置中的配置。</p>
+      <label><span>yt-dlp</span><input v-model.trim="ytDlpPath" :disabled="busy" placeholder="yt-dlp.exe 的完整路径" /></label>
+      <label><span>Deno</span><input v-model.trim="denoPath" :disabled="busy" placeholder="deno.exe 的完整路径" /></label>
+      <div class="tool-actions">
+        <button class="ghost-button save-button" type="submit" :disabled="busy">保存并检测</button>
+        <button class="ghost-button" type="button" :disabled="busy" @click="checkTools()">重新检测</button>
+        <RouterLink to="/settings/diagnostics">FFmpeg 诊断</RouterLink>
+      </div>
+      <p v-if="busy" role="status">正在检测下载工具…</p>
+      <p v-else-if="error || tools?.error" class="tool-error" role="alert">{{ error || tools?.error }}</p>
+      <p v-else-if="tools" role="status">已就绪 · yt-dlp {{ tools.yt_dlp_version }} · {{ tools.deno_version }}</p>
+      <div class="tool-actions">
+        <a href="https://github.com/yt-dlp/yt-dlp/releases" target="_blank" rel="noopener noreferrer">yt-dlp 官方发行页</a>
+        <a href="https://github.com/denoland/deno/releases" target="_blank" rel="noopener noreferrer">Deno 官方发行页</a>
+      </div>
+    </form>
+  </section>
+</template>
+
+<style scoped>
+.download-tools { max-width: 790px; }
+.download-tools h3, .download-tools p { margin: 0; }
+.tool-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; }
+.tool-actions a { color: var(--primary); }
+.save-button, .save-button:hover { background: #075bf5; border-color: #075bf5; color: #fff; }
+.tool-error { color: var(--danger); }
+</style>

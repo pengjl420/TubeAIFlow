@@ -226,7 +226,7 @@ def _parse_db(value: str) -> float:
     return float("-inf") if value.lower() == "-inf" else float(value)
 
 
-def probe_media(media_path: Path) -> dict:
+def probe_media(media_path: Path, *, timeout: float | None = None) -> dict:
     """Read stable container and primary-video metadata with ffprobe."""
     settings = get_settings()
     command = [
@@ -249,6 +249,7 @@ def probe_media(media_path: Path) -> dict:
             encoding="utf-8",
             errors="replace",
             check=False,
+            timeout=timeout,
         )
     except FileNotFoundError as exc:
         raise RuntimeError(f"ffprobe executable was not found: {command[0]}") from exc
@@ -348,6 +349,10 @@ def ensure_ffmpeg_available() -> None:
         raise RuntimeError(
             "Video/audio generation requires installed FFmpeg tools; missing " + ", ".join(missing)
         )
+
+
+def ffmpeg_executable() -> str:
+    return str(Path(_resolve_tool(get_settings().ffmpeg_path)).resolve())
 
 
 def _path_is_file(path: Path) -> bool:

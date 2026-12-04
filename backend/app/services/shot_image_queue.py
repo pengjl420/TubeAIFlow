@@ -38,6 +38,7 @@ REMOTE_DEADLINE = 30 * 60
 IMAGE_POLL_SECONDS = 0.5
 VIDEO_POLL_SECONDS = 1.5
 REMOTE_RETRY_SECONDS = 8
+SUBMISSION_LOOKUP_INTERVAL = 30
 REMOTE_MISSING_GRACE = 30
 MAX_BATCH_REMOTE = 2
 MAX_BATCH_INFLIGHT = 3
@@ -211,6 +212,10 @@ def _has_dispatch_capacity():
                & (inflight < MAX_BATCH_INFLIGHT) & ~blocked))
 
 
+def _submission_client_id(job: ShotImageJob) -> str:
+    return f"{job.id}-r{job.archive_attempt}" if job.archive_attempt else job.id
+
+
 def _dispatch(session: Session, job: ShotImageJob) -> None:
     job_id, port = job.id, job.port
     started_at = job.started_at or time.time()
@@ -247,7 +252,7 @@ def _dispatch(session: Session, job: ShotImageJob) -> None:
                 return
             prior_status = "submitting"
             stage = "/prompt"
-            prompt_id = comfyui.submit(http, workflow, job_id)
+            prompt_id = comfyui.submit(http, workflow, _submission_client_id(job))
             claim = session.exec(update(ShotImageJob).where(
                 ShotImageJob.id == job_id, ShotImageJob.status == "submitting",
             ).values(prompt_id=prompt_id, status="remote", error="", next_check=0, dispatch_retries=0,
@@ -281,6 +286,7 @@ def _dispatch(session: Session, job: ShotImageJob) -> None:
         return
     session.exec(failure.values(
         status=status, error=error, started_at=started_at, finished_at=time.time() if status == "failed" else 0,
+        next_check=time.time() + REMOTE_RETRY_SECONDS if status == "submission_unknown" else 0,
     ))
     session.commit()
 
@@ -320,6 +326,23 @@ def _retry_generation(job: ShotImageJob, reason: str) -> None:
     job.status = "pending"
     job.next_check = time.time() + delay
     job.error = f"{reason} {delay} 秒后自动重新生成（{job.generation_retries}/{len(GENERATION_RETRY_DELAYS)}）。"
+
+
+def _recover_submission(session: Session, job: ShotImageJob) -> None:
+    try:
+        with open_connection(session, job.port) as http:
+            prompt_id = comfyui.find_prompt_by_client_id(http, _submission_client_id(job))
+    except (httpx.HTTPError, comfyui.ComfyError, OSError, ValueError):
+        job.error = "提交响应未收到，暂时无法查询云端队列和历史，将自动重试。"
+    else:
+        if prompt_id:
+            job.prompt_id = prompt_id
+            job.status, job.error, job.next_check = "remote", "", 0
+            job.deadline = time.time() + REMOTE_DEADLINE
+            job.dispatch_retries = 0
+            return
+        job.error = "提交响应未收到，云端尚无可确认的任务，将继续自动查询。"
+    job.next_check = time.time() + SUBMISSION_LOOKUP_INTERVAL
 
 
 def _poll(session: Session, job: ShotImageJob) -> None:
@@ -626,8 +649,9 @@ def _advance_batches(session: Session) -> tuple[set[int], set[str]]:
 def process_next(session: Session, archive_ready: Event | None = None) -> bool:
     now = time.time()
     job = session.exec(select(ShotImageJob).where(
-        ShotImageJob.status.in_(("remote", "waiting_remote")), ShotImageJob.next_check <= now,
-        ShotImageJob.prompt_id != "",
+        ShotImageJob.next_check <= now,
+        (ShotImageJob.status.in_(("remote", "waiting_remote")) & (ShotImageJob.prompt_id != ""))
+        | (ShotImageJob.status == "submission_unknown"),
     ).order_by(ShotImageJob.next_check, ShotImageJob.created_at)).first()
     if job is None:
         reserved_ports, runnable_ids = _advance_batches(session)
@@ -653,7 +677,12 @@ def process_next(session: Session, archive_ready: Event | None = None) -> bool:
         _dispatch(session, job)
         return True
     status = job.status
-    (_poll if status in ("remote", "waiting_remote") else _prepare_references)(session, job)
+    if status == "submission_unknown":
+        _recover_submission(session, job)
+    elif status in ("remote", "waiting_remote"):
+        _poll(session, job)
+    else:
+        _prepare_references(session, job)
     ready = job.status == "downloading"
     _finish_iteration(session, job, status)
     if ready and archive_ready is not None:
@@ -696,7 +725,8 @@ def start_worker() -> tuple[Event, Thread]:
     scheduler_ready = Event()
     with Session(engine) as session:
         session.exec(update(ShotImageJob).where(ShotImageJob.status == "submitting").values(
-            status="submission_unknown", error="应用在提交期间退出，请先核对云端队列。",
+            status="submission_unknown", error="应用在提交期间退出，将自动核对云端队列和历史。",
+            next_check=0,
         ))
         session.commit()
 

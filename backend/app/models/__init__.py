@@ -8,6 +8,7 @@ from app.models.shot_book import BOOK_TABLES, BookAssetImage
 from app.models.shot_image import ShotGenerationDefaults, ShotImageConnection, ShotImageJob, ShotMediaBatch
 from app.models.video_plan import StandardPrompt, StandardPromptCategory, VideoPlan, VideoTranscriptSegment
 from app.models.voice_generation import VoiceGenerationTask
+from app.models.youtube_download import YouTubeDownloadTask
 
 __all__ = [
     "BOOK_TABLES",
@@ -28,4 +29,5 @@ __all__ = [
     "VideoTranscriptSegment",
     "VoiceGenerationTask",
     "VoiceProfile",
+    "YouTubeDownloadTask",
 ]

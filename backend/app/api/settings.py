@@ -51,7 +51,9 @@ def update_system_settings(
     session: Session = Depends(get_session),
 ) -> dict:
     try:
-        data = system_settings_service.save_settings(session, payload.model_dump(mode="json"))
+        data = system_settings_service.save_settings(
+            session, payload.model_dump(mode="json", exclude={"yt_dlp_path", "youtube_deno_path"})
+        )
     except (OSError, ValueError) as exc:
         raise HTTPException(status_code=400, detail={"success": False, "error": str(exc)}) from exc
     return {"success": True, "data": data}

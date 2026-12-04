@@ -91,6 +91,8 @@ class Settings(BaseModel):
     cleanup_completed_voice_tasks: bool = False
     ffmpeg_path: str = "ffmpeg"
     ffprobe_path: str = "ffprobe"
+    yt_dlp_path: str = ""
+    youtube_deno_path: str = ""
     premiere_pro_path: Path | None = None
     storyboard_transition_effects: list[StoryboardTransitionEffect] = Field(
         default_factory=default_storyboard_transition_effects

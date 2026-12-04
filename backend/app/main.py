@@ -21,10 +21,12 @@ from app.api import (
     video_plans,
     voices,
     voice_generation,
+    youtube_downloads,
 )
 from app.database import create_db_and_tables, engine
 from app.integrations.ssh_tunnel import tunnels
 from app.services import compute_power_scheduler, shot_image_queue, shot_media_delivery
+from app.services import youtube_download
 from app.services.narration import voice_generation_queue, voice_profile_service
 from app.services.narration import cloud_tts as cloud_tts_worker
 from app.services.narration import cloud_voice
@@ -42,6 +44,7 @@ async def lifespan(_app: FastAPI):
         system_settings_service.migrate_plaintext_secrets(session)
         voice_profile_service.migrate_profile_directories(session)
         voice_profile_service.migrate_profile_language_engines(session)
+        youtube_download.recover_tasks(session)
     workers = []
     try:
         workers.append(voice_generation_queue.start_worker())
@@ -51,11 +54,13 @@ async def lifespan(_app: FastAPI):
         workers.append(compute_power_scheduler.start_worker(compute.execute_schedule))
         workers.append(shot_image_queue.start_worker())
         workers.append(shot_media_delivery.start_worker())
+        workers.append(youtube_download.start_worker())
         yield
     finally:
         for stop, _ in workers:
             stop.set()
         voice_generation_queue.wake_worker()
+        await asyncio.to_thread(youtube_download.stop_worker)
         await asyncio.gather(*(asyncio.to_thread(thread.join) for _, thread in workers))
         await asyncio.to_thread(tunnels.stop)
 
@@ -139,3 +144,4 @@ app.include_router(shot_connections.router, prefix="/api")
 app.include_router(shot_images.router, prefix="/api")
 app.include_router(shot_media_batches.router, prefix="/api")
 app.include_router(standard_prompts.router, prefix="/api")
+app.include_router(youtube_downloads.router, prefix="/api")

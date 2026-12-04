@@ -27,6 +27,7 @@ from app.integrations.ssh_tunnel import tunnels
 from app.services import compute_power_scheduler, shot_image_queue, shot_media_delivery
 from app.services.narration import voice_generation_queue, voice_profile_service
 from app.services.narration import cloud_tts as cloud_tts_worker
+from app.services.narration import cloud_voice
 from app.services.settings import system_settings_service
 from app.services.settings import cleanup_service
 
@@ -45,6 +46,7 @@ async def lifespan(_app: FastAPI):
     try:
         workers.append(voice_generation_queue.start_worker())
         workers.append(cloud_tts_worker.start_worker())
+        workers.append(cloud_voice.start_worker())
         workers.append(cleanup_service.start_worker())
         workers.append(compute_power_scheduler.start_worker(compute.execute_schedule))
         workers.append(shot_image_queue.start_worker())

@@ -3,6 +3,8 @@
 import asyncio
 import json
 import os
+import re
+import shutil
 import subprocess
 import tempfile
 import uuid
@@ -51,6 +53,7 @@ async def readiness(_request):
 
     return web.json_response({
         "protocol": 1,
+        "batch_protocol": 1,
         "engines": {
             "IndexTTS": files_present("index", "IndexTTS",
                                       ("config.yaml", "bigvgan_generator.pth", "gpt.pth", "bpe.model", "dvae.pth"),
@@ -181,8 +184,107 @@ class NarrationSaveWav:
                        "device": [device]}}
 
 
+class NarrationBatch:
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {"required": {
+            "manifest": ("STRING",), "job_key": ("STRING",),
+            "engine": (["IndexTTS", "CosyVoice2", "alignment"],),
+            "language": (["Chinese", "Cantonese"],),
+        }, "optional": {
+            "reference_audio": ("AUDIO",), "reference_text": ("STRING",),
+            "speed": ("FLOAT", {"default": 1.0, "min": 0.5, "max": 2.0}),
+        }}
+
+    RETURN_TYPES = ()
+    FUNCTION = "generate"
+    OUTPUT_NODE = True
+    CATEGORY = "TubeAiFolw/Narration"
+
+    def generate(self, manifest, job_key, engine, language, reference_audio=None, reference_text="", speed=1.0):
+        rows = json.loads(manifest)
+        if not re.fullmatch(r"[0-9a-f]{32}", job_key) or not isinstance(rows, list) or not 1 <= len(rows) <= 4:
+            raise ValueError("Invalid narration batch")
+        ids = set()
+        for row in rows:
+            idx, text, spoken = row["index"], row["text"], row["spoken"]
+            if type(idx) is not int or not 1 <= idx <= 50000 or idx in ids or not 0 < len(text) <= 5000 or len(spoken) > 5000:
+                raise ValueError("Invalid narration segment")
+            ids.add(idx)
+        with tempfile.TemporaryDirectory(dir=ROOT / "tmp") as directory:
+            work = Path(directory)
+            device = self._synthesize(work, rows, engine, reference_audio, reference_text, speed) if engine != "alignment" else ""
+            align_inputs, results = [], []
+            for row in rows:
+                idx = row["index"]
+                result = {"index": idx}
+                if engine == "alignment":
+                    if row["filename"] != f"tubeaifolw-batch-{job_key}-{idx}.wav":
+                        raise ValueError("Invalid alignment audio name")
+                    wav = Path(folder_paths.get_input_directory()) / row["filename"]
+                else:
+                    wav = work / f"{idx}.wav"
+                    if wav.is_file() and device.startswith("cuda:"):
+                        result["audio"] = self._publish(wav)
+                if wav.is_file() and row["spoken"]:
+                    align_inputs.append({"id": str(idx), "wav": str(wav), "text": row["spoken"]})
+                results.append(result)
+            aligned = self._align(work, align_inputs, language)
+            for row in results:
+                row["alignment"] = aligned.get(str(row["index"]), [])
+            return {"ui": {"segments": [json.dumps(results, ensure_ascii=False)], "device": [device]}}
+
+    @staticmethod
+    def _synthesize(work, rows, engine, reference_audio, reference_text, speed):
+        voice, batch, device = (work / name for name in ("voice.wav", "batch.json", "device.json"))
+        save_audio(reference_audio, voice)
+        batch.write_text(json.dumps([
+            {"segment_id": str(row["index"]), "text": row["text"], "output_path": str(work / f"{row['index']}.wav")}
+            for row in rows
+        ]), encoding="utf-8")
+        common = ["--batch-file", batch, "--voice", voice, "--device-report", device, "--require-gpu",
+                  "--result-file", work / "results.json", "--progress-file", work / "progress.json"]
+        try:
+            if engine == "IndexTTS":
+                run_engine("index", ["index_tts_runner.py", "--index-root", ROOT / "engines/index",
+                                     "--model-dir", MODELS / "IndexTTS", *common])
+            else:
+                run_engine("cosyvoice", ["cosyvoice_runner.py", "--cosyvoice-root", ROOT / "engines/cosyvoice",
+                                         "--model-dir", MODELS / "Cosyvoice2-Yue-ZoengJyutGaai",
+                                         "--reference-text", reference_text, "--speed", speed, *common])
+        except subprocess.SubprocessError:
+            if not device.is_file():
+                raise
+        return json.loads(device.read_text(encoding="utf-8"))
+
+    @staticmethod
+    def _align(work, rows, language):
+        if not rows:
+            return {}
+        manifest, result = work / "align-input.json", work / "align-result.json"
+        manifest.write_text(json.dumps(rows, ensure_ascii=False), encoding="utf-8")
+        try:
+            run_engine("align", ["align.py", MODELS / "Qwen3-ForcedAligner-0.6B", "--batch", manifest, language, result])
+            return json.loads(result.read_text(encoding="utf-8"))
+        except (subprocess.SubprocessError, OSError, ValueError, RuntimeError):
+            return {}
+
+    @staticmethod
+    def _publish(wav):
+        subfolder = "TubeAiFolwNarration"
+        directory = Path(folder_paths.get_output_directory()) / subfolder
+        directory.mkdir(parents=True, exist_ok=True)
+        filename = f"{uuid.uuid4().hex}.wav"
+        with tempfile.TemporaryDirectory(dir=directory) as temporary:
+            staged = Path(temporary) / filename
+            shutil.copyfile(wav, staged)
+            staged.replace(directory / filename)
+        return {"filename": filename, "subfolder": subfolder, "type": "output"}
+
+
 NODE_CLASS_MAPPINGS = {
     "TubeAiFolwNarrationTTS": NarrationTTS,
     "TubeAiFolwNarrationAlign": NarrationAlign,
     "TubeAiFolwNarrationSaveWav": NarrationSaveWav,
+    "TubeAiFolwNarrationBatch": NarrationBatch,
 }

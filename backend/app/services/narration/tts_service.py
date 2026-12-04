@@ -119,35 +119,41 @@ def generate_segmented_audio(
                 segment_results[-1]["duration"],
             )
 
-        output_path = output_dir / output_filename
-        concat_path = logs_dir / "segments.txt"
-        concat_path.write_text(
-            "\n".join(
-                "file '" + Path(item["output_path"]).as_posix().replace("'", r"'\''") + "'"
-                for item in segment_results
-            ),
-            encoding="utf-8",
-        )
-        logger.info("Audio merge started: segments=%s", len(segment_results))
-        with atomic_wav(output_path) as temporary:
-            args = ["-y", "-f", "concat", "-safe", "0", "-i", str(concat_path), "-c", "copy", str(temporary)]
-            if task_control.status(voice.task_id)["running"]:
-                run_ffmpeg(args, project_id=voice.task_id)
-            else:
-                run_ffmpeg(args)
-            duration = probe_duration(temporary)
-            if not math.isfinite(duration) or duration <= 0:
-                raise RuntimeError("合并后的完整音频时长无效")
-            task_control.check_cancelled(voice.task_id)
+        return merge_segment_outputs(output_dir, output_filename, segment_results, voice.task_id)
 
-        result = {
-            "output_path": str(output_path),
-            "duration": duration,
-            "segments": segment_results,
-        }
-        write_json(output_dir / "segments.json", segment_results)
-        logger.info("Audio merge completed: duration=%.3fs", result["duration"])
-        return result
+
+def merge_segment_outputs(output_dir: Path, output_filename: str, segment_results: list[dict], runtime_id: str) -> dict:
+    logs_dir = output_dir / "logs"
+    logs_dir.mkdir(parents=True, exist_ok=True)
+    output_path = output_dir / output_filename
+    concat_path = logs_dir / "segments.txt"
+    concat_path.write_text(
+        "\n".join(
+            "file '" + Path(item["output_path"]).as_posix().replace("'", r"'\''") + "'"
+            for item in segment_results
+        ),
+        encoding="utf-8",
+    )
+    logger.info("Audio merge started: segments=%s", len(segment_results))
+    with atomic_wav(output_path) as temporary:
+        args = ["-y", "-f", "concat", "-safe", "0", "-i", str(concat_path), "-c", "copy", str(temporary)]
+        if task_control.status(runtime_id)["running"]:
+            run_ffmpeg(args, project_id=runtime_id)
+        else:
+            run_ffmpeg(args)
+        duration = probe_duration(temporary)
+        if not math.isfinite(duration) or duration <= 0:
+            raise RuntimeError("合并后的完整音频时长无效")
+        task_control.check_cancelled(runtime_id)
+
+    result = {
+        "output_path": str(output_path),
+        "duration": duration,
+        "segments": segment_results,
+    }
+    write_json(output_dir / "segments.json", segment_results)
+    logger.info("Audio merge completed: duration=%.3fs", result["duration"])
+    return result
 
 
 def _generation_signature(settings, voice: TTSInput, reference: Path, segments: list[TTSSegment]) -> str:

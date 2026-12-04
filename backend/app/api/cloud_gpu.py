@@ -11,6 +11,7 @@ from app.database import get_session
 from app.integrations import comfyui, ssh_tunnel
 from app.models.cloud_gpu import CloudGPUInstance
 from app.models.cloud_tts import CloudTTSTest
+from app.models.cloud_voice_batch import CloudVoiceBatch
 from app.models.compute import ComputeConnection
 from app.models.shot_image import ShotImageConnection, ShotImageJob, ShotMediaBatch
 from app.services import cloud_gpu
@@ -32,6 +33,27 @@ def _public(row: CloudGPUInstance) -> dict:
     return {**row.model_dump(exclude={"transition", "lease_until", "retry_at", "visual_batch_id", "visual_phase",
                                        "first_dispatch", "power_requested_at"}),
             "switching": bool(row.transition and row.lease_until > time.time())}
+
+
+def _visual_work_blocks_binding(session: Session, port: int, *, first_binding: bool) -> bool:
+    jobs = select(ShotImageJob.id).where(
+        ShotImageJob.port == port, ShotImageJob.status.not_in(("succeeded", "failed", "closed")),
+    )
+    batches = select(ShotMediaBatch.id).where(
+        ShotMediaBatch.port == port, ShotMediaBatch.status.in_(("queued", "images", "videos")),
+    )
+    if first_binding:
+        paused_batch = select(ShotMediaBatch.id).where(
+            ShotMediaBatch.id == ShotImageJob.batch_id, ShotMediaBatch.port == port,
+            ShotMediaBatch.status.in_(("queued", "images", "videos")), ShotMediaBatch.paused.is_(True),
+        ).exists()
+        jobs = jobs.where(~(
+            paused_batch & ShotImageJob.status.in_(("queued", "pending", "waiting_references"))
+            & (ShotImageJob.prompt_id == "") & ShotImageJob.remote_cancel_requested.is_(False)
+        ))
+        batches = batches.where(ShotMediaBatch.paused.is_(False))
+    return (session.exec(jobs.limit(1)).first() is not None
+            or session.exec(batches.limit(1)).first() is not None)
 
 
 @router.get("")
@@ -67,13 +89,15 @@ def save_instance(visual_port: int, payload: InstanceConfig, session: Session = 
     if row is not None and all(getattr(row, name) == value for name, value in values.items()):
         session.rollback()
         return {"success": True, "data": _public(row)}
+    if _visual_work_blocks_binding(session, visual_port, first_binding=row is None):
+        message = ("还有图视频任务正在处理。首次绑定可先暂停批次，等已提交的任务结束并归档后再保存。"
+                   if row is None else "还有图视频任务未结束，请完成后再修改已有绑定。")
+        raise HTTPException(409, message)
     if (row and (row.power_state or row.lease_until > time.time())) or any((
-        session.exec(select(ShotImageJob.id).where(ShotImageJob.port == visual_port,
-                     ShotImageJob.status.not_in(("succeeded", "failed", "closed"))).limit(1)).first(),
-        session.exec(select(ShotMediaBatch.id).where(ShotMediaBatch.port == visual_port,
-                     ShotMediaBatch.status.in_(("queued", "images", "videos"))).limit(1)).first(),
         session.exec(select(CloudTTSTest.id).where(CloudTTSTest.connection_port == visual_port,
                      CloudTTSTest.status.not_in(("succeeded", "failed"))).limit(1)).first(),
+        session.exec(select(CloudVoiceBatch.id).where(CloudVoiceBatch.port == visual_port,
+                     CloudVoiceBatch.status.not_in(("done", "failed"))).limit(1)).first(),
     )):
         raise HTTPException(409, "实例仍有待处理任务、服务切换或启停操作，请完成后再修改绑定。")
     if row is None:

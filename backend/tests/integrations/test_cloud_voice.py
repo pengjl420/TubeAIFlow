@@ -1,0 +1,145 @@
+import io
+import json
+import wave
+from pathlib import Path
+from types import SimpleNamespace
+
+import httpx
+import pytest
+from sqlmodel import Session, SQLModel, create_engine, select
+
+from app.api import video_plans, voice_generation
+from app.integrations import comfyui
+from app.models.cloud_gpu import CloudGPUInstance
+from app.models.cloud_voice_batch import CloudVoiceBatch
+from app.models.narration import VoiceProfile
+from app.models.video_plan import VideoTranscriptSegment
+from app.models.voice_generation import VoiceGenerationTask
+from app.services import cloud_gpu
+from app.services.narration import cloud_voice, voice_generation_queue
+from app.shared.time import seconds_to_srt_time
+
+
+@pytest.mark.parametrize("segment_seconds", [100, 150, 300])
+def test_long_cloud_narration_resumes_and_retries_alignment(tmp_path, monkeypatch, segment_seconds):
+    store = create_engine(f"sqlite:///{tmp_path / 'run.db'}")
+    SQLModel.metadata.create_all(store)
+    clock = SimpleNamespace(now=100.0)
+    monkeypatch.setattr(cloud_voice, "time", SimpleNamespace(time=lambda: clock.now))
+    root = SimpleNamespace(workspace_dir=tmp_path)
+    monkeypatch.setattr(cloud_voice, "get_settings", lambda: root)
+    monkeypatch.setattr(voice_generation_queue, "get_settings", lambda: root)
+    monkeypatch.setattr(cloud_gpu, "_handoff", lambda *_: None)
+    fake_wav = io.BytesIO()
+    with wave.open(fake_wav, "wb") as wav:
+        wav.setparams((1, 2, 8000, 0, "NONE", "not compressed"))
+        wav.writeframes(b"\0\0" * (8000 * segment_seconds))
+    voice_path = tmp_path / "ref.wav"
+    voice_path.write_bytes(fake_wav.getvalue())
+    calls, results, references = [], {}, []
+    uncertain = True
+    speech = ("海边灯塔" * 150)[:-1]
+
+    def mock(request):
+        if request.url.path == "/upload/image":
+            # Match the uploaded input exactly as ComfyUI does.
+            name = request.read().split(b'filename="', 1)[1].split(b'"', 1)[0].decode()
+            if not name.endswith(tuple(f"-{index}.wav" for index in range(1, 13))):
+                references.append(request.content)
+            return httpx.Response(200, json={"name": name, "subfolder": "", "type": "input"})
+        assert request.url.path == "/view"
+        return httpx.Response(200, content=fake_wav.getvalue())
+
+    def submit(http, graph, key):
+        nonlocal uncertain
+        spec = graph["2"]["inputs"]
+        ids = [item["index"] for item in json.loads(spec["manifest"])]
+        calls.append((spec["engine"], ids))
+        rows = []
+        for index in ids:
+            ok_audio = not (len(calls) == 1 and index == 2)
+            aligned = index != 1 or spec["engine"] == "alignment"
+            row = {"index": index, "alignment": [{"text": speech, "start_time": 0, "end_time": 1}] if aligned else []}
+            if spec["engine"] != "alignment" and ok_audio:
+                row["audio"] = {"filename": f"{index:032x}.wav", "type": "output", "subfolder": "TubeAiFolwNarration"}
+            rows.append(row)
+        results[key] = {"2": {"device": ["cuda:0"], "segments": [json.dumps(rows)]}}
+        if uncertain:
+            uncertain = False
+            raise comfyui.SubmissionUnknown("unknown")
+        return key
+
+    monkeypatch.setattr(cloud_voice.cloud_tts, "open_connection", lambda *_: httpx.Client(
+        base_url="http://fixture", transport=httpx.MockTransport(mock)))
+    monkeypatch.setattr(cloud_voice.cloud_tts, "readiness", lambda _: {"batch": True, "cuda_visible": True,
+                        "alignment": True, "engines": {"IndexTTS": True}})
+    monkeypatch.setattr(comfyui, "submit", submit)
+    monkeypatch.setattr(cloud_voice.cloud_tts, "_find_prompt", lambda _, key: key if key in results else "")
+    monkeypatch.setattr(comfyui, "completed_outputs", lambda _, key: results[key])
+    # Assemble PCM fixtures directly so queue recovery does not depend on an external executable.
+    def run_ffmpeg(args):
+        files = [Path(line[6:-1]) for line in Path(args[args.index("-i") + 1]).read_text().splitlines()]
+        with wave.open(args[-1], "wb") as output:
+            output.setparams((1, 2, 8000, 0, "NONE", "not compressed"))
+            for file in files:
+                with wave.open(str(file), "rb") as wav:
+                    output.writeframes(wav.readframes(wav.getnframes()))
+
+    monkeypatch.setattr(cloud_voice.tts_service, "run_ffmpeg", run_ffmpeg)
+    monkeypatch.setattr(cloud_voice.tts_service, "probe_duration", cloud_voice.forced_subtitles.audio_duration)
+
+    with Session(store) as session:
+        session.add(VoiceProfile(id="voice", name="Voice", reference_audio_path=str(voice_path),
+                                 config_json=json.dumps({"tts_engine": "index_tts", "language": "zh-CN"})))
+        session.add(CloudGPUInstance(visual_port=8189, narration_local_port=18191, compute_connection_id="platform",
+                                     instance_id="instance", gpu_uuid="gpu-test"))
+        session.commit()
+        response = video_plans.create_plan_and_generate_audio(video_plans.VideoPlanRequest(
+            title="Cloud", original_transcript=speech + "。", voice_profile_id="voice", cloud_port=8189,
+        ), session)["data"]
+        task_id = response["id"]
+        assert response["execution"] == "cloud" and "cloud_config_json" not in response
+        for index in range(2, 13):
+            session.add(VideoTranscriptSegment(plan_id=response["plan_id"], position=index, text=speech + "。"))
+        session.commit()
+        voice_path.write_bytes(b"changed after queueing")
+
+    def tick(count):
+        for _ in range(count):
+            clock.now += 10
+            with Session(store) as session:
+                assert cloud_voice.process_next(session)
+
+    tick(2)  # Persist an interrupted submission, then restart with fresh sessions.
+    with Session(store) as session:
+        task = session.get(VoiceGenerationTask, task_id)
+        voice_generation_queue.pause_task(session, task)
+        batch = session.exec(select(CloudVoiceBatch)).one()
+        assert batch.status == "submission_unknown"
+        batch.status = "submitting"
+        session.commit()
+    with Session(store) as session:
+        cloud_voice.recover_interrupted_batches(session)
+    tick(3)  # Reconcile, query, and archive the accepted partial result while paused.
+    with Session(store) as session:
+        task = session.get(VoiceGenerationTask, task_id)
+        assert task.status == "paused"
+        assert not cloud_voice.process_next(session)
+        assert voice_generation_queue.serialize_task(session, task)["completed_segments"] == 3
+        voice_generation_queue.resume_task(session, task)
+    tick(13)  # Three more batches and final merge.
+    with Session(store) as session:
+        task = session.get(VoiceGenerationTask, task_id)
+        assert (task.status, task.subtitle_status, task.duration) == ("completed", "failed", 12 * segment_seconds)
+        assert calls == [("IndexTTS", [1, 2, 3, 4]), ("IndexTTS", [2, 5, 6, 7]),
+                         ("IndexTTS", [8, 9, 10, 11]), ("IndexTTS", [12])]
+        assert references and all(fake_wav.getvalue() in content for content in references)
+        voice_generation.retry_task_subtitles(task_id, session)
+    tick(5)
+    with Session(store) as session:
+        task = session.get(VoiceGenerationTask, task_id)
+        assert task.subtitle_status == "ready"
+        assert calls[-1] == ("alignment", [1]) and len(calls) == 5
+        last = 11 * segment_seconds
+        timing = f"{seconds_to_srt_time(last)} --> {seconds_to_srt_time(last + 1)}"
+        assert timing in voice_generation_queue.spoken_subtitle_path(task).read_text(encoding="utf-8")

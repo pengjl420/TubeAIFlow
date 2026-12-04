@@ -79,6 +79,7 @@ def readiness(http: httpx.Client) -> dict:
                             for item in info["devices"]),
         "engines": {name: data.get("engines", {}).get(name) is True for name in ENGINES.values()},
         "alignment": data.get("alignment") is True and "TubeAiFolwNarrationAlign" in nodes,
+        "batch": data.get("batch_protocol") == 1 and "TubeAiFolwNarrationBatch" in nodes,
     }
 
 
@@ -177,18 +178,17 @@ def _receive(http: httpx.Client, task: CloudTTSTest) -> None:
     task.status = "downloading"
 
 
-def _download(http: httpx.Client, task: CloudTTSTest) -> None:
-    directory = task_directory(task)
-    staging = directory / "output.partial.wav"
+def download_wav(http: httpx.Client, record: dict, target: Path) -> float:
+    staging = target.with_suffix(".partial.wav")
     try:
-        with http.stream("GET", "/view", params=json.loads(task.output_json), timeout=30) as response:
+        with http.stream("GET", "/view", params=record, timeout=30) as response:
             response.raise_for_status()
             size = 0
             with staging.open("wb") as stream:
                 for chunk in response.iter_bytes(65536):
                     size += len(chunk)
                     if size > MAX_WAV_BYTES:
-                        raise comfyui.ComfyError("云端 WAV 超过测试下载上限。")
+                        raise comfyui.ComfyError("云端分段 WAV 超过下载上限。")
                     stream.write(chunk)
         with wave.open(str(staging), "rb") as wav:
             frames = wav.getnframes()
@@ -200,9 +200,15 @@ def _download(http: httpx.Client, task: CloudTTSTest) -> None:
                 if len(wav.readframes(chunk_frames)) != chunk_frames * frame_size:
                     raise comfyui.ComfyError("WAV 音频数据不完整。")
             duration = frames / wav.getframerate()
-        staging.replace(directory / "output.wav")
+        staging.replace(target)
     finally:
         staging.unlink(missing_ok=True)
+    return duration
+
+
+def _download(http: httpx.Client, task: CloudTTSTest) -> None:
+    directory = task_directory(task)
+    duration = download_wav(http, json.loads(task.output_json), directory / "output.wav")
     if task.align:
         _archive_subtitle(task, directory, duration)
     task.duration = duration

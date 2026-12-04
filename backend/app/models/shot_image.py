@@ -113,6 +113,7 @@ class ShotMediaBatch(SQLModel, table=True):
     paused: bool = Field(default=False, sa_column_kwargs={"server_default": "0"})
     items_json: str = "[]"
     narration_id: str | None = None
+    voice_audio_sha256: str = Field(default="", sa_column_kwargs={"server_default": ""})
     error: str = ""
     created_at: float
     finished_at: float = 0

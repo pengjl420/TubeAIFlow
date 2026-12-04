@@ -17,9 +17,11 @@ from app.infrastructure.logging_config import task_log_context
 from app.infrastructure.output_names import INVALID_FILENAME, WINDOWS_RESERVED_NAMES, new_record_id, without_video_extension
 from app.infrastructure.recycle_bin import move_existing_to_recycle_bin
 from app.models.narration import VoiceProfile
+from app.models.cloud_voice_batch import CloudVoiceBatch
 from app.models.video_plan import VideoPlan, VideoTranscriptSegment
 from app.models.voice_generation import VoiceGenerationTask
-from app.services.narration import forced_subtitles, tts_service, voice_profile_service
+from app.services import cloud_gpu
+from app.services.narration import cloud_voice, forced_subtitles, tts_service, voice_profile_service
 from app.services.narration.transcript_segments import plan_transcript, split_transcript_lines, valid_segment_length
 from app.services.narration.output_paths import voice_output_directory
 from app.services.narration.tts_checkpoint import checkpoint_progress
@@ -53,6 +55,7 @@ def normalize_output_filename(value: str) -> str:
 def enqueue(
     session: Session, *, voice_profile_id: str, text: str, output_filename: str,
     plan: VideoPlan | None = None,
+    cloud_port: int | None = None,
 ) -> VoiceGenerationTask:
     content = text.strip()
     if not content:
@@ -84,6 +87,10 @@ def enqueue(
             output_filename=normalize_output_filename(output_filename),
             queue_sequence=int(last_sequence or 0) + 1,
         )
+        if cloud_port is not None:
+            if plan is None:
+                raise ValueError("云端配音需要逐字稿分段计划")
+            task.cloud_config_json = cloud_voice.snapshot(session, task, plan, profile, cloud_port)
         session.add(task)
         session.commit()
         session.refresh(task)
@@ -156,7 +163,14 @@ def serialize_task(session: Session, task: VoiceGenerationTask) -> dict:
                 )
             ).one()
             queue_position = int(ahead or 0) + int(running or 0) + 1
-        data = task.model_dump()
+        data = task.model_dump(exclude={"cloud_config_json"})
+        data["execution"] = "cloud" if task.cloud_config_json else "local"
+        if task.cloud_config_json:
+            batch = session.exec(select(CloudVoiceBatch).where(
+                CloudVoiceBatch.task_id == task.id, CloudVoiceBatch.status.in_(cloud_voice.ACTIVE),
+            ).limit(1)).first()
+            data["cloud_state"] = batch.status if batch else None
+            data["cloud_message"] = batch.error if batch else None
         plan = session.get(VideoPlan, task.plan_id) if task.plan_id else None
         data["video_title"] = plan.title if plan else None
         data["display_name"] = task.display_name or data["video_title"] or task.output_filename
@@ -213,7 +227,7 @@ def serialize_task(session: Session, task: VoiceGenerationTask) -> dict:
         data["segment_count"] = len(lines)
         data["completed_segments"] = None
         if task.status != "completed":
-            data["completed_segments"] = checkpoint_progress(output_dir, len(lines))
+            data["completed_segments"] = len(result_by_index) if task.cloud_config_json else checkpoint_progress(output_dir, len(lines))
             if data["completed_segments"] is None and task.status == "running" and task.started_at:
                 data["completed_segments"] = _completed_segments(output_dir, task.started_at, len(lines))
         return data
@@ -335,9 +349,15 @@ def resume_task(session: Session, task: VoiceGenerationTask) -> VoiceGenerationT
 def delete_task(session: Session, task: VoiceGenerationTask) -> list[str]:
     with task_log_context(task.id):
         with _queue_state_lock:
+            if task.cloud_config_json:
+                cloud_gpu.lock_database(session)
             session.refresh(task)
             if task.status == "running" or task_control.status(_runtime_id(task.id))["running"]:
                 raise ValueError("任务进程尚未停止，请先暂停并等待片刻后再删除")
+            if task.cloud_config_json and session.exec(select(CloudVoiceBatch.id).where(
+                CloudVoiceBatch.task_id == task.id, CloudVoiceBatch.status.in_(cloud_voice.ACTIVE[1:]),
+            ).limit(1)).first() is not None:
+                raise ValueError("仍有已提交或待归档的云端批次，请等待原任务结束")
             workspace = get_settings().workspace_dir
             output_dir = voice_output_directory(workspace, task.id, task.output_filename).absolute()
             root = workspace.absolute() / "voice_generations"
@@ -356,7 +376,7 @@ def delete_task(session: Session, task: VoiceGenerationTask) -> list[str]:
 def recover_interrupted_tasks(session: Session) -> int:
     tasks = list(
         session.exec(
-            select(VoiceGenerationTask).where(VoiceGenerationTask.status == "running")
+            select(VoiceGenerationTask).where(VoiceGenerationTask.status == "running", VoiceGenerationTask.cloud_config_json == "")
         ).all()
     )
     now = utc_now_iso()
@@ -378,7 +398,7 @@ def process_next_task() -> bool:
         with _queue_state_lock:
             task = session.exec(
                 select(VoiceGenerationTask)
-                .where(VoiceGenerationTask.status == "queued")
+                .where(VoiceGenerationTask.status == "queued", VoiceGenerationTask.cloud_config_json == "")
                 .order_by(VoiceGenerationTask.queue_sequence, VoiceGenerationTask.created_at)
             ).first()
             if not task:

@@ -7,6 +7,9 @@ export interface VoiceGenerationTask {
   plan_id?: string | null
   video_title?: string | null
   display_name: string
+  execution?: 'local' | 'cloud'
+  cloud_state?: string | null
+  cloud_message?: string | null
   voice_profile_id: string
   voice_profile_name: string
   tts_engine: import('./voices').VoiceTtsEngine
@@ -22,7 +25,7 @@ export interface VoiceGenerationTask {
   error_message: string | null
   audio_url: string | null
   subtitle_url: string | null
-  subtitle_status: 'pending' | 'ready' | 'failed' | null
+  subtitle_status: 'pending' | 'cloud_queued' | 'ready' | 'failed' | null
   subtitle_error: string | null
   created_at: string
   started_at: string | null
@@ -59,6 +62,14 @@ export async function renameVoiceGenerationTask(taskId: string, displayName: str
 
 export async function resumeVoiceGenerationTask(taskId: string) {
   return unwrap<VoiceGenerationTask>(await apiClient.post(`/tools/voice-generation/tasks/${taskId}/resume`))
+}
+
+export async function retryVoiceGenerationSubtitles(taskId: string) {
+  return unwrap<VoiceGenerationTask>(await apiClient.post(`/tools/voice-generation/tasks/${taskId}/subtitles/retry`))
+}
+
+export async function reconcileVoiceCloudBatch(taskId: string) {
+  return unwrap<VoiceGenerationTask>(await apiClient.post(`/tools/voice-generation/tasks/${taskId}/cloud/reconcile`))
 }
 
 export async function deleteVoiceGenerationTask(taskId: string) {

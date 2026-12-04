@@ -3,13 +3,16 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { onBeforeRouteLeave } from 'vue-router'
 import { AudioLines, CheckCircle2, ChevronLeft, ChevronRight, Clock3, Copy, Download, FileText, Loader2, MoreVertical, Pause, Pencil, Play, Plus, RefreshCw, RotateCcw, Search, Trash2, X, XCircle } from 'lucide-vue-next'
 import { listVoices, type VoiceProfile } from '../api/voices'
+import { listCloudGPUInstances, type CloudGPUInstance } from '../api/cloudGpu'
 import { voiceTagText } from '../utils/tts'
 import {
   deleteVoiceGenerationTask,
   listVoiceGenerationTasks,
   pauseVoiceGenerationTask,
+  reconcileVoiceCloudBatch,
   renameVoiceGenerationTask,
   resumeVoiceGenerationTask,
+  retryVoiceGenerationSubtitles,
   voiceGenerationAudioUrl,
   voiceGenerationSegmentAudioUrl,
   voiceGenerationSubtitleUrl,
@@ -20,6 +23,9 @@ import { ApiError } from '../api/client'
 import { confirmAction, dismissToast, showToast, type ToastOptions } from '../services/feedback'
 
 const voices = ref<VoiceProfile[]>([])
+const cloudInstances = ref<CloudGPUInstance[]>([])
+const cloudPort = ref<number>()
+const cloudError = ref('')
 const tasks = ref<VoiceGenerationTask[]>([])
 const voiceProfileId = ref('')
 const text = ref('')
@@ -154,7 +160,7 @@ const drawerTask = computed(() => tasks.value.find(task => task.id === taskDrawe
 const runningCount = computed(() => tasks.value.filter(task => task.status === 'running').length)
 const queuedCount = computed(() => tasks.value.filter(task => task.status === 'queued').length)
 const activeCount = computed(() => runningCount.value + queuedCount.value)
-const subtitlesPending = computed(() => tasks.value.some(task => task.subtitle_status === 'pending'))
+const subtitlesPending = computed(() => tasks.value.some(task => task.subtitle_status === 'pending' || task.subtitle_status === 'cloud_queued'))
 const operationBusy = computed(() => !!operatingTaskId.value || taskConfirming.value)
 const planTask = computed(() => tasks.value.find(task => task.id === selectedPlan.value?.task_id))
 const filteredTasks = computed(() => {
@@ -382,9 +388,44 @@ function dismissTaskMenu(event: Event) {
 function openPlanDrawer(view: 'new' | 'saved') {
   if (submitting.value) return
   planDrawerView.value = view
+  void loadCloudInstances()
   drawerError.value = ''
   if (!planDrawer.value?.open) planDrawer.value?.showModal()
   void nextTick(() => planDrawerHeading.value?.focus())
+}
+
+async function loadCloudInstances() {
+  cloudError.value = ''
+  try {
+    cloudInstances.value = await listCloudGPUInstances()
+    if (!cloudInstances.value.some(instance => instance.visual_port === cloudPort.value)) cloudPort.value = undefined
+  } catch (err) {
+    cloudError.value = message(err, '无法读取云 GPU 实例')
+  }
+}
+
+async function retrySubtitles(task: VoiceGenerationTask) {
+  operatingTaskId.value = task.id
+  try {
+    const updated = await retryVoiceGenerationSubtitles(task.id)
+    tasks.value = tasks.value.map(item => item.id === updated.id ? updated : item)
+  } catch (err) {
+    notifyError(err, '字幕重试失败')
+  } finally {
+    operatingTaskId.value = ''
+  }
+}
+
+async function reconcileCloud(task: VoiceGenerationTask) {
+  operatingTaskId.value = task.id
+  try {
+    const updated = await reconcileVoiceCloudBatch(task.id)
+    tasks.value = tasks.value.map(item => item.id === updated.id ? updated : item)
+  } catch (err) {
+    notifyError(err, '云端任务暂无法核对')
+  } finally {
+    operatingTaskId.value = ''
+  }
 }
 
 function closePlanDrawer() {
@@ -401,11 +442,12 @@ async function submitTask(plan?: VideoPlanSummary) {
   submitting.value = true
   drawerError.value = ''
   try {
-    const task = plan ? await generatePlanAudio(plan.id) : await createPlanAndGenerateAudio({
+    const task = plan ? await generatePlanAudio(plan.id, cloudPort.value) : await createPlanAndGenerateAudio({
       title: title.value,
       voice_profile_id: voiceProfileId.value,
       original_transcript: text.value,
       output_filename: normalizedFilename.value,
+      cloud_port: cloudPort.value,
     })
     pageRevision++
     plansRevision++
@@ -685,6 +727,15 @@ onBeforeUnmount(() => {
                 :aria-describedby="filenameError ? 'filename-hint' : undefined" :aria-invalid="!!filenameError" />
               <small v-if="filenameError" id="filename-hint" class="invalid">{{ filenameError }}</small>
             </label>
+            <label class="plan-field wide">
+              <span>执行位置</span>
+              <select v-model="cloudPort">
+                <option :value="undefined">本地配音</option>
+                <option v-for="instance in cloudInstances" :key="instance.visual_port" :value="instance.visual_port">云 GPU · {{ instance.instance_id }}</option>
+              </select>
+              <small v-if="cloudPort !== undefined">逐字稿和参考音频将发送到所选实例。支持普通话 IndexTTS 与粤语 CosyVoice2。</small>
+              <small v-else-if="cloudError" role="status">{{ cloudError }}</small>
+            </label>
           </fieldset>
           <fieldset class="form-card" :disabled="submitting">
             <div class="plan-field">
@@ -741,6 +792,15 @@ onBeforeUnmount(() => {
               <span v-else-if="selectedPlan.task_id">已有配音任务 · {{ lastUpdatedAt ? '当前记录未显示该任务' : '等待加载生成记录' }}</span>
               <span v-else>提交后加入生成队列。</span>
             </div>
+            <label v-if="selectedPlan && !selectedPlan.task_id" class="plan-field">
+              <span>执行位置</span>
+              <select v-model="cloudPort" :disabled="submitting">
+                <option :value="undefined">本地配音</option>
+                <option v-for="instance in cloudInstances" :key="instance.visual_port" :value="instance.visual_port">云 GPU · {{ instance.instance_id }}</option>
+              </select>
+              <small v-if="cloudPort !== undefined">逐字稿和参考音频将发送到所选实例。</small>
+              <small v-else-if="cloudError" role="status">{{ cloudError }}</small>
+            </label>
             <p v-else-if="!planLoading && !planError" class="plan-empty">可从「新建视频计划」直接提交配音。</p>
           </section>
         </div>
@@ -773,7 +833,7 @@ onBeforeUnmount(() => {
           <header class="task-heading">
             <div class="task-title">
               <h3>{{ task.display_name }}</h3>
-              <p>{{ task.voice_profile_name }} · {{ voiceTagText(task.tts_engine, task.language) }} · {{ taskSegmentCount(task) }} 段</p>
+              <p>{{ task.voice_profile_name }} · {{ voiceTagText(task.tts_engine, task.language) }} · {{ taskSegmentCount(task) }} 段<template v-if="task.execution === 'cloud'"> · 云 GPU</template></p>
             </div>
             <span class="task-status" :class="task.status">
               <Loader2 v-if="task.status === 'running'" class="spin" :size="15" /><Clock3 v-else-if="task.status === 'queued'" :size="15" /><Pause v-else-if="task.status === 'paused'" :size="15" /><CheckCircle2 v-else-if="task.status === 'completed'" :size="15" /><XCircle v-else :size="15" />
@@ -802,6 +862,12 @@ onBeforeUnmount(() => {
             <button class="voice-button compact" type="button" @click="copyText(`任务 ID: ${task.id}\n${task.error_message}`, '错误内容已复制')"><Copy :size="14" /> 复制诊断信息</button>
           </details>
 
+          <div v-if="task.cloud_message" class="task-waiting" role="status">
+            {{ task.cloud_message }}
+            <button v-if="task.cloud_state === 'submission_unknown'" class="voice-button compact" type="button"
+              :disabled="operationBusy" @click="reconcileCloud(task)">核对云端批次</button>
+          </div>
+
           <div v-if="task.status === 'completed' && task.audio_url" class="full-audio">
             <div class="full-audio-info">
               <strong>完整音频 · {{ formatDuration(task.duration) }}</strong>
@@ -813,7 +879,7 @@ onBeforeUnmount(() => {
             <small v-if="audioErrors[task.id]" class="invalid audio-error">无法播放完整音频，请检查文件是否仍在配音目录。</small>
             <div class="subtitle-actions">
               <a v-if="task.subtitle_url" class="voice-button compact" :href="voiceGenerationSubtitleUrl(task)"><Download :size="15" /> 下载 SRT</a>
-              <span v-else-if="task.subtitle_status === 'pending'" class="subtitle-status" role="status"><Loader2 class="spin" :size="15" /> 正在生成口播字幕…</span>
+              <span v-else-if="task.subtitle_status === 'pending' || task.subtitle_status === 'cloud_queued'" class="subtitle-status" role="status"><Loader2 class="spin" :size="15" /> 正在生成口播字幕…</span>
               <span v-else-if="task.subtitle_status !== 'failed'" class="subtitle-status">无口播字幕</span>
             </div>
           </div>
@@ -821,12 +887,13 @@ onBeforeUnmount(() => {
           <details v-if="task.subtitle_status === 'failed' && !task.subtitle_url" class="disclosure task-error">
             <summary>口播字幕生成失败</summary>
             <p>{{ task.subtitle_error }}</p>
+            <button class="voice-button compact" type="button" :disabled="!!operatingTaskId" @click="retrySubtitles(task)">重试字幕</button>
           </details>
 
           <footer class="task-footer">
             <div class="task-controls">
               <div class="task-actions">
-                <button v-if="task.status === 'completed' && task.audio_url && taskSegments(task).length"
+                <button v-if="(task.status === 'completed' || (task.execution === 'cloud' && task.completed_segments)) && taskSegments(task).length"
                   class="voice-button compact" type="button" aria-haspopup="dialog" @click="openTaskDrawer(task, 'segments')">
                   <AudioLines :size="15" /> 分段音频
                 </button>

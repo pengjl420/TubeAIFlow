@@ -1,13 +1,17 @@
 import time
 from contextlib import contextmanager
+from types import SimpleNamespace
 
 import httpx
 import pytest
+from fastapi import HTTPException
 from sqlmodel import Session, SQLModel, create_engine
 
+from app.api import cloud_gpu as api, compute
 from app.models.cloud_gpu import CloudGPUInstance
 from app.models.cloud_tts import CloudTTSTest
-from app.models.shot_image import ShotImageJob, ShotMediaBatch
+from app.models.compute import ComputeConnection
+from app.models.shot_image import ShotImageConnection, ShotImageJob, ShotMediaBatch
 from app.services import cloud_gpu
 
 
@@ -27,6 +31,42 @@ def database(tmp_path):
                                 workspace=str(tmp_path)))
         session.commit()
     return engine
+
+
+@pytest.mark.parametrize(("paused", "status", "prompt", "editing", "allowed"), [
+    (True, "pending", "", False, True),
+    (True, "waiting_references", "", False, True),
+    (True, "pending", "old-prompt", False, False),
+    (True, "downloading", "prompt", False, False),
+    (True, "submission_unknown", "", False, False),
+    (False, "pending", "", False, False),
+    (True, "pending", "", True, False),
+])
+def test_first_binding_preserves_paused_visual_backlog(database, monkeypatch, paused, status, prompt, editing, allowed):
+    monkeypatch.setattr(compute, "_instance", lambda *_: SimpleNamespace(gpu_count=1))
+    with Session(database) as session:
+        session.add(ComputeConnection(id="platform", name="Platform", credential_id="mock"))
+        session.add(ShotImageConnection(port=8189, credential_id="mock", ssh_host="example.net", ssh_user="root"))
+        session.delete(session.get(CloudTTSTest, "tts"))
+        if not editing:
+            session.delete(session.get(CloudGPUInstance, 8189))
+        batch = session.get(ShotMediaBatch, "batch")
+        batch.status, batch.paused = "videos", paused
+        job = session.get(ShotImageJob, "shot")
+        job.status, job.prompt_id = status, prompt
+        session.commit()
+
+        payload = api.InstanceConfig(compute_connection_id="platform", instance_id="instance",
+                                     gpu_uuid="GPU-11111111-1111-1111-1111-111111111111")
+        if allowed:
+            result = api.save_instance(8189, payload, session)["data"]
+            assert result["gpu_uuid"] == payload.gpu_uuid and result["owner"] == ""
+            assert batch.paused and batch.status == "videos" and job.status == status
+        else:
+            with pytest.raises(HTTPException) as exc:
+                api.save_instance(8189, payload, session)
+            assert exc.value.status_code == 409
+            session.rollback()
 
 
 def test_handoff_waits_for_stage_and_uncertain_prompt_but_allows_archiving(database, monkeypatch):

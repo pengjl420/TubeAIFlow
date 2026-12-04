@@ -159,7 +159,7 @@ export function useShotMediaBatches({ book, batchMode, dirty, assetBusy, deletin
     }
   }
 
-  async function submitBatch() {
+  async function submitBatch(useLinkedNarration = false) {
     if (!book.value || deleting.value || batchBusy.value || assetBusy.value || !batchHasLoaded.value || batchRefreshError.value || batchBlock.value) return false
     const bookId = book.value.book.id
     batchBusy.value = true
@@ -169,6 +169,7 @@ export function useShotMediaBatches({ book, batchMode, dirty, assetBusy, deletin
       const batch = await createMediaBatch(bookId, {
         request_id: batchRequestId,
         shot_ids: batchScope.value === 'selected' ? batchShots.value : undefined,
+        use_linked_narration: batchScope.value === 'all' && useLinkedNarration,
       })
       if (book.value?.book.id !== bookId) return false
       batchRequestId = ''

@@ -1,0 +1,456 @@
+"""Persistent batches for the formal cloud narration queue."""
+
+import json
+import logging
+import math
+import re
+import time
+import wave
+from pathlib import Path
+from threading import Event, Thread
+from types import SimpleNamespace
+from uuid import uuid4
+
+import httpx
+from sqlalchemy import update
+from sqlmodel import Session, select
+
+from app.config import get_settings
+from app.database import engine
+from app.infrastructure.atomic_files import atomic_output_path, write_text_atomic
+from app.infrastructure.file_storage import ensure_inside_workspace
+from app.integrations import comfyui, ssh_tunnel
+from app.integrations.tts.runner_io import sha256_file, write_json
+from app.models.cloud_gpu import CloudGPUInstance
+from app.models.cloud_voice_batch import CloudVoiceBatch
+from app.models.video_plan import VideoPlan, VideoTranscriptSegment
+from app.models.voice_generation import VoiceGenerationTask
+from app.services import cloud_gpu
+from app.services.narration import cloud_tts, forced_subtitles, tts_service, voice_profile_service
+from app.services.narration.output_paths import voice_output_directory
+from app.services.narration.transcript_segments import MAX_CHARS, character_count
+from app.shared.time import utc_now_iso
+
+
+ACTIVE = ("queued", "submitting", "submission_unknown", "remote", "downloading")
+logger = logging.getLogger(__name__)
+
+
+def directory(task: VoiceGenerationTask) -> Path:
+    workspace = get_settings().workspace_dir
+    return ensure_inside_workspace(voice_output_directory(workspace, task.id, task.output_filename), workspace)
+
+
+def snapshot(session: Session, task: VoiceGenerationTask, plan: VideoPlan, profile, port: int) -> str:
+    from app.services.narration.voice_generation_queue import plan_segments
+
+    instance = session.get(CloudGPUInstance, port)
+    if not instance:
+        raise ValueError("请选择已绑定共享调度的云 GPU 实例")
+    config = voice_profile_service.load_profile_config(profile)
+    language = voice_profile_service.profile_language(config)
+    model = cloud_tts.ENGINES.get((str(config.get("tts_engine")), language))
+    if not model:
+        raise ValueError("云端正式配音支持 IndexTTS 普通话和 CosyVoice2 粤语音色")
+    reference_text = str(config.get("reference_audio_text") or "").strip()
+    if model == "CosyVoice2" and not reference_text:
+        raise ValueError("CosyVoice2 需要音色参考原稿")
+    segments = plan_segments(session, plan.id)
+    if not segments or any(character_count(s.text) > MAX_CHARS or len(s.text) > 4800 for s in segments):
+        raise ValueError(f"云端配音需要有效分段，每段最多 {MAX_CHARS} 个非空白字符")
+    source = Path(profile.reference_audio_path)
+    extension = source.suffix.lower()
+    if extension not in voice_profile_service.SUPPORTED_AUDIO_EXTENSIONS:
+        raise ValueError("参考音频格式不受支持")
+    with source.open("rb") as stream:
+        data = stream.read(cloud_tts.MAX_REFERENCE_BYTES + 1)
+    if not data or len(data) > cloud_tts.MAX_REFERENCE_BYTES:
+        raise ValueError("参考音频不能为空且不能超过 32 MB")
+    output = directory(task)
+    output.mkdir(parents=True, exist_ok=True)
+    ref = output / f"cloud-reference{extension}"
+    with atomic_output_path(ref) as staging:
+        staging.write_bytes(data)
+    return json.dumps({"port": port, "gpu_uuid": instance.gpu_uuid, "instance_id": instance.instance_id,
+                       "local_port": instance.narration_local_port, "remote_port": instance.narration_remote_port,
+                       "engine": model, "language": language, "reference_text": reference_text,
+                       "speed": voice_profile_service.profile_cosyvoice_speed(config), "reference_extension": extension,
+                       "reference_sha256": sha256_file(ref)}, ensure_ascii=False)
+
+
+def _wav_path(task, index):
+    return directory(task) / "segments" / f"{Path(task.output_filename).stem}_{index:04d}.wav"
+
+
+def _checkpoint(task, index):
+    return directory(task) / "logs" / "cloud-segments" / f"{index}.json"
+
+
+def _entry(task, segment, *, verify=True):
+    try:
+        entry = json.loads(_checkpoint(task, segment.position).read_text(encoding="utf-8"))
+        wav = _wav_path(task, segment.position)
+        if not wav.is_file() or entry["text"] != segment.text or (verify and entry["sha256"] != sha256_file(wav)):
+            return None
+        return entry
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def _segments(session, task):
+    return list(session.exec(select(VideoTranscriptSegment).where(VideoTranscriptSegment.plan_id == task.plan_id)
+                             .order_by(VideoTranscriptSegment.position)))
+
+
+def _complete_subtitles(task, entries, output_path):
+    try:
+        content = forced_subtitles.srt_from_spoken_segments([
+            (entry["text"], [SimpleNamespace(**row) for row in entry["alignment"]], entry["duration"])
+            for entry in entries
+        ])
+        path = Path(output_path).with_name(f"{Path(task.output_filename).stem}.spoken.srt")
+        write_text_atomic(path, content)
+    except (OSError, ValueError) as exc:
+        return "failed", str(exc)
+    return "ready", None
+
+
+def _finalize(task, entries, kind):
+    result = None
+    if kind == "tts":
+        rows = []
+        for index, entry in enumerate(entries, start=1):
+            path = _wav_path(task, index)
+            rows.append({"index": index, "text": entry["text"], "filename": path.name,
+                         "output_path": str(path), "duration": entry["duration"]})
+        result = tts_service.merge_segment_outputs(directory(task), task.output_filename, rows, f"voice-generation-{task.id}")
+    subtitle = _complete_subtitles(task, entries, result["output_path"] if result else task.output_path)
+    return result, subtitle
+
+
+def _enabled(task, kind: str) -> bool:
+    return (task.status in ("queued", "running") if kind == "tts"
+            else task.status == "completed" and task.subtitle_status == "cloud_queued")
+
+
+def _schedule(session: Session, task: VoiceGenerationTask) -> None:
+    config = json.loads(task.cloud_config_json)
+    segments = _segments(session, task)
+    kind = "alignment" if task.status == "completed" else "tts"
+    # At most four segments and 2,400 spoken characters per model load.
+    entries = [_entry(task, segment, verify=False) for segment in segments]
+    pending = [(segment, entry) for segment, entry in zip(segments, entries)
+               if entry is None or (kind == "alignment" and not entry["alignment"])]
+    if not pending:
+        entries = [_entry(task, segment) for segment in segments]
+        pending = [(segment, entry) for segment, entry in zip(segments, entries) if entry is None]
+    batch = None
+    if pending:
+        rows, count = [], 0
+        for segment, entry in pending:
+            if kind == "alignment" and entry is None:
+                raise ValueError("有分段 WAV 已移动或损坏，无法单独重试字幕")
+            length = character_count(segment.text)
+            if len(rows) == 4 or count + length > 2400:
+                break
+            rows.append({"index": segment.position, "text": segment.text})
+            count += length
+        if not rows:
+            raise ValueError("没有可生成的云端分段")
+        batch = CloudVoiceBatch(id=uuid4().hex, task_id=task.id, port=config["port"], kind=kind,
+                                items_json=json.dumps(rows, ensure_ascii=False))
+    else:
+        path = directory(task)
+        path.mkdir(parents=True, exist_ok=True)
+        plan = session.get(VideoPlan, task.plan_id)
+        write_text_atomic(path / f"{Path(task.output_filename).stem}.txt", plan.original_transcript)
+        result, subtitle = _finalize(task, entries, kind)
+    cloud_gpu.lock_database(session)
+    current = session.get(VoiceGenerationTask, task.id, populate_existing=True)
+    if current is None or not _enabled(current, kind):
+        session.rollback()
+        return
+    if batch:
+        if session.exec(select(CloudVoiceBatch.id).where(
+            CloudVoiceBatch.task_id == current.id, CloudVoiceBatch.status.in_(ACTIVE),
+        ).limit(1)).first() is not None:
+            session.rollback()
+            return
+        if current.status == "queued":
+            current.status = "running"
+            current.started_at = utc_now_iso()
+            current.attempt_count += 1
+        session.add(batch)
+    else:
+        if result:
+            current.output_path, current.duration = result["output_path"], result["duration"]
+            current.status, current.finished_at, current.error_message = "completed", utc_now_iso(), None
+        current.subtitle_status, current.subtitle_error = subtitle
+    current.updated_at = utc_now_iso()
+    session.commit()
+
+
+def _upload(http, path: Path, filename: str) -> str:
+    with path.open("rb") as stream:
+        response = http.post("/upload/image", files={"image": (filename, stream)},
+                             data={"type": "input", "overwrite": "true"}, timeout=45)
+    response.raise_for_status()
+    result = response.json()
+    if (result.get("name"), result.get("subfolder"), result.get("type")) != (filename, "", "input"):
+        raise comfyui.ComfyError("云端未确认上传文件")
+    return filename
+
+
+def _submit(session, http, task, batch, config):
+    ready = cloud_tts.readiness(http)
+    if not ready["batch"] or not ready["cuda_visible"]:
+        raise comfyui.ComfyError("云端需要支持批量配音的托管节点，请更新部署")
+    rows = json.loads(batch.items_json)
+    for row in rows:
+        row["spoken"] = forced_subtitles.spoken_alignment_text(row["text"])
+    inputs = {"job_key": batch.id, "engine": "alignment", "language": forced_subtitles.LANGUAGES[config["language"]]}
+    workflow = {"2": {"class_type": "TubeAiFolwNarrationBatch", "inputs": inputs}}
+    if batch.kind == "tts":
+        if not ready["engines"].get(config["engine"]):
+            raise comfyui.ComfyError("云端缺少所选配音引擎")
+        ref = directory(task) / f"cloud-reference{config['reference_extension']}"
+        if sha256_file(ref) != config["reference_sha256"]:
+            raise ValueError("任务的参考音频快照已变化")
+        filename = _upload(http, ref, f"tubeaifolw-batch-{task.id}{ref.suffix}")
+        workflow["1"] = {"class_type": "LoadAudio", "inputs": {"audio": filename}}
+        inputs.update(engine=config["engine"], reference_audio=["1", 0],
+                      reference_text=config["reference_text"], speed=config["speed"])
+    else:
+        if not ready["alignment"]:
+            raise comfyui.ComfyError("云端缺少强制对齐环境")
+        for row in rows:
+            index = row["index"]
+            row["filename"] = _upload(http, _wav_path(task, index), f"tubeaifolw-batch-{batch.id}-{index}.wav")
+    inputs["manifest"] = json.dumps(rows, ensure_ascii=False)
+    cloud_gpu.lock_database(session)
+    current = session.get(VoiceGenerationTask, task.id, populate_existing=True)
+    if current is None or not _enabled(current, batch.kind) or not cloud_gpu.can_submit_locked(session, batch.port, "narration"):
+        session.rollback()
+        return
+    batch.status, batch.next_check = "submitting", time.time() + 120
+    session.commit()
+    batch.prompt_id = comfyui.submit(http, workflow, batch.id)
+    batch.status, batch.error = "remote", ""
+
+
+def _receive(http, batch):
+    data = comfyui.completed_outputs(http, batch.prompt_id)
+    if data is None:
+        if comfyui.prompt_queue_state(http, batch.prompt_id):
+            batch.missing_since = 0
+        elif not batch.missing_since:
+            batch.missing_since = time.time()
+        elif time.time() - batch.missing_since > 60:
+            raise comfyui.ComfyError("云端持续找不到原批次，请确认实例后重试缺失分段")
+        return
+    output = data.get("2", {})
+    if batch.kind == "tts" and not str((output.get("device") or [""])[0]).startswith("cuda:"):
+        raise ValueError("云端未确认批次使用 GPU")
+    rows = json.loads(output["segments"][0])
+    expected = {row["index"] for row in json.loads(batch.items_json)}
+    if not isinstance(rows, list) or len(rows) != len(expected) or {row["index"] for row in rows} != expected:
+        raise ValueError("云端结果和批次分段不一致")
+    batch.results_json = json.dumps(rows, ensure_ascii=False)
+    batch.status = "downloading"
+
+
+def _safe_alignment(items):
+    if not isinstance(items, list) or not items or not all(
+        isinstance(row, dict) and isinstance(row.get("text"), str)
+        and all(type(row.get(key)) in (int, float) and math.isfinite(row[key]) for key in ("start_time", "end_time"))
+        and 0 <= row["start_time"] <= row["end_time"] for row in items
+    ):
+        return []
+    return items
+
+
+def _archive(session, http, task, batch):
+    items = {row["index"]: row for row in json.loads(batch.results_json)}
+    missing = []
+    for input_row in json.loads(batch.items_json):
+        index = input_row["index"]
+        row = items[index]
+        segment = session.get(VideoTranscriptSegment, (task.plan_id, index))
+        if not segment or segment.text != input_row["text"]:
+            raise ValueError("批次分段与任务快照不一致")
+        entry = _entry(task, segment)
+        audio = row.get("audio")
+        alignment = _safe_alignment(row.get("alignment"))
+        if batch.kind == "tts" and entry is None and audio:
+            if (not isinstance(audio, dict) or audio.get("type") != "output"
+                    or audio.get("subfolder") != "TubeAiFolwNarration"
+                    or not re.fullmatch(r"[a-f0-9]{32}\.wav", str(audio.get("filename", "")))):
+                raise ValueError("云端 WAV 文件信息无效")
+            path = _wav_path(task, index)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            duration = cloud_tts.download_wav(http, audio, path)
+            if duration > forced_subtitles.MAX_AUDIO_SECONDS:
+                raise ValueError(f"第 {index} 段音频超过 5 分钟")
+            entry = {"text": segment.text, "duration": duration, "sha256": sha256_file(path), "alignment": []}
+        if entry is None:
+            missing.append(index)
+            continue
+        if alignment:
+            try:
+                forced_subtitles.srt_from_spoken_alignment(segment.text,
+                    [SimpleNamespace(**item) for item in alignment], entry["duration"])
+                entry["alignment"] = alignment
+            except ValueError:
+                pass
+        if batch.kind == "alignment" and not entry["alignment"]:
+            missing.append(index)
+        write_json(_checkpoint(task, index), entry)
+        segment.audio_path, segment.audio_duration = str(_wav_path(task, index)), entry["duration"]
+        session.commit()
+    if missing:
+        raise ValueError(f"云端未完成第 {missing[0]} 段，可重试缺失分段")
+    batch.status = "done"
+
+
+def _fail(session, task, kind, error):
+    session.refresh(task)
+    if _enabled(task, kind):
+        if kind == "tts":
+            task.status, task.error_message, task.finished_at = "failed", str(error), utc_now_iso()
+        else:
+            task.subtitle_status, task.subtitle_error = "failed", str(error)
+        task.updated_at = utc_now_iso()
+
+
+def reconcile_missing_submission(session: Session, task: VoiceGenerationTask) -> None:
+    batch = session.exec(select(CloudVoiceBatch).where(
+        CloudVoiceBatch.task_id == task.id, CloudVoiceBatch.status == "submission_unknown",
+    ).limit(1)).first()
+    if (batch is None or not batch.missing_since or time.time() - batch.missing_since < 60
+            or batch.next_check > time.time() + 15):
+        raise ValueError("等待云端查询连续确认缺失后再核对")
+    batch_id = batch.id
+    claim = session.exec(update(CloudVoiceBatch).where(
+        CloudVoiceBatch.id == batch_id, CloudVoiceBatch.status == "submission_unknown",
+        CloudVoiceBatch.next_check == batch.next_check,
+    ).values(next_check=time.time() + 120))
+    session.commit()
+    if not claim.rowcount:
+        raise ValueError("云端批次正在核对，请稍后重试")
+    config = json.loads(task.cloud_config_json)
+    try:
+        with cloud_tts.open_connection(session, batch.port, config["local_port"]) as http:
+            prompt = cloud_tts._find_prompt(http, batch_id)
+            if not prompt:
+                cloud_gpu._require_empty_queue(http)
+    except (httpx.HTTPError, ValueError, comfyui.ComfyError, ssh_tunnel.TunnelError, cloud_gpu.InstanceBusy):
+        batch.next_check = time.time() + 5
+        session.commit()
+        raise
+    cloud_gpu.lock_database(session)
+    session.refresh(batch)
+    if batch.status != "submission_unknown":
+        session.rollback()
+        return
+    if prompt:
+        batch.prompt_id, batch.status, batch.error, batch.next_check = prompt, "remote", "", 0
+    else:
+        batch.status, batch.error = "failed", "云端队列和最近记录中没有原批次，可继续生成缺失分段"
+        _fail(session, task, batch.kind, batch.error)
+    session.commit()
+
+
+def process_next(session: Session) -> bool:
+    available_parent = (VoiceGenerationTask.status.in_(("queued", "running")) | (
+        (VoiceGenerationTask.status == "completed") & (VoiceGenerationTask.subtitle_status == "cloud_queued")))
+    now = time.time()
+    batch = session.exec(select(CloudVoiceBatch).join(VoiceGenerationTask).where(
+        CloudVoiceBatch.status.in_(ACTIVE), CloudVoiceBatch.next_check <= now,
+        (CloudVoiceBatch.status != "queued") | available_parent,
+    ).order_by(CloudVoiceBatch.next_check, CloudVoiceBatch.id)).first()
+    if batch is None:
+        active_batch = select(CloudVoiceBatch.id).where(
+            CloudVoiceBatch.task_id == VoiceGenerationTask.id, CloudVoiceBatch.status.in_(ACTIVE),
+        ).exists()
+        task = session.exec(select(VoiceGenerationTask).where(VoiceGenerationTask.cloud_config_json != "", available_parent,
+                            ~active_batch).order_by(VoiceGenerationTask.queue_sequence)).first()
+        if task is None:
+            return False
+        try:
+            _schedule(session, task)
+        except (OSError, RuntimeError, ValueError) as exc:
+            session.rollback()
+            _fail(session, task, "alignment" if task.status == "completed" else "tts", exc)
+            session.commit()
+        return True
+    task = session.get(VoiceGenerationTask, batch.task_id)
+    phase = batch.status
+    claim = session.exec(update(CloudVoiceBatch).where(
+        CloudVoiceBatch.id == batch.id, CloudVoiceBatch.status == phase, CloudVoiceBatch.next_check == batch.next_check,
+    ).values(next_check=now + 240))
+    session.commit()
+    if not claim.rowcount:
+        return True
+    if phase == "submitting":
+        batch.status = "submission_unknown"
+        batch.next_check = now
+        session.commit()
+        return True
+    try:
+        config = json.loads(task.cloud_config_json)
+        instance = session.get(CloudGPUInstance, batch.port)
+        if not instance or (instance.gpu_uuid, instance.instance_id, instance.narration_local_port, instance.narration_remote_port) != (
+                config["gpu_uuid"], config["instance_id"], config["local_port"], config["remote_port"]):
+            raise comfyui.ConnectionError("任务的云 GPU 绑定已变化，请恢复原配置")
+        if phase != "queued" or cloud_gpu.prepare_dispatch(session, batch.port, "narration"):
+            with cloud_tts.open_connection(session, batch.port, config["local_port"]) as http:
+                if phase == "queued":
+                    _submit(session, http, task, batch, config)
+                elif phase == "submission_unknown":
+                    prompt = cloud_tts._find_prompt(http, batch.id)
+                    if prompt:
+                        batch.prompt_id, batch.status, batch.error = prompt, "remote", ""
+                    else:
+                        batch.missing_since = batch.missing_since or time.time()
+                        batch.error = "尚未核对到云端批次，暂缓重发"
+                elif phase == "remote":
+                    _receive(http, batch)
+                else:
+                    _archive(session, http, task, batch)
+    except comfyui.SubmissionUnknown as exc:
+        batch.status, batch.error = "submission_unknown", str(exc)
+    except (comfyui.ConnectionError, comfyui.SubmissionNotSent, httpx.HTTPError, ssh_tunnel.TunnelError) as exc:
+        batch.status, batch.error = phase, "等待云端连接恢复" if isinstance(exc, httpx.HTTPError) else str(exc)
+    except (comfyui.ComfyError, OSError, ValueError, TypeError, KeyError, IndexError, wave.Error, EOFError) as exc:
+        batch.status, batch.error = "failed", str(exc)
+        _fail(session, task, batch.kind, exc)
+    batch.next_check = time.time() + (cloud_gpu.RETRY_SECONDS if batch.status == "queued" or batch.error else 2)
+    session.commit()
+    return True
+
+
+def recover_interrupted_batches(session: Session) -> None:
+    session.exec(update(CloudVoiceBatch).where(CloudVoiceBatch.status == "submitting")
+                 .values(status="submission_unknown", next_check=0))
+    session.exec(update(CloudVoiceBatch).where(CloudVoiceBatch.status.in_(ACTIVE)).values(next_check=0))
+    session.commit()
+
+
+def start_worker():
+    with Session(engine) as session:
+        recover_interrupted_batches(session)
+    stop = Event()
+
+    def run():
+        while not stop.is_set():
+            try:
+                with Session(engine) as session:
+                    if process_next(session):
+                        continue
+            except Exception:
+                logger.exception("Cloud voice worker failed")
+            stop.wait(1)
+
+    worker = Thread(target=run, name="cloud-voice-worker", daemon=True)
+    worker.start()
+    return stop, worker

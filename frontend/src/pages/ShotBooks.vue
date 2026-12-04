@@ -155,6 +155,7 @@ const batchOverviewLabel = computed(() => {
 })
 const batchDialog = ref<HTMLDialogElement>()
 const batchDrawerOpen = ref(false)
+const useLinkedNarration = ref(false)
 const batchPage = ref(1)
 const batchPageSize = 5
 const batchPageCount = computed(() => Math.max(1, Math.ceil((batchDetails.value?.items.length || 0) / batchPageSize)))
@@ -177,6 +178,7 @@ async function selectBatch(id: string) {
 
 function openBatchDrawer() {
   batchResult.value = ''
+  useLinkedNarration.value = false
   batchDrawerOpen.value = true
   batchDialog.value?.showModal()
 }
@@ -186,7 +188,7 @@ function closeBatchDrawer() {
 }
 
 async function createBatch() {
-  if (await submitBatch()) closeBatchDrawer()
+  if (await submitBatch(useLinkedNarration.value)) closeBatchDrawer()
 }
 
 const deleteBlocked = computed(() => loading.value || fetchingShot.value || saving.value
@@ -953,6 +955,9 @@ async function remove(shotId?: string) {
               <button type="button" :aria-pressed="batchScope === 'selected'" @click="batchScope = 'selected'">选择镜头</button>
             </div>
           </fieldset>
+          <label v-if="batchScope === 'all' && book.voice_title">
+            <input v-model="useLinkedNarration" type="checkbox" :disabled="batchBusy"> 使用关联配音 · {{ book.voice_title }}
+          </label>
           <div v-if="batchScope === 'selected'" class="batch-picker">
             <label class="shot-search"><Search :size="16" aria-hidden="true" />
               <input v-model="batchQuery" type="search" aria-label="搜索批次镜头" placeholder="搜索编号或画面描述">

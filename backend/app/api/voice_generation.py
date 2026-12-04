@@ -1,4 +1,6 @@
 from pathlib import Path
+
+import httpx
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -9,6 +11,9 @@ from sqlmodel import Session
 from app.database import get_session
 from app.models.voice_generation import VoiceGenerationTask
 from app.services.narration import forced_subtitles, voice_generation_queue
+from app.services import cloud_gpu
+from app.services.narration import cloud_voice
+from app.integrations import comfyui, ssh_tunnel
 
 
 router = APIRouter(prefix="/tools/voice-generation", tags=["voice-generation"])
@@ -68,6 +73,29 @@ def generate_task_subtitles(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+@router.post("/tasks/{task_id}/subtitles/retry")
+def retry_task_subtitles(task_id: str, session: Session = Depends(get_session)) -> dict:
+    task = _get_task_or_404(session, task_id)
+    if task.status != "completed" or task.subtitle_status != "failed" or not task.output_path:
+        raise HTTPException(status_code=409, detail="当前任务没有可重试的口播字幕")
+    task.subtitle_status = "cloud_queued" if task.cloud_config_json else "pending"
+    task.subtitle_error = None
+    session.commit()
+    voice_generation_queue.wake_worker()
+    return {"success": True, "data": voice_generation_queue.serialize_task(session, task)}
+
+
+@router.post("/tasks/{task_id}/cloud/reconcile")
+def reconcile_task(task_id: str, session: Session = Depends(get_session)) -> dict:
+    task = _get_task_or_404(session, task_id)
+    try:
+        cloud_voice.reconcile_missing_submission(session, task)
+    except (ValueError, comfyui.ComfyError, cloud_gpu.InstanceBusy, ssh_tunnel.TunnelError, httpx.HTTPError) as exc:
+        message = "云端暂不可达，请稍后重新核对" if isinstance(exc, httpx.HTTPError) else str(exc)
+        raise HTTPException(status_code=409, detail=message) from exc
+    return {"success": True, "data": voice_generation_queue.serialize_task(session, task)}
+
+
 @router.post("/tasks/{task_id}/pause")
 def pause_task(task_id: str, session: Session = Depends(get_session)) -> dict:
     try:
@@ -124,10 +152,15 @@ def get_segment_audio(
     session: Session = Depends(get_session),
 ):
     task = session.get(VoiceGenerationTask, task_id)
-    if not task or task.status != "completed" or segment_index < 1:
+    if not task or (task.status != "completed" and not task.cloud_config_json) or segment_index < 1:
         raise HTTPException(status_code=404, detail={"success": False, "error": "分段音频不存在"})
     filename = f"{Path(task.output_filename).stem}_{segment_index:04d}.wav"
-    path = Path(task.output_path).parent / "segments" / filename if task.output_path else Path()
+    if task.cloud_config_json:
+        segment = next((s for s in voice_generation_queue.plan_segments(session, task.plan_id)
+                        if s.position == segment_index), None)
+        path = Path(segment.audio_path) if segment and segment.audio_path else Path()
+    else:
+        path = Path(task.output_path).parent / "segments" / filename if task.output_path else Path()
     if not path.is_file():
         raise HTTPException(status_code=404, detail={"success": False, "error": "分段音频不存在"})
     disposition = "attachment" if download else "inline"

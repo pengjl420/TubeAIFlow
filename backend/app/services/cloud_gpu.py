@@ -10,7 +10,9 @@ from sqlmodel import Session, select
 from app.integrations import comfyui, ssh_tunnel
 from app.models.cloud_gpu import CloudGPUInstance
 from app.models.cloud_tts import CloudTTSTest
+from app.models.cloud_voice_batch import CloudVoiceBatch
 from app.models.shot_image import ShotImageJob, ShotMediaBatch
+from app.models.voice_generation import VoiceGenerationTask
 
 
 VISUAL_REMOTE = ("submitting", "remote", "waiting_remote", "submission_unknown")
@@ -36,7 +38,8 @@ def busy(session: Session, port: int, role: str, *, include_archive: bool = Fals
         statuses = (*VISUAL_REMOTE, "downloading", "waiting_download") if include_archive else VISUAL_REMOTE
         return _has(session, ShotImageJob, ShotImageJob.port == port, ShotImageJob.status.in_(statuses))
     statuses = (*NARRATION_REMOTE, "downloading") if include_archive else NARRATION_REMOTE
-    return _has(session, CloudTTSTest, CloudTTSTest.connection_port == port, CloudTTSTest.status.in_(statuses))
+    return (_has(session, CloudTTSTest, CloudTTSTest.connection_port == port, CloudTTSTest.status.in_(statuses))
+            or _has(session, CloudVoiceBatch, CloudVoiceBatch.port == port, CloudVoiceBatch.status.in_(statuses)))
 
 
 def _visual_stage(session: Session, instance: CloudGPUInstance) -> bool:
@@ -46,7 +49,15 @@ def _visual_stage(session: Session, instance: CloudGPUInstance) -> bool:
 
 def _opposite_waiting(session: Session, port: int, role: str) -> bool:
     if role == "visual":
-        return _has(session, CloudTTSTest, CloudTTSTest.connection_port == port, CloudTTSTest.status == "queued")
+        active_task = select(VoiceGenerationTask.id).where(
+            VoiceGenerationTask.id == CloudVoiceBatch.task_id,
+            VoiceGenerationTask.status.in_(("queued", "running")) | (
+                (VoiceGenerationTask.status == "completed") & (VoiceGenerationTask.subtitle_status == "cloud_queued")
+            ),
+        ).exists()
+        return (_has(session, CloudTTSTest, CloudTTSTest.connection_port == port, CloudTTSTest.status == "queued")
+                or _has(session, CloudVoiceBatch, CloudVoiceBatch.port == port,
+                        CloudVoiceBatch.status == "queued", active_task))
     batch_ready = select(ShotMediaBatch.id).where(
         ShotMediaBatch.id == ShotImageJob.batch_id,
         ShotMediaBatch.status.in_(("images", "videos")), ShotMediaBatch.paused.is_(False),

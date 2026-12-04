@@ -12,7 +12,7 @@ import app.models  # noqa: F401
 from app.config import DATABASE_PATH
 
 
-LATEST_SCHEMA_VERSION = 55
+LATEST_SCHEMA_VERSION = 56
 
 
 DATABASE_PATH.parent.mkdir(parents=True, exist_ok=True)
@@ -787,6 +787,7 @@ def _apply_migrations(*, target_version: int = LATEST_SCHEMA_VERSION, backup: bo
     migrations[53] = []
     migrations[54] = []
     migrations[55] = []
+    migrations[56] = []
     with engine.begin() as connection:
         # Explicit BEGIN keeps DDL and the version marker in the same transaction.
         connection.exec_driver_sql("BEGIN IMMEDIATE")
@@ -896,6 +897,12 @@ def _apply_migrations(*, target_version: int = LATEST_SCHEMA_VERSION, backup: bo
                 )
             if version == 55:
                 SQLModel.metadata.tables["cloud_gpu_instances"].create(connection, checkfirst=True)
+            if version == 56:
+                if "cloud_config_json" not in {item["name"] for item in inspect(connection).get_columns("voice_generation_tasks")}:
+                    connection.exec_driver_sql("ALTER TABLE voice_generation_tasks ADD COLUMN cloud_config_json VARCHAR NOT NULL DEFAULT ''")
+                SQLModel.metadata.tables["cloud_voice_batches"].create(connection, checkfirst=True)
+                if "voice_audio_sha256" not in {item["name"] for item in inspect(connection).get_columns("shot_media_batches")}:
+                    connection.exec_driver_sql("ALTER TABLE shot_media_batches ADD COLUMN voice_audio_sha256 VARCHAR NOT NULL DEFAULT ''")
             connection.exec_driver_sql(
                 "INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)",
                 (version, utc_now_iso()),

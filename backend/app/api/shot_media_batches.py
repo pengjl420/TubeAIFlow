@@ -1,5 +1,7 @@
 import json
+import shutil
 import time
+from pathlib import Path
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -11,11 +13,15 @@ from sqlmodel import Session, select
 
 from app.config import get_settings
 from app.database import get_session
+from app.infrastructure.atomic_files import atomic_output_path
+from app.infrastructure.file_storage import ensure_inside_workspace
 from app.infrastructure.output_names import new_record_id
+from app.integrations.tts.runner_io import sha256_file
 from app.models.shot_book import BookShot, ShotBook
 from app.models.shot_image import (
     ACTIVE_ASSET_STATUSES, BATCH_GPU_STATUSES, BATCH_RUNNING_STATUSES, ShotImageJob, ShotMediaBatch,
 )
+from app.models.voice_generation import VoiceGenerationTask
 from app.services import shot_image_queue, shot_media_delivery
 
 from app.api.shot_connections import generation_connection
@@ -29,6 +35,7 @@ BATCHES = "/shot-books/{book_id}/media-batches"
 
 class MediaBatchRequest(ImageRequest):
     shot_ids: list[str] | None = Field(default=None, min_length=1)
+    use_linked_narration: bool = False
 
 
 class MediaMergeRequest(BaseModel):
@@ -93,6 +100,8 @@ def create_media_batch(book_id: str, payload: MediaBatchRequest, session: Sessio
                            status="queued")
     items = [{"shot_id": shot.shot_id, "start_ms": shot.start_ms, "end_ms": shot.end_ms} for shot in shots]
     _validate_batch_timing(items)
+    narration_path = None
+    snapshot_committed = False
     try:
         session.add(batch)
         session.flush()
@@ -107,7 +116,24 @@ def create_media_batch(book_id: str, payload: MediaBatchRequest, session: Sessio
             image = session.get(ShotImageJob, image_id)
             item.update(image_id=image_id, video_id=json.loads(image.video_json)["id"])
         batch.items_json = json.dumps(items, ensure_ascii=False)
+        if payload.use_linked_narration:
+            if wanted:
+                raise HTTPException(422, "关联的完整配音只用于全部镜头批次。")
+            voice = session.get(VoiceGenerationTask, book.voice_task_id) if book.voice_task_id else None
+            if not voice or voice.status != "completed" or not voice.output_path:
+                raise HTTPException(422, "请先完成该分镜关联的配音任务。")
+            try:
+                source = ensure_inside_workspace(Path(voice.output_path), Path(batch.workspace) / "voice_generations")
+                narration = shot_media_delivery.batch_narration_path(batch)
+                with atomic_output_path(narration) as staging:
+                    shutil.copyfile(source, staging)
+                    shot_media_delivery.validate_narration(staging, items)
+                    batch.voice_audio_sha256 = sha256_file(staging)
+                narration_path = narration
+            except (OSError, RuntimeError, ValueError) as exc:
+                raise HTTPException(422, f"无法归档关联配音：{exc}") from exc
         session.commit()
+        snapshot_committed = True
     except IntegrityError as exc:
         session.rollback()
         existing = _batch_for_request(session, request_id)
@@ -117,6 +143,9 @@ def create_media_batch(book_id: str, payload: MediaBatchRequest, session: Sessio
     except HTTPException:
         session.rollback()
         raise
+    finally:
+        if narration_path and not snapshot_committed:
+            narration_path.unlink(missing_ok=True)
     return {"success": True, "data": _batch_summary(batch)}
 
 

@@ -139,11 +139,23 @@ def spoken_alignment_text(text: str) -> str:
 
 
 def srt_from_spoken_alignment(text: str, items, duration: float) -> str:
-    chunks = _subtitle_chunks(text, "spoken")
-    if not chunks or not math.isfinite(duration) or round(duration * 1000) < 1:
-        raise ValueError("没有生成可用的字幕，请核对音频和原文")
+    return srt_from_spoken_segments([(text, items, duration)])
+
+
+def srt_from_spoken_segments(sources) -> str:
     blocks: list[str] = []
-    _append_srt_blocks(blocks, _cue_groups(chunks, items, "spoken"), 0, duration, 0, 1)
+    offset = 0.0
+    previous_end = 0
+    for index, (text, items, duration) in enumerate(sources, start=1):
+        chunks = _subtitle_chunks(text, "spoken")
+        if not chunks or not items or not math.isfinite(duration) or round(duration * 1000) < 1:
+            raise ValueError(f"第 {index} 段没有可用的字幕对齐结果")
+        previous_end = _append_srt_blocks(
+            blocks, _cue_groups(chunks, items, "spoken"), offset, duration, previous_end, index,
+        )
+        offset += duration
+    if not blocks:
+        raise ValueError("没有生成可用的字幕，请核对音频和原文")
     return "\n\n".join(blocks) + "\n"
 
 

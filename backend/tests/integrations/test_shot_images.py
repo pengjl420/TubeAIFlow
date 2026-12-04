@@ -1526,6 +1526,14 @@ def test_merge_clips_preserves_frame_boundaries_and_removes_audio(tmp_path, monk
     media = ffmpeg.probe_media(output)
     assert media["frame_count"] == 61
     assert media["audio_stream_count"] == 0
+    narration = tmp_path / "narration.wav"
+    ffmpeg.run_ffmpeg(["-f", "lavfi", "-i", "sine=frequency=440:duration=2", str(narration)])
+    narrated = tmp_path / "narrated.mp4"
+    assert delivery._merge_clips(paths, narrated, "test", items=items, narration=narration) == 2033
+    with_voice = ffmpeg.probe_media(narrated)
+    assert with_voice["audio_stream_count"] == 1 and with_voice["frame_count"] == 61
+    with pytest.raises(ValueError, match="连续"):
+        delivery.validate_narration(narration, [items[0], {**items[1], "start_ms": 1050}])
     padded = [{**items[0], "end_ms": 2333}]
     padded_output = tmp_path / "padded.mp4"
     assert delivery._merge_clips(paths[:1], padded_output, "test", items=padded) == 2333

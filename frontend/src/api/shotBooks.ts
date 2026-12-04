@@ -150,7 +150,7 @@ export interface MediaBatchDetails extends MediaBatch {
   items: { shot_id: string; image: BatchStage | null; video: BatchStage | null }[]
   has_recoverable_jobs: boolean
 }
-export const createMediaBatch = async (book: string, input: ShotImageRequest & { shot_ids?: string[] }) =>
+export const createMediaBatch = async (book: string, input: ShotImageRequest & { shot_ids?: string[]; use_linked_narration?: boolean }) =>
   unwrap<MediaBatch>(await apiClient.post(mediaBatches(book), input, { timeout: 120000 }))
 export const listMediaBatches = async (book: string) =>
   unwrap<MediaBatch[]>(await apiClient.get(mediaBatches(book)))

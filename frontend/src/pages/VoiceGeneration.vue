@@ -4,8 +4,11 @@ import { onBeforeRouteLeave, useRoute } from 'vue-router'
 import { AudioLines, CheckCircle2, ChevronLeft, ChevronRight, Clock3, Copy, Download, FileText, Loader2, MoreVertical, Pause, Pencil, Play, Plus, RefreshCw, RotateCcw, Trash2, X, XCircle } from 'lucide-vue-next'
 import ListPagination from '../components/common/ListPagination.vue'
 import ListStatusTabs from '../components/common/ListStatusTabs.vue'
+import ReleaseDateFilter from '../components/common/ReleaseDateFilter.vue'
+import ReleaseDateInput from '../components/common/ReleaseDateInput.vue'
 import SearchField from '../components/common/SearchField.vue'
 import { isDrawerBackdropClick } from '../utils/dialog'
+import { compareByReleaseDate, matchesReleaseDate, releaseDateFromToday, shiftReleaseDate } from '../utils/releaseDate'
 import { listVoices, type VoiceProfile } from '../api/voices'
 import { voiceTagText } from '../utils/tts'
 import {
@@ -28,6 +31,17 @@ import { confirmAction, dismissToast, showToast, type ToastOptions } from '../se
 
 const route = useRoute()
 const trackProduction = ref(true)
+const releaseDate = ref<string | null>(null)
+const newReleaseDateDefault = ref(releaseDateFromToday(2))
+const newReleaseDateSelection = ref<string | null>()
+const newReleaseDate = computed({
+  get: () => newReleaseDateSelection.value === undefined ? newReleaseDateDefault.value : newReleaseDateSelection.value,
+  set: value => { newReleaseDateSelection.value = value === newReleaseDateDefault.value ? undefined : value },
+})
+const newReleaseDateBase = computed(() => newReleaseDate.value || releaseDateFromToday(0))
+const previousReleaseDate = computed(() => shiftReleaseDate(newReleaseDateBase.value, -1))
+const nextReleaseDate = computed(() => shiftReleaseDate(newReleaseDateBase.value, 1))
+const releaseDateFilter = ref('')
 const voices = ref<VoiceProfile[]>([])
 const tasks = ref<VoiceGenerationTask[]>([])
 const voiceProfileId = ref('')
@@ -172,13 +186,19 @@ const activeCount = computed(() => statusCounts.value.running + statusCounts.val
 const subtitlesPending = computed(() => tasks.value.some(task => task.subtitle_status === 'pending' || task.subtitle_status === 'cloud_queued'))
 const operationBusy = computed(() => !!operatingTaskId.value || taskConfirming.value)
 const planTask = computed(() => tasks.value.find(task => task.id === selectedPlan.value?.task_id))
+const compareVoiceTasks = compareByReleaseDate<VoiceGenerationTask>(task => task.status === 'completed')
 const filteredTasks = computed(() => {
   const query = taskSearch.value.trim().toLocaleLowerCase()
   const priority: Record<string, number> = { running: 0, queued: 1, paused: 2, failed: 3, completed: 4 }
   return tasks.value.filter(task => statusFilter.value === 'all' || task.status === statusFilter.value)
+    .filter(task => matchesReleaseDate(releaseDateFilter.value, task.release_date))
     .filter(task => !query || [task.id, task.display_name, task.video_title || '', task.output_filename, task.voice_profile_name, task.text]
       .some(value => value.toLocaleLowerCase().includes(query)))
-    .slice().sort((a, b) => (priority[a.status] ?? 9) - (priority[b.status] ?? 9) || (a.status === 'queued' && b.status === 'queued' ? a.queue_sequence - b.queue_sequence : new Date(b.created_at).getTime() - new Date(a.created_at).getTime()))
+    .sort((a, b) => compareVoiceTasks(a, b)
+      || (priority[a.status] ?? 9) - (priority[b.status] ?? 9)
+      || (a.status === 'queued' && b.status === 'queued'
+        ? a.queue_sequence - b.queue_sequence
+        : new Date(b.created_at).getTime() - new Date(a.created_at).getTime()))
 })
 const totalPages = computed(() => Math.max(1, Math.ceil(filteredTasks.value.length / pageSize.value)))
 const pagedTasks = computed(() => filteredTasks.value.slice((taskPage.value - 1) * pageSize.value, taskPage.value * pageSize.value))
@@ -323,6 +343,7 @@ async function refreshAfterMutation() {
 function revealTask(id: string) {
   taskSearch.value = id
   statusFilter.value = 'all'
+  releaseDateFilter.value = ''
   taskPage.value = 1
   focusHistory()
 }
@@ -337,6 +358,7 @@ function focusHistory() {
 function clearFilters() {
   taskSearch.value = ''
   statusFilter.value = 'all'
+  releaseDateFilter.value = ''
   taskPage.value = 1
 }
 
@@ -398,6 +420,7 @@ function dismissTaskMenu(event: Event) {
 
 function openPlanDrawer(view: 'new' | 'saved') {
   if (submitting.value) return
+  if (view === 'new') newReleaseDateDefault.value = releaseDateFromToday(2)
   planDrawerView.value = view
   drawerError.value = ''
   if (!planDrawer.value?.open) planDrawer.value?.showModal()
@@ -442,19 +465,22 @@ async function submitTask(plan?: VideoPlanSummary) {
   submitting.value = true
   drawerError.value = ''
   try {
-    const task = plan ? await generatePlanAudio(plan.id, undefined, trackProduction.value) : await createPlanAndGenerateAudio({
+    const task = plan ? await generatePlanAudio(plan.id, undefined, trackProduction.value, releaseDate.value) : await createPlanAndGenerateAudio({
       track_production: trackProduction.value,
+      release_date: newReleaseDate.value,
       title: title.value,
       voice_profile_id: voiceProfileId.value,
       original_transcript: text.value,
       output_filename: normalizedFilename.value,
     })
     trackProduction.value = true
+    releaseDate.value = null
     pageRevision++
     plansRevision++
     if (plan) {
       plans.value = plans.value.map(item => item.id === plan.id ? { ...item, task_id: task.id } : item)
     } else {
+      newReleaseDateSelection.value = undefined
       title.value = ''
       text.value = ''
       outputFilename.value = ''
@@ -605,8 +631,8 @@ function formatDuration(value: number | null | undefined) {
   return hours ? `${String(hours).padStart(2, '0')}:${clock}` : clock
 }
 
-watch([taskSearch, statusFilter, pageSize], () => { taskPage.value = 1 })
-watch([taskSearch, statusFilter, pageSize, taskPage], () => { historyPanel.value?.scrollTo(0, 0) }, { flush: 'post' })
+watch([taskSearch, statusFilter, releaseDateFilter, pageSize], () => { taskPage.value = 1 })
+watch([taskSearch, statusFilter, releaseDateFilter, pageSize, taskPage], () => { historyPanel.value?.scrollTo(0, 0) }, { flush: 'post' })
 watch(pagedTasks, value => {
   if (taskMenuId.value && !value.some(task => task.id === taskMenuId.value)) closeTaskMenu()
 })
@@ -618,7 +644,7 @@ watch(totalPages, value => { if (taskPage.value > value) taskPage.value = value 
 
 onBeforeRouteLeave(async () => {
   if (submitting.value) return false
-  if (!title.value.trim() && !text.value.trim() && !outputFilename.value.trim()) return true
+  if (!title.value.trim() && !text.value.trim() && !outputFilename.value.trim() && !releaseDate.value && newReleaseDateSelection.value === undefined) return true
   const drawerWasOpen = planDrawer.value?.open
   const previousTask = drawerTask.value
   const previousPanel = taskPanel.value
@@ -638,7 +664,7 @@ onBeforeRouteLeave(async () => {
 })
 
 function protectDraft(event: BeforeUnloadEvent) {
-  if (submitting.value || title.value.trim() || text.value.trim() || outputFilename.value.trim()) {
+  if (submitting.value || title.value.trim() || text.value.trim() || outputFilename.value.trim() || releaseDate.value || newReleaseDateSelection.value !== undefined) {
     event.preventDefault()
     event.returnValue = true
   }
@@ -690,7 +716,8 @@ onBeforeUnmount(() => {
       <ListStatusTabs v-model="statusFilter" :labels="statusLabels" :counts="statusCounts" label="配音任务状态" panel-id="voice-results" />
       <div class="taf-toolbar taf-list-toolbar">
         <SearchField v-model="taskSearch" label="搜索配音任务" placeholder="搜索标题、文件、音色、逐字稿或任务 ID" />
-        <button v-if="taskSearch || statusFilter !== 'all'" class="taf-list-action" type="button" aria-label="清除筛选" title="清除筛选" @click="clearFilters">
+        <ReleaseDateFilter v-model="releaseDateFilter" :records="tasks" />
+        <button v-if="taskSearch || statusFilter !== 'all' || releaseDateFilter" class="taf-list-action" type="button" aria-label="清除筛选" title="清除筛选" @click="clearFilters">
           <X :size="15" aria-hidden="true" /><span>清除筛选</span>
         </button>
         <button class="taf-list-action" type="button" aria-label="刷新" title="刷新" :disabled="loading" @click="refreshTasks(true)">
@@ -715,13 +742,16 @@ onBeforeUnmount(() => {
         <article v-for="task in pagedTasks" :key="task.id" class="task-card" :class="{ selected: taskDrawerId === task.id }">
           <header class="task-heading">
             <div class="task-title">
-              <h3>{{ task.display_name }}</h3>
+              <h3 :title="task.display_name">{{ task.display_name }}</h3>
               <p>{{ task.voice_profile_name }} · {{ voiceTagText(task.tts_engine, task.language) }} · {{ taskSegmentCount(task) }} 段<template v-if="task.execution === 'cloud'"> · 云 GPU</template></p>
             </div>
-            <span class="taf-status" :data-status="task.status">
-              <Loader2 v-if="task.status === 'running'" class="spin" :size="15" /><Clock3 v-else-if="task.status === 'queued'" :size="15" /><Pause v-else-if="task.status === 'paused'" :size="15" /><CheckCircle2 v-else-if="task.status === 'completed'" :size="15" /><XCircle v-else :size="15" />
-              {{ statusText(task) }}
-            </span>
+            <div class="task-badges">
+              <span v-if="task.release_date" class="taf-release-tag">{{ task.release_date }}</span>
+              <span class="taf-status" :data-status="task.status">
+                <Loader2 v-if="task.status === 'running'" class="spin" :size="15" /><Clock3 v-else-if="task.status === 'queued'" :size="15" /><Pause v-else-if="task.status === 'paused'" :size="15" /><CheckCircle2 v-else-if="task.status === 'completed'" :size="15" /><XCircle v-else :size="15" />
+                {{ statusText(task) }}
+              </span>
+            </div>
           </header>
 
           <div v-if="task.status === 'running'" class="voice-generation-progress">
@@ -841,7 +871,21 @@ onBeforeUnmount(() => {
                 :aria-describedby="filenameError ? 'filename-hint' : undefined" :aria-invalid="!!filenameError" />
               <small v-if="filenameError" id="filename-hint" class="invalid">{{ filenameError }}</small>
             </label>
-            <label class="plan-field wide">
+            <div class="plan-field">
+              <label for="new-plan-release-date">发布日期</label>
+              <div class="plan-release-controls">
+                <button class="voice-button square" type="button" aria-label="上一天" title="上一天"
+                  :disabled="!previousReleaseDate" @click="previousReleaseDate && (newReleaseDate = previousReleaseDate)">
+                  <ChevronLeft :size="16" aria-hidden="true" />
+                </button>
+                <ReleaseDateInput id="new-plan-release-date" v-model="newReleaseDate" />
+                <button class="voice-button square" type="button" aria-label="下一天" title="下一天"
+                  :disabled="!nextReleaseDate" @click="nextReleaseDate && (newReleaseDate = nextReleaseDate)">
+                  <ChevronRight :size="16" aria-hidden="true" />
+                </button>
+              </div>
+            </div>
+            <label class="plan-field">
               <span>TTS 执行位置</span>
               <select>
                 <option value="local" selected>本地配音</option>
@@ -888,7 +932,7 @@ onBeforeUnmount(() => {
         </footer>
       </form>
 
-      <div v-else class="drawer-form">
+      <form v-else class="drawer-form" @submit.prevent="selectedPlan && submitTask(selectedPlan)">
         <div class="plan-drawer-body plan-content">
           <p v-if="drawerError" class="inline-message warning" role="alert">{{ drawerError }}</p>
           <section class="form-card">
@@ -916,6 +960,10 @@ onBeforeUnmount(() => {
               </select>
             </label>
             <p v-else-if="!planLoading && !planError" class="plan-empty">可从「新建视频计划」直接提交配音。</p>
+            <label v-if="selectedPlan && !selectedPlan.task_id" class="plan-field">
+              <span>发布日期</span>
+              <ReleaseDateInput v-model="releaseDate" :disabled="submitting" />
+            </label>
           </section>
         </div>
         <label v-if="selectedPlan && !selectedPlan.task_id" class="production-option">
@@ -925,12 +973,12 @@ onBeforeUnmount(() => {
         <footer class="plan-footer">
           <button class="voice-button" type="button" :disabled="submitting" @click="openPlanDrawer('new')">返回新建</button>
           <button v-if="planTask" class="voice-button" type="button" @click="showPlanTask(planTask.id)">查看配音任务 <ChevronRight :size="16" /></button>
-          <button v-else class="voice-button primary" type="button" :disabled="!selectedPlan || !!selectedPlan.task_id || submitting" @click="selectedPlan && submitTask(selectedPlan)">
+          <button v-else class="voice-button primary" type="submit" :disabled="!selectedPlan || !!selectedPlan.task_id || submitting">
             <Loader2 v-if="submitting" class="spin" :size="16" /><Play v-else :size="16" />
             {{ submitting ? '正在提交…' : selectedPlan?.task_id ? '已提交配音' : '生成配音' }}
           </button>
         </footer>
-      </div>
+      </form>
     </dialog>
 
     <dialog ref="taskDrawer" class="voice-plan-drawer task-drawer taf-drawer" aria-labelledby="voice-task-drawer-title"
@@ -1070,7 +1118,8 @@ onBeforeUnmount(() => {
 .plan-fields { display: grid; gap: 14px; grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .plan-field { align-content: start; display: grid; gap: 7px; min-width: 0; }
 .plan-field.wide { grid-column: 1 / -1; }
-.plan-field > span, .field-heading label { font-size: 13px; font-weight: 700; }
+.plan-field > span, .plan-field > label, .field-heading label { font-size: 13px; font-weight: 700; }
+.plan-release-controls { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 6px; }
 .field-heading, .editor-footer { align-items: center; display: flex; flex-wrap: wrap; gap: 6px 12px; justify-content: space-between; }
 .field-heading a { color: var(--voice-accent); font-size: 12px; }
 .voice-page dialog :is(input, select, textarea) {
@@ -1160,6 +1209,7 @@ onBeforeUnmount(() => {
 .task-card.selected { border-color: var(--voice-accent); }
 .task-card:has(.task-menu-items) { z-index: 1; }
 .task-heading { align-items: flex-start; display: flex; flex-wrap: wrap; gap: 8px 14px; justify-content: space-between; }
+.task-badges { align-items: center; display: flex; gap: 6px; margin-inline-start: auto; }
 .task-title { flex: 1 1 160px; min-width: 0; overflow-wrap: anywhere; }
 .task-title h3 { font-size: 18px; margin: 0; }
 .task-title p { color: var(--voice-muted); font-size: 13px; margin: 4px 0 0; }

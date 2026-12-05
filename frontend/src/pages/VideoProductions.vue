@@ -1,15 +1,18 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
-import { ArrowUpRight, Check, Link2, Plus, RefreshCw, X } from 'lucide-vue-next'
-import { getProduction, listProductions, publishProduction, saveProductionLinks, saveProductionProgress, undoProductionPublication } from '../api/videoProductions'
+import { ArrowUpRight, Check, ChevronLeft, ChevronRight, Link2, Plus, RefreshCw, X } from 'lucide-vue-next'
+import { getProduction, listProductions, publishProduction, saveProductionLinks, saveProductionProgress, saveProductionReleaseDate, undoProductionPublication } from '../api/videoProductions'
 import type { Production, ProductionDetail, ProductionLinks, ProductionStatus, Stage } from '../api/videoProductions'
 import { listBooks, listMediaBatches, listShotBookVoiceTasks } from '../api/shotBooks'
 import ListPagination from '../components/common/ListPagination.vue'
 import ListStatusTabs from '../components/common/ListStatusTabs.vue'
+import ReleaseDateFilter from '../components/common/ReleaseDateFilter.vue'
+import ReleaseDateInput from '../components/common/ReleaseDateInput.vue'
 import SearchField from '../components/common/SearchField.vue'
 import { ApiError } from '../api/client'
 import { formatDateTime, formatDuration } from '../utils/time'
 import { isDrawerBackdropClick } from '../utils/dialog'
+import { compareByReleaseDate, matchesReleaseDate, productionReleaseTone, releaseDateFromToday, shiftReleaseDate } from '../utils/releaseDate'
 
 const stageNames: Record<Stage, string> = {
   voice: 'TTS 配音', excel: '分镜 Excel', batch: '批量生成与合并', edit: '剪映导出', upload: 'YouTube 上传',
@@ -22,6 +25,7 @@ const labels: Record<string, string> = {
   ...filters, completed: '已完成', queued: '排队中', paused: '已暂停', failed: '失败', cancelled: '已终止',
   images: '生成图片中', videos: '生成视频中', merge_pending: '等待合并', merging: '合并中',
   merge_failed: '合并失败', succeeded: '已合并', linked: '更新关联', created: '创建记录', unpublished: '撤回发布标记',
+  release_date_updated: '修改发布日期',
 }
 const nextActions: Record<Stage, string> = {
   voice: '等待配音', excel: '制作并导入分镜 Excel', batch: '创建批量生成任务',
@@ -30,10 +34,14 @@ const nextActions: Record<Stage, string> = {
 const records = ref<Production[]>([])
 const query = ref('')
 const stageFilter = ref<Stage | ''>('')
+const releaseDateFilter = ref('')
+const releaseCalendar = ref(new Date())
+const earliestFilterDate = computed(() => releaseDateFromToday(-2, releaseCalendar.value))
+const latestFilterDate = computed(() => releaseDateFromToday(7, releaseCalendar.value))
 type StatusFilter = keyof typeof filters
 const filter = ref<StatusFilter>('all')
 const tabId = (id: StatusFilter) => 'production-results-status-' + id
-const hasFilters = computed(() => !!query.value || !!stageFilter.value || filter.value !== 'all')
+const hasFilters = computed(() => !!query.value || !!stageFilter.value || !!releaseDateFilter.value || filter.value !== 'all')
 const page = ref(1)
 const pageSize = ref(10)
 const listViewport = ref<HTMLElement>()
@@ -47,6 +55,10 @@ const drawerError = ref('')
 const drawerLoading = ref(false)
 const saving = ref(false)
 const mode = ref<'detail' | 'progress' | 'links' | 'publish' | 'history'>('detail')
+const releaseDateDraft = ref<string | null>(null)
+const releaseDateBase = computed(() => releaseDateDraft.value || releaseDateFromToday(0, releaseCalendar.value))
+const previousReleaseDate = computed(() => shiftReleaseDate(releaseDateBase.value, -1))
+const nextReleaseDate = computed(() => shiftReleaseDate(releaseDateBase.value, 1))
 const links = ref<ProductionLinks>({ title: '', voice_task_id: '', book_id: '', batch_id: '' })
 type Option = { id: string, name: string }
 const voiceOptions = ref<Option[]>([])
@@ -72,12 +84,15 @@ const counts = computed(() => {
   for (const record of records.value) count[record.status]++
   return count
 })
+const compareProductions = compareByReleaseDate<Production>(row => row.status === 'published')
 const filtered = computed(() => {
   const term = query.value.trim().toLowerCase()
   return records.value.filter(row => (filter.value === 'all' || row.status === filter.value)
     && (!stageFilter.value || row.active_stage === stageFilter.value)
+    && matchesReleaseDate(releaseDateFilter.value, row.release_date)
     && (!term || [row.id, row.title, row.voice_task_id, row.book_id, row.batch_id, row.youtube_url]
       .some(value => value?.toLowerCase().includes(term))))
+    .sort(compareProductions)
 })
 const pages = computed(() => Math.max(1, Math.ceil(filtered.value.length / pageSize.value)))
 const paged = computed(() => filtered.value.slice((page.value - 1) * pageSize.value, page.value * pageSize.value))
@@ -87,11 +102,12 @@ const drawerTitle = computed(() => ({
   progress: '调整进度', publish: '填写 YouTube 视频链接', history: '变更记录',
 })[mode.value])
 
-watch([query, filter, stageFilter, pageSize], () => {
+watch(() => detail.value?.release_date, value => { releaseDateDraft.value = value ?? null })
+watch([query, filter, stageFilter, releaseDateFilter, pageSize], () => {
   page.value = 1
 })
 watch(pages, value => { page.value = Math.min(page.value, value) })
-watch([query, filter, stageFilter, pageSize, page], () => { listViewport.value?.scrollTo(0, 0) }, { flush: 'post' })
+watch([query, filter, stageFilter, releaseDateFilter, pageSize, page], () => { listViewport.value?.scrollTo(0, 0) }, { flush: 'post' })
 watch(progressStage, fillProgress)
 watch([() => links.value.book_id, mode, batchOptionsRetry], async ([id, view], _, onCleanup) => {
   let current = true
@@ -116,6 +132,7 @@ watch([() => links.value.book_id, mode, batchOptionsRetry], async ([id, view], _
 function clearFilters() {
   query.value = ''
   stageFilter.value = ''
+  releaseDateFilter.value = ''
   filter.value = 'all'
 }
 
@@ -162,6 +179,7 @@ const bookLink = (row: Production, batch = false) => ({
 })
 
 async function refresh() {
+  releaseCalendar.value = new Date()
   if (loading.value) return
   loading.value = true
   try { records.value = await listProductions(); error.value = '' }
@@ -259,7 +277,7 @@ async function save(action: () => Promise<ProductionDetail>) {
     const result = await action()
     detail.value = result
     detailId.value = result.id
-    setMode('detail')
+    if (mode.value !== 'detail') setMode('detail')
     if (records.value.some(row => row.id === result.id)) {
       records.value = records.value.map(row => row.id === result.id ? result : row)
     } else records.value = [result, ...records.value]
@@ -273,6 +291,11 @@ function saveLinks() {
     title: input.title.trim(), voice_task_id: input.voice_task_id?.trim() || null,
     book_id: input.book_id?.trim() || null, batch_id: input.batch_id?.trim() || null,
   }, detailId.value || undefined))
+}
+async function saveReleaseDate(value: string | null) {
+  if (!detail.value || saving.value) return
+  if (value !== detail.value.release_date) await save(() => saveProductionReleaseDate(detailId.value, value))
+  releaseDateDraft.value = detail.value.release_date
 }
 function saveProgress() {
   void save(() => saveProductionProgress(detailId.value, {
@@ -305,6 +328,7 @@ onUnmounted(() => { window.clearInterval(timer); detailRevision++ })
           <option value="">全部环节</option>
           <option v-for="stage in stages" :key="stage" :value="stage">{{ stageNames[stage] }}</option>
         </select>
+        <ReleaseDateFilter v-model="releaseDateFilter" :records="records" :min-date="earliestFilterDate" :max-date="latestFilterDate" />
         <button v-if="hasFilters" type="button" class="taf-list-action" aria-label="清除筛选" title="清除筛选" @click="clearFilters">
           <X :size="15" aria-hidden="true" /><span>清除筛选</span>
         </button>
@@ -323,16 +347,24 @@ onUnmounted(() => { window.clearInterval(timer); detailRevision++ })
       </div>
       <div v-if="filtered.length" class="prod-table">
         <table aria-label="视频制作记录">
-          <thead><tr><th scope="col">视频</th><th scope="col">当前环节</th><th scope="col">状态 / 下一步</th><th scope="col">快捷入口</th><th scope="col">最近更新 ↓</th><th scope="col">操作</th></tr></thead>
+          <thead><tr><th scope="col">视频</th><th scope="col" aria-sort="descending">发布日期 ↓</th><th scope="col">当前环节</th><th scope="col">状态 / 下一步</th><th scope="col">快捷入口</th><th scope="col">最近更新</th><th scope="col">操作</th></tr></thead>
           <tbody>
             <tr v-for="row in paged" :key="row.id">
-              <th scope="row"><button class="prod-title" @click="open(row)">{{ row.title }}</button><small>建于 {{ formatDateTime(row.created_at) }}</small></th>
-              <td><strong>{{ stageNames[row.active_stage] }}</strong>
+              <th scope="row">
+                <button class="prod-title" :title="row.title" @click="open(row)">{{ row.title }}</button>
+                <small>建于 {{ formatDateTime(row.created_at) }}</small>
+              </th>
+              <td class="prod-release-cell">
+                <span v-if="row.release_date" class="taf-release-tag"
+                  :data-tone="productionReleaseTone(row.release_date, releaseCalendar)">{{ row.release_date }}</span>
+                <span v-else>—</span>
+              </td>
+              <td class="prod-stage-cell"><strong>{{ stageNames[row.active_stage] }}</strong>
                 <div class="prod-steps" aria-hidden="true">
                   <i v-for="stage in stages" :key="stage" :title="stageNames[stage]" :data-status="row.stages[stage].status" />
                 </div>
               </td>
-              <td><span class="taf-status" :data-status="tone(row.status === 'attention' ? row.stages[row.active_stage].status : row.status)">{{ row.status === 'attention' ? '需处理' : stageText(row, row.active_stage) }}</span>
+              <td class="prod-status-cell"><span class="taf-status" :data-status="tone(row.status === 'attention' ? row.stages[row.active_stage].status : row.status)">{{ row.status === 'attention' ? '需处理' : stageText(row, row.active_stage) }}</span>
                 <small>{{ rowHint(row) }}</small></td>
               <td><div class="prod-jumps">
                 <button v-if="row.active_stage === 'upload' && !row.youtube_url" class="prod-link" @click="open(row, 'publish')">填写链接</button>
@@ -361,6 +393,22 @@ onUnmounted(() => { window.clearInterval(timer); detailRevision++ })
             <span class="taf-status" :data-status="tone(detail.status)">{{ label(detail.status) }}</span>
             <small>建于 {{ formatDateTime(detail.created_at) }}</small>
           </p>
+          <form v-if="mode === 'detail' && detail" class="prod-release-editor" @submit.prevent="saveReleaseDate(releaseDateDraft)">
+            <label for="production-release-date">发布日期</label>
+            <div class="prod-release-controls">
+              <button class="prod-button compact" type="button" aria-label="上一天" title="上一天"
+                :disabled="saving || !previousReleaseDate" @click="previousReleaseDate && saveReleaseDate(previousReleaseDate)">
+                <ChevronLeft :size="16" aria-hidden="true" />
+              </button>
+              <ReleaseDateInput id="production-release-date" v-model="releaseDateDraft" :disabled="saving" />
+              <button class="prod-button compact" type="button" aria-label="下一天" title="下一天"
+                :disabled="saving || !nextReleaseDate" @click="nextReleaseDate && saveReleaseDate(nextReleaseDate)">
+                <ChevronRight :size="16" aria-hidden="true" />
+              </button>
+              <button v-if="releaseDateDraft !== detail.release_date" class="prod-button compact" type="submit" :disabled="saving">保存日期</button>
+              <button v-else-if="detail.release_date" class="prod-link" type="button" :disabled="saving" @click="saveReleaseDate(null)">清除日期</button>
+            </div>
+          </form>
         </div>
         <button class="prod-button compact" aria-label="关闭" :disabled="saving" @click="drawer?.close()"><X :size="17" /></button>
       </header>
@@ -490,11 +538,15 @@ tbody tr:hover { background:#f7faff; }
 th,td { padding:11px 13px; }
 td:last-child,th:last-child { text-align:right; }
 tbody th { min-width:160px; width:23%; }
-tbody td:nth-child(2) { min-width:110px; }
-tbody td:nth-child(3) { width:26%; }
+.prod-release-cell { color:var(--ink-soft); white-space:nowrap; }
+.prod-stage-cell { min-width:110px; }
+.prod-status-cell { width:26%; }
 small { display:block; margin-top:4px; color:var(--ink-soft); font-size:12px; font-weight:400; overflow-wrap:anywhere; }
 .prod-title,.prod-link { padding:0; min-height:0; background:none; text-align:left; color:var(--ink); font-weight:650; }
 .prod-title:hover,.prod-link:hover,.prod-jumps a:hover { text-decoration:underline; }
+.taf-release-tag { color:var(--ink-soft); background:var(--surface-soft); }
+.taf-release-tag[data-tone="red"] { color:#931f2c; background:#fde7e9; }
+.taf-release-tag[data-tone="yellow"] { color:#764700; background:#fff2cb; }
 .prod-link,.prod-jumps a { display:inline-flex; align-items:center; gap:4px; color:#1558bb; white-space:nowrap; font-size:12px; font-weight:600; }
 .prod-jumps { display:flex; align-items:center; flex-wrap:wrap; gap:4px 10px; }
 .prod-jumps small { margin:0; }
@@ -508,6 +560,9 @@ small { display:block; margin-top:4px; color:var(--ink-soft); font-size:12px; fo
 .prod-drawer { --drawer-width:510px; }
 .prod-drawer[open] { display:flex; flex-direction:column; }
 .prod-drawer-meta { display:flex; align-items:center; gap:9px; margin:6px 0 0; }
+.prod-release-editor { display:grid; gap:4px; margin-top:10px; font-size:13px; }
+.prod-release-controls { display:flex; flex-wrap:wrap; align-items:center; gap:5px; }
+.prod-release-controls input { width:134px; max-width:100%; min-height:32px; padding:4px 6px; border:1px solid var(--line-strong); border-radius:8px; color:var(--ink); background:var(--surface); font-size:13px; }
 .prod-body { padding:14px 22px; }
 .prod-subhead,.prod-timeline article header { display:flex; align-items:center; justify-content:space-between; gap:8px; }
 .prod-subhead h3 { margin:0; font-size:15px; }

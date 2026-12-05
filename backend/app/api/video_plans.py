@@ -8,6 +8,7 @@ from app.models.video_plan import VideoPlan, VideoTranscriptSegment
 from app.models.voice_generation import VoiceGenerationTask
 from app.services.narration import voice_generation_queue as queue, voice_profile_service
 from app.services.narration.transcript_segments import character_count, plan_transcript
+from app.shared.release_date import ReleaseDate
 
 
 router = APIRouter(prefix="/tools/voice-generation/plans", tags=["video-plans"])
@@ -19,6 +20,7 @@ class TranscriptRequest(BaseModel):
 
 class ExecutionRequest(BaseModel):
     track_production: bool = True
+    release_date: ReleaseDate | None = None
     cloud_port: int | None = Field(default=None, ge=1024, le=65535)
 
 
@@ -150,6 +152,7 @@ def _enqueue_plan(session: Session, plan: VideoPlan, execution: ExecutionRequest
             output_filename=plan.output_filename,
             cloud_port=execution.cloud_port,
             track_production=execution.track_production,
+            release_date=execution.release_date,
         )
     except (OSError, ValueError) as exc:
         session.rollback()

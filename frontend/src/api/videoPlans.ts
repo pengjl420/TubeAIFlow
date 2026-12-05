@@ -18,6 +18,7 @@ export interface VideoPlanInput {
   output_filename: string
   cloud_port?: number
   track_production?: boolean
+  release_date?: string | null
 }
 
 export interface TranscriptPreview {
@@ -39,6 +40,8 @@ export async function createPlanAndGenerateAudio(input: VideoPlanInput) {
   return unwrap<VoiceGenerationTask>(await apiClient.post(`${plansPath}/tts`, input))
 }
 
-export async function generatePlanAudio(planId: string, cloudPort?: number, trackProduction = true) {
-  return unwrap<VoiceGenerationTask>(await apiClient.post(`${plansPath}/${planId}/tts`, { cloud_port: cloudPort, track_production: trackProduction }))
+export async function generatePlanAudio(planId: string, cloudPort?: number, trackProduction = true, releaseDate?: string | null) {
+  return unwrap<VoiceGenerationTask>(await apiClient.post(`${plansPath}/${planId}/tts`, {
+    cloud_port: cloudPort, track_production: trackProduction, release_date: releaseDate,
+  }))
 }

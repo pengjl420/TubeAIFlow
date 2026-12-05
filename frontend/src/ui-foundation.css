@@ -398,13 +398,19 @@ main.taf-main:has(> .taf-list-view) {
 .taf-list-tabs span { min-width:19px; padding:1px 5px; border-radius:6px; background:var(--surface-soft); font-size:11px; text-align:center; }
 .taf-list-tabs button[aria-selected="true"] span { background:var(--primary-soft); }
 .taf-list-toolbar select { min-height:40px; border:1px solid var(--line-strong); border-radius:8px; color:var(--ink); background-color:var(--surface); font-size:13px; }
+.taf-toolbar .taf-release-filter { min-height:38px; min-width:108px; border:1px solid var(--line-strong); border-radius:8px; color:var(--ink); background-color:var(--surface); font-size:13px; }
+.taf-release-tag { flex:none; padding-inline:6px; border-radius:5px; color:var(--primary); background:var(--primary-soft); font-size:12px; font-weight:500; line-height:16px; font-variant-numeric:tabular-nums; white-space:nowrap; }
+.taf-release-line { display:flex; align-items:center; gap:6px; min-width:0; }
+.taf-release-line:has(.taf-release-tag) > :first-child { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .taf-list-toolbar .taf-list-action { display:inline-flex; align-items:center; justify-content:center; gap:6px; min-height:38px; padding:6px 12px; border:1px solid var(--line-strong); border-radius:8px; background:var(--surface); color:var(--ink); font-size:13px; font-weight:600; white-space:nowrap; }
 .taf-list-toolbar .taf-list-action:hover:enabled { border-color:var(--primary); }
 .taf-list-toolbar .taf-list-action.primary { background:var(--primary); border-color:var(--primary); color:#fff; }
 .taf-list-toolbar .taf-list-action.primary:hover:enabled { background:var(--primary-hover); }
 @media (max-width: 760px) {
   .taf-list-heading.taf-view-heading.taf-compact-heading { gap:6px; }
+  .taf-list-heading.taf-view-heading.taf-compact-heading:has(.taf-release-filter) { grid-template-columns:minmax(0,1fr); }
   .taf-list-toolbar { gap:4px; }
+  .taf-list-toolbar:has(.taf-release-filter) { flex-wrap:wrap; }
   .taf-list-toolbar > .taf-search { width:clamp(72px,23vw,160px); min-height:34px; }
   .taf-list-toolbar select { width:82px; height:34px; min-height:34px; padding-inline-start:6px; font-size:12px; }
   .taf-list-toolbar .taf-list-action { width:30px; min-height:34px; padding:0; }

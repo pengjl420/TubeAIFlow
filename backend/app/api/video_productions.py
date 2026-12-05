@@ -15,6 +15,7 @@ from app.models.shot_image import ShotImageJob, ShotMediaBatch
 from app.models.video_production import VideoProduction, VideoProductionEvent
 from app.models.voice_generation import VoiceGenerationTask
 from app.services.youtube_download import parse_video_id
+from app.shared.release_date import ReleaseDate
 from app.shared.time import utc_now_iso
 
 router = APIRouter(prefix="/video-productions", tags=["video-productions"])
@@ -40,6 +41,10 @@ class ProgressInput(BaseModel):
 
 class PublishInput(BaseModel):
     url: Annotated[str, StringConstraints(max_length=2048)]
+
+
+class ReleaseDateInput(BaseModel):
+    release_date: ReleaseDate | None
 
 
 def _timestamp(value: float) -> str | None:
@@ -182,6 +187,10 @@ def _set_links(session: Session, record: VideoProduction, payload: ProductionInp
         )).first():
             raise HTTPException(409, "选择的配音任务、分镜或批次已关联到另一支视频")
     record.title = payload.title
+    if record.release_date is None and voice_id and voice_id != record.voice_task_id:
+        linked_voice = voice or session.get(VoiceGenerationTask, voice_id)
+        if linked_voice:
+            record.release_date = linked_voice.release_date
     record.voice_task_id = voice_id
     record.book_id = payload.book_id
     record.batch_id = payload.batch_id
@@ -223,6 +232,17 @@ def update_links(production_id: str, payload: ProductionInput, session: Session 
     _event(session, record, "", "linked", " / ".join(filter(None, [
         record.voice_task_id, record.book_id, record.batch_id,
     ])))
+    session.commit()
+    return {"success": True, "data": _entry(session, production_id)}
+
+
+@router.patch("/{production_id}/release-date")
+def update_release_date(production_id: str, payload: ReleaseDateInput, session: Session = Depends(get_session)) -> dict:
+    session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+    record = _get(session, production_id)
+    if record.release_date != payload.release_date:
+        record.release_date = payload.release_date
+        _event(session, record, "", "release_date_updated", payload.release_date or "已清除发布日期")
     session.commit()
     return {"success": True, "data": _entry(session, production_id)}
 

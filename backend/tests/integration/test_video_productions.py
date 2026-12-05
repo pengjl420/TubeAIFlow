@@ -5,10 +5,12 @@ from uuid import uuid4
 
 import pytest
 from fastapi import HTTPException, UploadFile
+from pydantic import ValidationError
 from sqlmodel import Session, create_engine
 
 from app import database
 from app.api import shot_books, shot_media_batches, video_plans, video_productions as productions
+from app.api import voice_generation
 from app.models.narration import VoiceProfile
 from app.models.shot_book import BookShot, ShotBook
 from app.models.shot_image import ShotImageConnection, ShotImageJob, ShotMediaBatch
@@ -30,14 +32,20 @@ def test_lifecycle(tmp_path, monkeypatch):
         payload = video_plans.VideoPlanRequest(
             title="Video", original_transcript="A test transcript.",
             voice_profile_id="test-voice", output_filename="narration.wav",
+            release_date="20261205",
         )
         task = video_plans.create_plan_and_generate_audio(payload, session)["data"]
+        assert task["release_date"] == "20261205"
         assert video_plans.generate_plan_audio(task["plan_id"], session)["data"]["id"] == task["id"]
         plan = video_plans.save_plan(payload.model_copy(update={"title": "Do not track"}), session)["data"]
-        video_plans.generate_plan_audio(plan["id"], session, video_plans.ExecutionRequest(track_production=False))
+        standalone = video_plans.generate_plan_audio(
+            plan["id"], session, video_plans.ExecutionRequest(track_production=False, release_date="20261207"),
+        )["data"]
+        assert standalone["release_date"] == "20261207"
         rows = productions.list_productions(session)["data"]
         assert len(rows) == 1
         assert rows[0]["voice_task_id"] == task["id"]
+        assert rows[0]["release_date"] == "20261205"
         assert rows[0]["stages"]["voice"]["status"] == "queued"
         record_id = rows[0]["id"]
 
@@ -80,6 +88,19 @@ def test_lifecycle(tmp_path, monkeypatch):
         assert entry["stages"]["excel"]["status"] == "completed"
         assert entry["stages"]["excel"]["started_at"]
         assert entry["active_stage"] == "batch"
+        assert shot_books.list_books(session)["data"][0]["release_date"] == "20261205"
+        for value in ("20261206", None):
+            result = productions.update_release_date(record_id, productions.ReleaseDateInput(release_date=value), session)
+            assert result["data"]["release_date"] == value
+            assert productions.list_productions(session)["data"][0]["release_date"] == value
+            assert shot_books.list_books(session)["data"][0]["release_date"] == value
+            tasks = {item["id"]: item for item in voice_generation.list_tasks(limit=100, session=session)["data"]}
+            assert tasks[task["id"]]["release_date"] == value
+            assert tasks[standalone["id"]]["release_date"] == "20261207"
+
+        for invalid in ("2026-12-06", "20260229", "20261301"):
+            with pytest.raises(ValidationError, match="YYYYMMDD"):
+                productions.ReleaseDateInput(release_date=invalid)
 
         connection = ShotImageConnection(port=8188, credential_id="test", video_workflow_json="{}")
         monkeypatch.setattr(shot_media_batches, "generation_connection", lambda *_: connection)

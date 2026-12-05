@@ -12,6 +12,7 @@ export interface ShotBook {
   id: string
   workbook_name: string
   project_title: string
+  release_date?: string | null
   source_name: string
   aspect_ratio: string
   style_prompt: string

@@ -153,6 +153,13 @@ def import_book(
 @router.get("")
 def list_books(session: Session = Depends(get_session)):
     candidate = aliased(ShotMediaBatch)
+    book_production = aliased(VideoProduction)
+    voice_production = aliased(VideoProduction)
+    release_date = case(
+        (book_production.id.is_not(None), book_production.release_date),
+        (voice_production.id.is_not(None), voice_production.release_date),
+        else_=VoiceGenerationTask.release_date,
+    )
     overview_id = (
         select(candidate.id)
         .where(candidate.book_id == ShotBook.id)
@@ -170,13 +177,17 @@ def list_books(session: Session = Depends(get_session)):
         .scalar_subquery()
     )
     rows = session.exec(
-        select(ShotBook, ShotMediaBatch.status, ShotMediaBatch.paused)
+        select(ShotBook, ShotMediaBatch.status, ShotMediaBatch.paused, release_date)
+        .select_from(ShotBook)
         .outerjoin(ShotMediaBatch, ShotMediaBatch.id == overview_id)
+        .outerjoin(book_production, book_production.book_id == ShotBook.id)
+        .outerjoin(voice_production, voice_production.voice_task_id == ShotBook.voice_task_id)
+        .outerjoin(VoiceGenerationTask, VoiceGenerationTask.id == ShotBook.voice_task_id)
         .order_by(ShotBook.created_at.desc(), ShotBook.id)
     )
     return {"success": True, "data": [
-        {**book.model_dump(), "batch_status": {"status": status, "paused": paused} if status else None}
-        for book, status, paused in rows
+        {**book.model_dump(), "release_date": tag, "batch_status": {"status": status, "paused": paused} if status else None}
+        for book, status, paused, tag in rows
     ]}
 
 

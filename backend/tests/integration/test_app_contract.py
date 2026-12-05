@@ -20,6 +20,7 @@ class ProductionAppContractTests(unittest.TestCase):
             ("POST", "/api/tools/youtube-downloads/tasks"),
             ("POST", "/api/tools/voice-generation/plans/{plan_id}/tts"),
             ("POST", "/api/tools/voice-generation/tasks/{task_id}/subtitles"),
+            ("PATCH", "/api/video-productions/{production_id}/release-date"),
             ("GET", "/api/standard-prompts"),
             ("POST", "/api/shot-books/preview"),
             ("POST", "/api/shot-books/import"),
@@ -45,6 +46,7 @@ class ProductionAppContractTests(unittest.TestCase):
         active_prefixes = (
             "/api/health",
             "/api/tools/voice-generation",
+            "/api/video-productions",
             "/api/tools/youtube-downloads",
             "/api/standard-prompts",
             "/api/shot-books",

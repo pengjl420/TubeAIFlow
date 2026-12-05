@@ -58,6 +58,7 @@ def enqueue(
     plan: VideoPlan | None = None,
     cloud_port: int | None = None,
     track_production: bool = True,
+    release_date: str | None = None,
 ) -> VoiceGenerationTask:
     content = text.strip()
     if not content:
@@ -88,6 +89,7 @@ def enqueue(
             text=content,
             output_filename=normalize_output_filename(output_filename),
             queue_sequence=int(last_sequence or 0) + 1,
+            release_date=None if track_production else release_date,
         )
         if cloud_port is not None:
             if plan is None:
@@ -100,6 +102,7 @@ def enqueue(
                 id=new_record_id(session, VideoProduction),
                 title=plan.title if plan else Path(task.output_filename).stem,
                 voice_task_id=task.id,
+                release_date=release_date,
                 created_at=task.created_at,
                 updated_at=task.created_at,
             )
@@ -180,6 +183,11 @@ def serialize_task(session: Session, task: VoiceGenerationTask) -> dict:
             ).one()
             queue_position = int(ahead or 0) + int(running or 0) + 1
         data = task.model_dump(exclude={"cloud_config_json"})
+        production = session.execute(select(VideoProduction.release_date).where(
+            VideoProduction.voice_task_id == task.id,
+        )).one_or_none()
+        if production is not None:
+            data["release_date"] = production.release_date
         data["execution"] = "cloud" if task.cloud_config_json else "local"
         if task.cloud_config_json:
             batch = session.exec(select(CloudVoiceBatch).where(

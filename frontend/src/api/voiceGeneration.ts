@@ -7,6 +7,7 @@ export interface VoiceGenerationTask {
   plan_id?: string | null
   video_title?: string | null
   display_name: string
+  release_date?: string | null
   execution?: 'local' | 'cloud'
   cloud_state?: string | null
   cloud_message?: string | null

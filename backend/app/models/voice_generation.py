@@ -20,6 +20,7 @@ class VoiceGenerationTask(SQLModel, table=True):
     text: str
     output_filename: str
     display_name: str | None = None
+    release_date: str | None = None
     cloud_config_json: str = Field(default="", sa_column_kwargs={"server_default": ""})
     output_path: str | None = None
     duration: float | None = None

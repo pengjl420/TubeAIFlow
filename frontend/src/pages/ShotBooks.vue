@@ -2,8 +2,10 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { ArrowDownToLine, ChevronLeft, ChevronRight, Clapperboard, Images, ListChecks, MoreHorizontal, Plus, Upload, Workflow, X } from 'lucide-vue-next'
 import ListPagination from '../components/common/ListPagination.vue'
+import ReleaseDateFilter from '../components/common/ReleaseDateFilter.vue'
 import SearchField from '../components/common/SearchField.vue'
 import { isDrawerBackdropClick } from '../utils/dialog'
+import { compareByReleaseDate, matchesReleaseDate } from '../utils/releaseDate'
 import { onBeforeRouteLeave, onBeforeRouteUpdate, useRoute, useRouter } from 'vue-router'
 import ShotBookLibrary from '../components/common/ShotBookLibrary.vue'
 import ShotBookImportDrawer from '../components/common/ShotBookImportDrawer.vue'
@@ -34,12 +36,16 @@ const books = ref<ShotBook[]>([])
 const listRefreshFailed = ref(false)
 const book = ref<BookDetails>()
 const bookQuery = ref('')
+const releaseDateFilter = ref('')
 const bookSearchTerm = computed(() => bookQuery.value.trim().toLowerCase())
+const compareBooks = compareByReleaseDate<ShotBook>(item =>
+  !item.batch_status?.paused && item.batch_status?.status === 'succeeded')
 const matchingBooks = computed(() => {
   const term = bookSearchTerm.value
-  if (!term) return books.value
-  return books.value.filter(item => [item.project_title, item.workbook_name, item.source_name]
-    .some(value => value.toLowerCase().includes(term)))
+  return books.value.filter(item => matchesReleaseDate(releaseDateFilter.value, item.release_date)
+    && (!term || [item.project_title, item.workbook_name, item.source_name]
+      .some(value => value.toLowerCase().includes(term))))
+    .sort(compareBooks)
 })
 const bookPage = ref(1)
 const bookPageSize = ref(10)
@@ -49,9 +55,14 @@ const pagedBooks = computed(() => {
   const start = (bookPage.value - 1) * bookPageSize.value
   return matchingBooks.value.slice(start, start + bookPageSize.value)
 })
-watch([bookSearchTerm, bookPageSize], () => { bookPage.value = 1 })
+watch([bookSearchTerm, releaseDateFilter, bookPageSize], () => { bookPage.value = 1 })
 watch(bookPages, count => { bookPage.value = Math.min(bookPage.value, count) })
-watch([bookSearchTerm, bookPageSize, bookPage], () => { libraryViewport.value?.scrollTo(0, 0) }, { flush: 'post' })
+watch([bookSearchTerm, releaseDateFilter, bookPageSize, bookPage], () => { libraryViewport.value?.scrollTo(0, 0) }, { flush: 'post' })
+
+function clearBookFilters() {
+  bookQuery.value = ''
+  releaseDateFilter.value = ''
+}
 
 const renameDialog = ref<HTMLDialogElement>()
 const renameInput = ref<HTMLInputElement>()
@@ -724,7 +735,7 @@ async function remove(shotId?: string) {
   <div class="shot-workspace taf-list-view">
     <h1 v-if="!bookId" class="taf-visually-hidden">分镜管理</h1>
     <header class="heading page-heading taf-view-heading"
-      :class="bookId ? 'book-workspace-heading' : 'taf-compact-heading'">
+      :class="bookId ? 'book-workspace-heading' : 'taf-compact-heading taf-list-heading'">
       <div v-if="bookId" class="book-heading">
         <div class="book-heading-text">
           <RouterLink class="book-back" :to="{ path: '/shot-books' }">
@@ -743,11 +754,17 @@ async function remove(shotId?: string) {
       <div v-else class="library-heading">
         <h2 id="book-library-title" ref="pageHeading" class="taf-record-heading" tabindex="-1">分镜文档</h2>
       </div>
-      <div v-if="!bookId" class="library-actions taf-toolbar taf-header-toolbar">
+      <div v-if="!bookId" class="taf-toolbar taf-list-toolbar">
         <SearchField v-if="books.length" v-model="bookQuery"
           label="搜索分镜文档" placeholder="搜索标题、文件名或来源" />
-        <button type="button" class="shot-primary" aria-haspopup="dialog" @click="importOpen = true">
-          <Plus :size="17" /> 导入分镜
+        <ReleaseDateFilter v-if="books.length" v-model="releaseDateFilter" :records="books" />
+        <button v-if="bookQuery || releaseDateFilter" type="button" class="taf-list-action"
+          aria-label="清除筛选" title="清除筛选" @click="clearBookFilters">
+          <X :size="15" aria-hidden="true" /><span>清除筛选</span>
+        </button>
+        <button type="button" class="taf-list-action primary" aria-label="导入分镜" title="导入分镜"
+          aria-haspopup="dialog" @click="importOpen = true">
+          <Plus :size="16" aria-hidden="true" /><span>导入分镜</span>
         </button>
       </div>
       <button v-if="book" type="button" aria-haspopup="dialog" :disabled="deleting" @click="openRename">重命名</button>
@@ -1220,7 +1237,6 @@ async function remove(shotId?: string) {
 .book-heading { display: flex; align-items: flex-start; gap: 10px; flex: 1 1 260px; min-width: 0; }
 .book-workspace-heading > .book-heading { flex-basis: 170px; }
 .book-heading-text { min-width: 0; overflow-wrap: anywhere; }
-.library-actions { --header-search-width: 290px; }
 .library-heading { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 12px; }
 .page-heading h1 { margin: 0 0 5px; font-size: 28px; }
 h2 { margin: 0; font-size: 18px; }
@@ -1261,7 +1277,7 @@ button:disabled { opacity: .52; cursor: default; }
 .shot-list { display: flex; flex-direction: column; gap: 12px; padding: 14px; }
 .filters { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
 .filters select, .shot-search { flex: 1 1 130px; min-width: 0; }
-select, input:not([type=checkbox]), textarea { color: inherit; border: 1px solid var(--line-strong); border-radius: 8px; background: var(--surface); padding: 8px 10px; width: 100%; min-width: 0; font: inherit; }
+select:not(.taf-release-filter), input:not([type=checkbox]), textarea { color: inherit; border: 1px solid var(--line-strong); border-radius: 8px; background: var(--surface); padding: 8px 10px; width: 100%; min-width: 0; font: inherit; }
 :where(button, a, select, input, textarea, summary):focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
 .check { display: inline-flex; gap: 5px; align-items: center; font-size: 12px; }
 .shot-rows { display: flex; flex-direction: column; overflow: auto; padding: 2px; }

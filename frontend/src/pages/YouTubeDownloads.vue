@@ -286,7 +286,7 @@ onUnmounted(() => {
               </tr>
               <tr v-for="task in pagedTasks" :key="task.id" :class="{ 'active-download': task.status === 'running' }">
                 <th scope="row" class="video">
-                  <strong>{{ task.title || task.video_id }}</strong>
+                  <strong class="video-title" :title="task.title || task.video_id">{{ task.title || task.video_id }}</strong>
                   <small>最高 {{ task.quality }}p<span v-if="task.width && task.height"> · {{ task.width }} × {{ task.height }} · MP4</span></small>
                   <small v-if="task.output_path" class="output-path" :title="task.output_path">{{ task.output_path }}</small>
                 </th>
@@ -414,11 +414,11 @@ thead th, .actions, .timestamp { white-space: nowrap; }
 tbody tr > * { border-top: 1px solid var(--line); }
 .active-download { background: #f7faff; }
 .video { width: 30%; min-width: 175px; max-width: 320px; overflow-wrap: anywhere; }
-.video strong { font-weight: 650; }
+.video-title { display: block; font-weight: 650; }
 .status { width: 17%; min-width: 125px; overflow-wrap: anywhere; }
 small { color: var(--muted); font-weight: 400; }
 .video small, .status > small { display: block; margin-top: 4px; }
-.output-path { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.video-title, .output-path { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .timestamp { font-variant-numeric: tabular-nums; }
 .download-progress { display: flex; align-items: center; gap: 6px; margin-top: 4px; }
 .download-progress progress { flex: 1; width: 0; min-width: 40px; height: 8px; accent-color: var(--primary); }

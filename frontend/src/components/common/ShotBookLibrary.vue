@@ -15,7 +15,7 @@ defineProps<{ books: ShotBook[]; hasBooks: boolean; loading: boolean; hasError: 
 
   <section v-if="hasBooks" class="panel book-library" aria-labelledby="book-library-title">
     <div v-if="books.length" class="book-columns" aria-hidden="true">
-      <span>文档名称</span><span>字幕来源</span><span>画幅</span><span>生成状态</span><span>操作</span>
+      <span>文档名称</span><span>发布日期 ↓</span><span>字幕来源</span><span>画幅</span><span>生成状态</span><span>操作</span>
     </div>
     <p v-if="refreshFailed" class="refresh-notice" role="status">生成状态暂时无法更新，正在自动重试。</p>
     <ul v-if="books.length" class="book-list">
@@ -23,7 +23,14 @@ defineProps<{ books: ShotBook[]; hasBooks: boolean; loading: boolean; hasError: 
         <RouterLink class="book-row" :to="{ path: '/shot-books', query: { book: item.id } }">
           <span class="book-name">
             <span class="book-icon"><FileSpreadsheet :size="20" aria-hidden="true" /></span>
-            <span class="book-row-text"><strong>{{ item.project_title }}</strong><small>{{ item.workbook_name }}</small></span>
+            <span class="book-row-text">
+              <strong :title="item.project_title">{{ item.project_title }}</strong>
+              <small>{{ item.workbook_name }}</small>
+            </span>
+          </span>
+          <span class="book-release" title="发布日期">
+            <span v-if="item.release_date" class="taf-release-tag">{{ item.release_date }}</span>
+            <small v-else>—</small>
           </span>
           <small class="book-source">{{ item.source_name || '—' }}</small>
           <span class="book-ratio"><small>{{ item.aspect_ratio || '—' }}</small></span>
@@ -51,7 +58,7 @@ small { color: var(--ink-soft); }
 a:focus-visible { outline: 2px solid var(--primary); outline-offset: -2px; }
 .book-list { list-style: none; padding: 0; margin: 0; }
 .book-list li { border-top: 1px solid var(--line); }
-.book-row, .book-columns { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 1fr) minmax(44px, .5fr) minmax(84px, .7fr) 96px; align-items: center; gap: 14px; padding: 13px 18px; }
+.book-row, .book-columns { display: grid; grid-template-columns: minmax(0, 2fr) 88px minmax(0, 1fr) minmax(44px, .5fr) minmax(84px, .7fr) 96px; align-items: center; gap: 14px; padding: 13px 18px; }
 .book-columns { position: sticky; top: 0; z-index: 1; border-radius: 11px 11px 0 0; font-size: 13px; font-weight: 600; background: var(--surface-soft); color: var(--ink-soft); }
 .book-row { color: var(--ink); text-decoration: none; }
 .book-list li:last-child .book-row { border-radius: 0 0 12px 12px; }
@@ -74,7 +81,8 @@ a:focus-visible { outline: 2px solid var(--primary); outline-offset: -2px; }
   .book-row { grid-template-columns: minmax(0, 1fr) auto auto; gap: 5px 10px; }
   .book-name { grid-column: 1 / -1; }
   .book-source { padding-left: 49px; }
-  .book-status { grid-column: 1 / -1; grid-row: 2; padding-left: 49px; }
+  .book-status { grid-column: 1 / 3; grid-row: 2; padding-left: 49px; flex-wrap: wrap; }
+  .book-release { grid-column: 3; grid-row: 2; justify-self: end; }
   .mobile-status-label { display: inline; }
 }
 @container (max-width: 360px) {

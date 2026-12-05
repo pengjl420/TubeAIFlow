@@ -21,6 +21,7 @@ class VideoProduction(SQLModel, table=True):
     manual_json: str = "{}"
     youtube_url: str | None = None
     published_at: str | None = None
+    release_date: str | None = None
     created_at: str = Field(default_factory=utc_now_iso)
     updated_at: str = Field(default_factory=utc_now_iso)
 

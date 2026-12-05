@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { isDrawerBackdropClick } from '../../utils/dialog'
 import { computed, nextTick, onMounted, onUnmounted, reactive, ref } from 'vue'
 import { RefreshCw, Power, Square, X, ScrollText, Clock } from 'lucide-vue-next'
 import ComputePowerSchedules from '../../components/ComputePowerSchedules.vue'
@@ -132,10 +133,14 @@ onUnmounted(() => { disposed = true })
 
 <template>
   <div class="gpu-page">
+    <Teleport defer to="#settings-header-actions">
+      <button class="secondary-button" type="button" :disabled="refreshing" @click="refresh">
+        <RefreshCw aria-hidden="true" />{{ refreshing ? '刷新中…' : '刷新 GPU 实例' }}
+      </button>
+    </Teleport>
     <section class="gpu-card" aria-labelledby="platform-connections-title">
       <div class="section-heading">
         <h2 id="platform-connections-title">平台连接</h2>
-        <button :disabled="refreshing" @click="refresh"><RefreshCw :size="15" />{{ refreshing ? '刷新中…' : '刷新' }}</button>
       </div>
       <p v-if="error" class="error-box" role="alert">{{ error }}</p>
       <details class="platform-connections">
@@ -195,24 +200,31 @@ onUnmounted(() => { disposed = true })
 
     <CloudGPUDispatch :resources="resources" />
     <CloudGenerationSettings />
-    <dialog v-if="logTarget" ref="logDialog" class="log-drawer" aria-labelledby="gpu-log-title" @close="logTarget = null"><div class="section-heading"><h2 id="gpu-log-title">操作日志</h2><button autofocus aria-label="关闭操作日志" @click="logDialog?.close()"><X :size="18" /></button></div><p>{{ logTarget.connection.name }} · {{ logTarget.name || logTarget.instance_id }}</p><p class="muted">{{ logTarget.instance_id }} · 本次页面会话全部操作记录</p><p v-if="!logs.length" class="empty">此实例暂无操作记录。</p><ol class="log-list"><li v-for="(entry, index) in logs" :key="index"><time>{{ entry.time }}</time><strong>{{ entry.operation }}</strong><p>{{ entry.result }}</p></li></ol></dialog>
+    <dialog v-if="logTarget" ref="logDialog" class="log-drawer taf-drawer" aria-labelledby="gpu-log-title"
+      @click.self="isDrawerBackdropClick($event) && logDialog?.close()" @close="logTarget = null">
+      <header class="taf-drawer-header">
+        <h2 id="gpu-log-title">操作日志</h2>
+        <button type="button" autofocus aria-label="关闭操作日志" @click="logDialog?.close()"><X :size="18" /></button>
+      </header>
+      <div class="taf-drawer-body">
+        <p>{{ logTarget.connection.name }} · {{ logTarget.name || logTarget.instance_id }}</p>
+        <p class="muted">{{ logTarget.instance_id }} · 本次页面会话全部操作记录</p>
+        <p v-if="!logs.length" class="empty">此实例暂无操作记录。</p>
+        <ol class="log-list">
+          <li v-for="(entry, index) in logs" :key="index">
+            <time>{{ entry.time }}</time><strong>{{ entry.operation }}</strong><p>{{ entry.result }}</p>
+          </li>
+        </ol>
+      </div>
+    </dialog>
     <ComputePowerSchedules v-if="scheduleTarget" :instance="scheduleTarget" :connection-id="scheduleTarget.connection.id"
       :connection-name="scheduleTarget.connection.name" @close="scheduleTarget = null" />
   </div>
 </template>
 <style scoped src="../../cloud-gpu.css"></style>
 <style scoped>
-dialog.log-drawer {
-  position: fixed;
-  inset: 0 0 0 auto;
-  width: min(480px, 100%);
-  height: 100%;
-  max-width: 100%;
-  max-height: 100%;
-  margin: 0;
-  border: 0;
-}
-dialog.log-drawer::backdrop { background: rgb(23 32 51 / .42); }
+.log-drawer[open] { display: flex; flex-direction: column; }
+.log-drawer .taf-drawer-body { padding: 0 22px 16px; }
 .gpu-page { padding: 0 24px 16px; gap: 12px; grid-template-columns: minmax(0, 1fr); }
 .gpu-card { padding: 16px; }
 .section-heading { margin-bottom: 12px; }

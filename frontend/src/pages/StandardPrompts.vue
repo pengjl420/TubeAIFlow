@@ -2,9 +2,10 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 import { onBeforeRouteLeave } from 'vue-router'
 import { ArrowDown, ArrowUp, Copy, FileText, Plus, Settings2, Trash2, X } from 'lucide-vue-next'
+import SearchField from '../components/common/SearchField.vue'
 import {
   createStandardPrompt, deleteStandardPrompt, listPromptCategories, listStandardPrompts,
-  TRANSCRIPT_PROMPT_KEY, updatePromptCategories, updateStandardPrompt,
+  TRANSCRIPT_PROMPT_KEY, updatePromptCategories, updateStandardPrompt, updateStandardPromptOrder,
   type CategoryFields, type PromptCategory, type PromptFields, type StandardPrompt,
 } from '../api/standardPrompts'
 import { confirmAction, showToast, usePageFeedback } from '../services/feedback'
@@ -12,6 +13,7 @@ import { confirmAction, showToast, usePageFeedback } from '../services/feedback'
 const prompts = ref<StandardPrompt[]>([])
 const categories = ref<PromptCategory[]>([])
 const activeCategory = ref<string | null>(null)
+const query = ref('')
 const selectedKey = ref<string | null>(null)
 const draft = ref<PromptFields | null>(null)
 const loading = ref(true)
@@ -47,6 +49,13 @@ const tabs = computed(() => [
 const visiblePrompts = computed(() => activeCategory.value === null
   ? prompts.value
   : prompts.value.filter(prompt => prompt.category_id === activeCategory.value))
+const matchingPrompts = computed(() => {
+  const term = query.value.trim().toLocaleLowerCase()
+  return visiblePrompts.value.filter(prompt =>
+    !term || prompt.title.toLocaleLowerCase().includes(term) || prompt.content.toLocaleLowerCase().includes(term))
+})
+const canReorder = computed(() => activeCategory.value !== null && matchingPrompts.value.length > 1)
+const comparePromptPosition = (first: StandardPrompt, second: StandardPrompt) => first.position - second.position
 const selected = computed(() => prompts.value.find(prompt => prompt.key === selectedKey.value))
 const dirty = computed(() => {
   if (!draft.value) return false
@@ -106,6 +115,7 @@ async function load() {
     categories.value = categoryRows
     const transcript = promptRows.find(prompt => prompt.key === TRANSCRIPT_PROMPT_KEY)
     activeCategory.value = transcript?.category_id ?? null
+    query.value = ''
     selectPrompt(transcript ?? visiblePrompts.value[0])
     loaded.value = true
   } catch (error) {
@@ -130,6 +140,7 @@ async function openPrompt(prompt: StandardPrompt) {
 async function openCategory(id: string | null) {
   if (activeCategory.value === id || saving.value || !(await mayDiscardPrompt())) return false
   activeCategory.value = id
+  query.value = ''
   selectPrompt(visiblePrompts.value[0])
   return true
 }
@@ -168,6 +179,36 @@ async function focusSelectedPrompt() {
   else list.value?.querySelector<HTMLButtonElement>('[aria-current=true]')?.focus()
 }
 
+async function movePrompt(index: number, offset: number, event: MouseEvent) {
+  const categoryId = activeCategory.value
+  const prompt = matchingPrompts.value[index]
+  const neighbor = matchingPrompts.value[index + offset]
+  if (categoryId === null || saving.value || !prompt || !neighbor) return
+  const button = event.currentTarget as HTMLButtonElement
+  const expected = visiblePrompts.value.map(prompt => prompt.key)
+  const keys = [...expected]
+  keys[expected.indexOf(prompt.key)] = neighbor.key
+  keys[expected.indexOf(neighbor.key)] = prompt.key
+  saving.value = true
+  operationError.value = ''
+  try {
+    const rows = await updateStandardPromptOrder(categoryId, expected, keys)
+    const positions = new Map(rows.map(({ key, position }) => [key, position]))
+    prompts.value = prompts.value.map(prompt => ({
+      ...prompt,
+      position: positions.get(prompt.key) ?? prompt.position,
+    })).sort(comparePromptPosition)
+    showToast({ title: '提示词顺序已保存', tone: 'success' })
+  } catch (error) {
+    operationError.value = errorMessage(error, '保存提示词顺序失败')
+  } finally {
+    saving.value = false
+  }
+  const restoreFocus = document.activeElement === button
+  await nextTick()
+  if (restoreFocus && document.activeElement === document.body) button.focus()
+}
+
 async function savePrompt() {
   if (!draft.value || !canSave.value || saving.value) return
   saving.value = true
@@ -178,7 +219,7 @@ async function savePrompt() {
       ? await createStandardPrompt(fields)
       : await updateStandardPrompt(selectedKey.value, fields)
     prompts.value = [...prompts.value.filter(prompt => prompt.key !== saved.key), saved]
-      .sort((first, second) => first.key.localeCompare(second.key, 'en'))
+      .sort(comparePromptPosition)
     if (activeCategory.value !== null) activeCategory.value = saved.category_id
     selectPrompt(saved)
     showToast({ title: '提示词已保存', tone: 'success' })
@@ -316,24 +357,24 @@ const tabId = (id: string | null) => `standard-prompt-tab-${id ?? 'all'}`
 
 <template>
   <section class="prompt-page">
-    <header class="taf-page-heading taf-view-heading prompt-heading" :class="{ 'has-tabs': loaded }">
-      <div><h1>标准提示词</h1><p>按分类管理和复用提示词。</p></div>
-      <button ref="newPromptButton" class="prompt-button accent" type="button" :disabled="!loaded || saving" @click="newPrompt">
-        <Plus :size="16" aria-hidden="true" />新建提示词
-      </button>
-      <div v-if="loaded" class="prompt-tab-bar">
-        <div ref="tabList" class="prompt-tabs" role="tablist" aria-label="提示词分类">
-          <button
-            v-for="(tab, index) in tabs" :id="tabId(tab.id)" :key="tab.id ?? 'all'" type="button" role="tab"
-            aria-controls="standard-prompt-workspace" :aria-selected="activeCategory === tab.id"
-            :tabindex="activeCategory === tab.id ? 0 : -1" :disabled="saving"
-            @click="openCategory(tab.id)" @keydown="onTabKey($event, index)"
-          >
-            {{ tab.name }} <span>{{ tab.count }}</span>
-          </button>
-        </div>
+    <h1 class="taf-visually-hidden">标准提示词</h1>
+    <header v-if="loaded" class="taf-view-heading taf-compact-heading">
+      <div ref="tabList" class="prompt-tabs" role="tablist" aria-label="提示词分类">
+        <button
+          v-for="(tab, index) in tabs" :id="tabId(tab.id)" :key="tab.id ?? 'all'" type="button" role="tab"
+          aria-controls="standard-prompt-workspace" :aria-selected="activeCategory === tab.id"
+          :tabindex="activeCategory === tab.id ? 0 : -1" :disabled="saving"
+          @click="openCategory(tab.id)" @keydown="onTabKey($event, index)"
+        >
+          {{ tab.name }} <span>{{ tab.count }}</span>
+        </button>
+      </div>
+      <div class="taf-toolbar taf-header-toolbar">
         <button class="prompt-button" type="button" :disabled="saving" @click="openCategoryManager">
           <Settings2 :size="16" aria-hidden="true" />分类管理
+        </button>
+        <button ref="newPromptButton" class="prompt-button accent" type="button" :disabled="saving" @click="newPrompt">
+          <Plus :size="16" aria-hidden="true" />新建提示词
         </button>
       </div>
     </header>
@@ -348,18 +389,30 @@ const tabId = (id: string | null) => `standard-prompt-tab-${id ?? 'all'}`
 
     <div v-else id="standard-prompt-workspace" class="prompt-workspace" role="tabpanel" :aria-labelledby="tabId(activeCategory)">
       <section class="prompt-panel" aria-labelledby="prompt-list-title">
-        <header class="panel-heading">
-          <h2 id="prompt-list-title">提示词列表</h2><span class="muted">{{ visiblePrompts.length }} 条</span>
+        <header class="panel-heading taf-toolbar">
+          <h2 id="prompt-list-title">提示词列表</h2><span class="muted" role="status">{{ matchingPrompts.length }} 条</span>
+          <SearchField v-if="visiblePrompts.length" v-model="query" label="搜索提示词" placeholder="搜索名称或内容" />
         </header>
         <div ref="list" class="prompt-list">
-          <button
-            v-for="prompt in visiblePrompts" :key="prompt.key" class="prompt-row" type="button"
-            :aria-current="prompt.key === selectedKey" :disabled="saving" @click="openPrompt(prompt)"
-          >
-            <FileText :size="17" aria-hidden="true" />
-            <span class="prompt-row-text"><strong>{{ prompt.title }}</strong><small>{{ prompt.content }}</small></span>
-          </button>
-          <p v-if="!visiblePrompts.length" class="prompt-list-empty">当前分类暂无提示词。</p>
+          <div v-for="(prompt, index) in matchingPrompts" :key="prompt.key" class="prompt-item">
+            <button class="prompt-row" type="button"
+              :aria-current="prompt.key === selectedKey" :disabled="saving" @click="openPrompt(prompt)"
+            >
+              <FileText :size="17" aria-hidden="true" />
+              <span class="prompt-row-text"><strong>{{ prompt.title }}</strong><small>{{ prompt.content }}</small></span>
+            </button>
+            <div v-if="canReorder" class="prompt-order-actions">
+              <button class="prompt-button" type="button" title="上移" :aria-label="`上移 ${prompt.title}`"
+                :aria-disabled="saving || index === 0" @click="movePrompt(index, -1, $event)"
+              ><ArrowUp :size="14" aria-hidden="true" /></button>
+              <button class="prompt-button" type="button" title="下移" :aria-label="`下移 ${prompt.title}`"
+                :aria-disabled="saving || index === matchingPrompts.length - 1" @click="movePrompt(index, 1, $event)"
+              ><ArrowDown :size="14" aria-hidden="true" /></button>
+            </div>
+          </div>
+          <p v-if="!matchingPrompts.length" class="prompt-list-empty" role="status">
+            {{ visiblePrompts.length ? '没有匹配的提示词。' : '当前分类暂无提示词。' }}
+          </p>
         </div>
       </section>
 
@@ -423,15 +476,12 @@ const tabId = (id: string | null) => `standard-prompt-tab-${id ?? 'all'}`
 </template>
 
 <style scoped>
-.prompt-page .prompt-heading.has-tabs { padding-bottom: 0; }
-.prompt-tab-bar { flex: 1 0 100%; min-width: 0; display: flex; align-items: center; justify-content: space-between; gap: 12px; }
-.prompt-tabs { display: flex; gap: clamp(12px, 2vw, 23px); min-width: 0; overflow-x: auto; }
+.prompt-tabs { flex: 1 1 180px; display: flex; gap: clamp(12px, 2vw, 23px); min-width: 0; overflow-x: auto; }
 .prompt-tabs button { display: flex; align-items: center; gap: 7px; white-space: nowrap; padding: 10px 2px; border: 0; border-radius: 0; border-bottom: 3px solid transparent; background: transparent; color: var(--ink-soft); font-weight: 650; }
 .prompt-tabs button[aria-selected=true] { color: var(--primary); border-bottom-color: var(--primary); }
 .prompt-tabs button:focus-visible { outline-offset: -3px; }
 .prompt-tabs span { border-radius: 6px; padding-inline: 6px; background: var(--surface-soft); font-size: 11px; }
 .prompt-tabs button[aria-selected=true] span { background: var(--primary-soft); }
-.prompt-tab-bar > .prompt-button { margin-bottom: 4px; }
 .prompt-button { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 36px; border: 1px solid var(--line); border-radius: var(--radius-sm); padding: 0 12px; background: var(--surface); color: var(--ink); font-weight: 650; white-space: nowrap; }
 .prompt-button:hover:not(:disabled) { background: var(--surface-soft); border-color: var(--line-strong); }
 .prompt-button.accent { background: var(--primary); border-color: var(--primary); color: white; }
@@ -443,6 +493,10 @@ const tabId = (id: string | null) => `standard-prompt-tab-${id ?? 'all'}`
 .panel-heading { min-height: 58px; padding: 12px 17px; border-bottom: 1px solid var(--line); }
 .prompt-panel h2, .category-heading h2 { margin: 0; font-size: 17px; }
 .prompt-list { display: grid; gap: 5px; padding: 9px; }
+.prompt-item { display: flex; align-items: center; gap: 4px; min-width: 0; }
+.prompt-order-actions { display: grid; gap: 2px; }
+.prompt-order-actions .prompt-button { min-height: 24px; width: 26px; padding: 0; }
+.prompt-order-actions .prompt-button[aria-disabled=true] { opacity: 0.4; cursor: default; }
 .prompt-row { display: flex; align-items: flex-start; gap: 9px; width: 100%; min-width: 0; padding: 11px 10px; text-align: left; border: 1px solid transparent; border-radius: var(--radius-sm); background: var(--surface); color: var(--ink); }
 .prompt-row svg { flex: none; }
 .prompt-row:hover { background: var(--surface-soft); }

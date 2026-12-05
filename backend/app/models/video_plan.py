@@ -1,3 +1,4 @@
+from sqlalchemy import Column, Integer
 from sqlmodel import Field, SQLModel
 
 from app.shared.time import utc_now_iso
@@ -28,6 +29,7 @@ class StandardPrompt(SQLModel, table=True):
     content: str
     updated_at: str = Field(default_factory=utc_now_iso)
     category_id: str | None = Field(default=None, foreign_key="standard_prompt_categories.id", index=True)
+    position: int = Field(default=0, sa_column=Column(Integer, nullable=False, server_default="0"))
 
 
 class VideoPlan(SQLModel, table=True):

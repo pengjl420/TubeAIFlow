@@ -11,8 +11,9 @@ const router = createRouter({
     const content = document.getElementById('settings-content')
     if (content) {
       const target = to.hash === '#comfyui' ? content.querySelector('#comfyui') : null
-      if (target) target.scrollIntoView({ block: 'start', inline: 'nearest' })
-      else content.scrollTop = 0
+      content.scrollTop = target
+        ? content.scrollTop + target.getBoundingClientRect().top - content.getBoundingClientRect().top
+        : 0
     }
     return { top: 0 }
   },

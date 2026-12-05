@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { ArrowDownToLine, ChevronLeft, ChevronRight, Clapperboard, Images, ListChecks, MoreHorizontal, Plus, Search, Upload, Workflow, X } from 'lucide-vue-next'
+import { ArrowDownToLine, ChevronLeft, ChevronRight, Clapperboard, Images, ListChecks, MoreHorizontal, Plus, Upload, Workflow, X } from 'lucide-vue-next'
+import SearchField from '../components/common/SearchField.vue'
+import { isDrawerBackdropClick } from '../utils/dialog'
 import { onBeforeRouteLeave, onBeforeRouteUpdate, useRoute, useRouter } from 'vue-router'
 import ShotBookLibrary from '../components/common/ShotBookLibrary.vue'
 import ShotBookImportDrawer from '../components/common/ShotBookImportDrawer.vue'
@@ -31,6 +33,13 @@ const books = ref<ShotBook[]>([])
 const listRefreshFailed = ref(false)
 const book = ref<BookDetails>()
 const bookQuery = ref('')
+const bookSearchTerm = computed(() => bookQuery.value.trim().toLowerCase())
+const matchingBooks = computed(() => {
+  const term = bookSearchTerm.value
+  if (!term) return books.value
+  return books.value.filter(item => [item.project_title, item.workbook_name, item.source_name]
+    .some(value => value.toLowerCase().includes(term)))
+})
 const renameDialog = ref<HTMLDialogElement>()
 const renameInput = ref<HTMLInputElement>()
 const renameTitle = ref('')
@@ -662,14 +671,15 @@ async function remove(shotId?: string) {
 
 <template>
   <div class="shot-workspace" :style="{ '--workspace-heading-height': `${workspaceHeadingHeight}px` }">
-    <header ref="workspaceHeading" class="heading page-heading taf-view-heading" :class="{ 'book-workspace-heading': bookId }">
-      <div class="book-heading">
+    <h1 v-if="!bookId" class="taf-visually-hidden">分镜管理</h1>
+    <header ref="workspaceHeading" class="heading page-heading taf-view-heading"
+      :class="bookId ? 'book-workspace-heading' : 'taf-compact-heading'">
+      <div v-if="bookId" class="book-heading">
         <div class="book-heading-text">
-          <RouterLink v-if="bookId" class="book-back" :to="{ path: '/shot-books' }">
+          <RouterLink class="book-back" :to="{ path: '/shot-books' }">
             <ChevronLeft :size="15" aria-hidden="true" /> 分镜文档
           </RouterLink>
-          <h1 ref="pageHeading" tabindex="-1">{{ book?.book.project_title || (bookId ? '分镜文档' : '分镜管理') }}</h1>
-          <p v-if="!bookId">分镜文档</p>
+          <h1 ref="pageHeading" tabindex="-1">{{ book?.book.project_title || '分镜文档' }}</h1>
           <p v-if="book" class="book-meta">
             <span>{{ book.book.workbook_name }}</span>
             <span v-if="book.book.source_name">{{ book.book.source_name }}</span>
@@ -679,11 +689,15 @@ async function remove(shotId?: string) {
           </p>
         </div>
       </div>
-      <div v-if="!bookId" class="library-actions">
-        <label v-if="books.length" class="book-search">
-          <Search :size="16" aria-hidden="true" />
-          <input v-model="bookQuery" type="search" aria-label="搜索分镜文档" placeholder="搜索标题、文件名或来源">
-        </label>
+      <div v-else class="library-heading">
+        <h2 id="book-library-title" ref="pageHeading" class="taf-record-heading" tabindex="-1">分镜文档</h2>
+        <small v-if="books.length" role="status">
+          {{ bookSearchTerm ? `匹配 ${matchingBooks.length} / ${books.length} 份文档` : `共 ${books.length} 份文档` }}
+        </small>
+      </div>
+      <div v-if="!bookId" class="library-actions taf-toolbar taf-header-toolbar">
+        <SearchField v-if="books.length" v-model="bookQuery"
+          label="搜索分镜文档" placeholder="搜索标题、文件名或来源" />
         <button type="button" class="shot-primary" aria-haspopup="dialog" @click="importOpen = true">
           <Plus :size="17" /> 导入分镜
         </button>
@@ -712,7 +726,7 @@ async function remove(shotId?: string) {
     <p v-if="deleting || deleteFeedback" class="notice" role="status">{{ deleting ? '正在删除…' : deleteFeedback }}</p>
     <p v-if="error" role="alert" class="shot-error">{{ error }}</p>
     <button v-if="error && !book && !loading" @click="refresh">重新读取</button>
-    <ShotBookLibrary v-if="!bookId" :book-query="bookQuery" :books="books" :loading="loading" :has-error="!!error"
+    <ShotBookLibrary v-if="!bookId" :books="matchingBooks" :has-books="books.length > 0" :loading="loading" :has-error="!!error"
       :refresh-failed="listRefreshFailed" />
     <ShotBookImportDrawer v-if="importOpen && !bookId" @close="closeImport" @imported="openImportedBook" />
     <dialog ref="renameDialog" class="rename-dialog" aria-labelledby="rename-book-title" @cancel.prevent="closeRename">
@@ -741,9 +755,7 @@ async function remove(shotId?: string) {
       <div v-else class="asset-layout">
         <div class="panel asset-list">
           <div class="asset-filters">
-            <label class="shot-search"><Search :size="16" aria-hidden="true" />
-              <input v-model="assetQuery" type="search" aria-label="搜索参考资产" placeholder="搜索资产名称或版本">
-            </label>
+            <SearchField v-model="assetQuery" label="搜索参考资产" placeholder="搜索资产名称或版本" />
             <select v-model="assetFilter" aria-label="参考图状态">
               <option value="all">全部状态</option><option value="ready">已有参考图</option><option value="missing">缺少参考图</option>
             </select>
@@ -818,9 +830,7 @@ async function remove(shotId?: string) {
               </button>
             </template>
           </div>
-          <label class="shot-search"><Search :size="16" aria-hidden="true" />
-            <input v-model="issueQuery" type="search" aria-label="搜索审核提醒" placeholder="搜索编号或提醒内容">
-          </label>
+          <SearchField v-model="issueQuery" class="shot-search" label="搜索审核提醒" placeholder="搜索编号或提醒内容" />
         </div>
         <p v-if="!matchingIssueGroups.length" class="empty" role="status">{{ book.issues.length ? '没有匹配的审核提醒。' : '此文档没有审核提醒。' }}</p>
         <details v-for="group in matchingIssueGroups" :key="`${issueFilterType}/${group.id}`" class="review-group"
@@ -948,8 +958,9 @@ async function remove(shotId?: string) {
           </template>
         </article>
       </div>
-      <dialog ref="batchDialog" class="batch-drawer" aria-labelledby="create-batch-title" @cancel.prevent="closeBatchDrawer" @close="batchDrawerOpen = false">
-        <header class="heading drawer-header">
+      <dialog ref="batchDialog" class="batch-drawer taf-drawer" aria-labelledby="create-batch-title"
+        @cancel.prevent="closeBatchDrawer" @click.self="isDrawerBackdropClick($event) && closeBatchDrawer()" @close="batchDrawerOpen = false">
+        <header class="heading drawer-header taf-drawer-header">
           <div><h2 id="create-batch-title">创建批次</h2><p>先生成并归档图片，再生成视频和合并成片。</p></div>
           <button type="button" aria-label="关闭创建批次" :disabled="batchBusy" autofocus @click="closeBatchDrawer"><X :size="18" /></button>
         </header>
@@ -965,9 +976,7 @@ async function remove(shotId?: string) {
             <input v-model="useLinkedNarration" type="checkbox" :disabled="batchBusy"> 使用关联配音 · {{ book.voice_title }}
           </label>
           <div v-if="batchScope === 'selected'" class="batch-picker">
-            <label class="shot-search"><Search :size="16" aria-hidden="true" />
-              <input v-model="batchQuery" type="search" aria-label="搜索批次镜头" placeholder="搜索编号或画面描述">
-            </label>
+            <SearchField v-model="batchQuery" label="搜索批次镜头" placeholder="搜索编号或画面描述" />
             <div class="filters picker-toolbar">
               <small>已选 {{ batchShots.length }} / {{ book.shots.length }} 镜</small>
               <button type="button" :disabled="batchBusy || !batchMatches.length" @click="toggleBatchMatches">
@@ -1011,10 +1020,8 @@ async function remove(shotId?: string) {
     <div v-if="book" v-show="view === 'shots'" id="workspace-panel-shots" role="tabpanel" tabindex="0" aria-labelledby="workspace-tab-shots" class="workspace-grid">
       <section class="panel shot-list" aria-labelledby="shot-list-title">
         <div class="heading"><h2 id="shot-list-title" ref="shotListHeading" tabindex="-1">镜头列表</h2><small>{{ filtered.length }} / {{ book.shots.length }} 镜</small></div>
-        <div class="filters">
-          <label class="shot-search"><Search :size="16" />
-            <input v-model="query" type="search" aria-label="搜索镜头" placeholder="搜索编号或画面描述">
-          </label>
+        <div class="filters taf-toolbar">
+          <SearchField v-model="query" class="shot-search" label="搜索镜头" placeholder="搜索编号或画面描述" />
           <select v-model="source" aria-label="视觉来源">
             <option value="">全部来源</option>
             <option v-for="(label, value) in sources" :key="value" :value="value">{{ label }}</option>
@@ -1141,14 +1148,11 @@ async function remove(shotId?: string) {
 .heading, .links, .book-meta, .save-bar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .heading { justify-content: space-between; }
 .page-heading { margin-bottom: 18px; }
-.page-heading.book-workspace-heading { position: sticky; top: 0; z-index: 5; gap: 8px 16px; min-height: 0; margin-bottom: 16px; padding-block: 12px 4px; }
 .book-heading { display: flex; align-items: flex-start; gap: 10px; flex: 1 1 260px; min-width: 0; }
 .book-workspace-heading > .book-heading { flex-basis: 170px; }
 .book-heading-text { min-width: 0; overflow-wrap: anywhere; }
-.library-actions { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 8px; margin-inline-start: auto; max-width: 100%; }
-.book-search { display: flex; position: relative; align-items: center; width: 300px; max-width: 100%; }
-.book-search svg { position: absolute; left: 10px; color: var(--ink-soft); pointer-events: none; }
-.book-search input { color: inherit; border: 1px solid var(--line-strong); border-radius: 8px; background: var(--surface); padding: 8px 10px 8px 33px; width: 100%; min-width: 0; font: inherit; }
+.library-actions { --header-search-width: 290px; }
+.library-heading { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 12px; }
 .page-heading h1 { margin: 0 0 5px; font-size: 28px; }
 h2 { margin: 0; font-size: 18px; }
 h3 { font-size: 14px; }
@@ -1189,9 +1193,6 @@ button:disabled { opacity: .52; cursor: default; }
 .shot-list { display: flex; flex-direction: column; gap: 12px; padding: 14px; }
 .filters { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
 .filters select, .shot-search { flex: 1 1 130px; min-width: 0; }
-.shot-search { display: flex; position: relative; align-items: center; flex-basis: 100%; }
-.shot-search svg { position: absolute; left: 10px; color: var(--ink-soft); pointer-events: none; }
-.shot-search input[type=search] { padding-left: 33px; }
 select, input:not([type=checkbox]), textarea { color: inherit; border: 1px solid var(--line-strong); border-radius: 8px; background: var(--surface); padding: 8px 10px; width: 100%; min-width: 0; font: inherit; }
 :where(button, a, select, input, textarea, summary):focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
 .check { display: inline-flex; gap: 5px; align-items: center; font-size: 12px; }
@@ -1276,13 +1277,8 @@ progress.complete { accent-color: #218162; }
 .batch-table small { display: block; overflow-wrap: anywhere; }
 .batch-table td button { color: var(--primary); border-color: transparent; padding: 0; min-height: 24px; }
 .batch-monitor .pagination { margin-top: 8px; }
-.batch-drawer { position: fixed; inset: 0 0 0 auto; margin: 0; width: min(520px, 100%); height: 100%; max-width: none; max-height: none; box-sizing: border-box; border: 0; padding: 0; background: var(--surface); color: var(--ink); box-shadow: -8px 0 30px #0002; }
 .batch-drawer[open] { display: flex; flex-direction: column; }
-.batch-drawer::backdrop { background: #19253745; }
-:global(body:has(.batch-drawer[open])) { overflow: hidden; }
-.drawer-header, .drawer-footer { flex: none; padding: 16px 22px; }
-.drawer-header { border-bottom: 1px solid var(--line); }
-.drawer-header h2 { font-size: 22px; }
+.drawer-footer { flex: none; padding: 16px 22px; }
 .drawer-header p { margin: 4px 0 0; color: var(--ink-soft); }
 .drawer-footer { border-top: 1px solid var(--line); }
 .batch-controls { flex: 1; overflow: auto; overscroll-behavior: contain; padding: 16px 22px; }

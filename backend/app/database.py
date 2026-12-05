@@ -12,7 +12,7 @@ import app.models  # noqa: F401
 from app.config import DATABASE_PATH
 
 
-LATEST_SCHEMA_VERSION = 59
+LATEST_SCHEMA_VERSION = 60
 
 
 DATABASE_PATH.parent.mkdir(parents=True, exist_ok=True)
@@ -791,6 +791,13 @@ def _apply_migrations(*, target_version: int = LATEST_SCHEMA_VERSION, backup: bo
     migrations[57] = []
     migrations[58] = []
     migrations[59] = []
+    migrations[60] = [
+        "ALTER TABLE standard_prompts ADD COLUMN position INTEGER NOT NULL DEFAULT 0",
+        """WITH ordered AS (
+            SELECT key, ROW_NUMBER() OVER (ORDER BY key) - 1 AS position FROM standard_prompts
+        )
+        UPDATE standard_prompts SET position = (SELECT position FROM ordered WHERE ordered.key = standard_prompts.key)""",
+    ]
     with engine.begin() as connection:
         # Explicit BEGIN keeps DDL and the version marker in the same transaction.
         connection.exec_driver_sql("BEGIN IMMEDIATE")

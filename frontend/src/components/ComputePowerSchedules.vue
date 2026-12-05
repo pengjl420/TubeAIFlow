@@ -2,6 +2,7 @@
 import { onMounted, ref } from 'vue'
 import { X } from 'lucide-vue-next'
 import { cancelPowerSchedule, createPowerSchedules, listPowerSchedules, type ComputeInstance, type PowerSchedule } from '../api/compute'
+import { isDrawerBackdropClick } from '../utils/dialog'
 
 const props = defineProps<{ instance: ComputeInstance; connectionId: string; connectionName: string }>()
 const emit = defineEmits<{ close: [] }>()
@@ -67,51 +68,53 @@ onMounted(() => {
 </script>
 
 <template>
-  <dialog ref="dialog" class="schedule-drawer" aria-labelledby="gpu-schedule-title" @close="emit('close')">
-    <div class="section-heading">
+  <dialog ref="dialog" class="schedule-drawer taf-drawer" aria-labelledby="gpu-schedule-title"
+    @click.self="isDrawerBackdropClick($event) && dialog?.close()" @close="emit('close')">
+    <header class="taf-drawer-header">
       <h2 id="gpu-schedule-title">定时开关机</h2>
       <button type="button" aria-label="关闭定时开关机" autofocus @click="dialog?.close()"><X :size="18" /></button>
+    </header>
+    <div class="taf-drawer-body">
+      <p>{{ connectionName }} · {{ instance.name || instance.instance_id }}</p>
+      <p class="muted">时间以 {{ zone }} 为准。每次可填写一个或两个时间，保存后可继续添加单次计划。请保持 TubeAiFolw 后端运行，超过计划时间 5 分钟后将跳过。</p>
+      <p class="muted">{{ instance.is_spot ? '抢占式实例仅支持定时开机。' : '开机后按平台规则计费，定时关机会中断实例上的运行任务。' }}</p>
+      <form @submit.prevent="save">
+        <fieldset :disabled="saving || !ready">
+          <label>开机时间
+            <input v-model="startAt" type="datetime-local" />
+          </label>
+          <label v-if="!instance.is_spot">关机时间
+            <input v-model="stopAt" type="datetime-local" />
+          </label>
+          <button class="primary" type="submit" :disabled="refreshing || (!startAt && !stopAt)">{{ saving ? '正在更新…' : '添加计划' }}</button>
+        </fieldset>
+      </form>
+      <p v-if="error" class="error-box" role="alert">{{ error }}</p>
+      <div class="section-heading">
+        <h3>计划记录</h3>
+        <button type="button" :disabled="refreshing || saving" @click="refresh">{{ refreshing ? '刷新中…' : '刷新计划' }}</button>
+      </div>
+      <p v-if="refreshError" class="error-box" role="alert">{{ refreshError }}</p>
+      <p v-else-if="!ready" class="muted">正在读取计划…</p>
+      <p v-else-if="!schedules.length" class="muted">暂无定时计划。</p>
+      <ul v-if="schedules.length" class="schedule-list">
+        <li v-for="item in schedules" :key="item.id">
+          <div class="schedule-row">
+            <strong>{{ item.action === 'start' ? '开机' : '关机' }} · {{ formatTime(item.scheduled_at) }}</strong>
+            <span>{{ labels[item.status] || item.status }}</span>
+          </div>
+          <p v-if="item.finished_at || item.result" class="muted">{{ item.finished_at ? `${formatTime(item.finished_at)} · ` : '' }}{{ item.result }}</p>
+          <button v-if="item.status === 'pending'" type="button" :disabled="saving || refreshing" @click="change(() => cancelPowerSchedule(connectionId, item.id))">取消计划</button>
+        </li>
+      </ul>
     </div>
-    <p>{{ connectionName }} · {{ instance.name || instance.instance_id }}</p>
-    <p class="muted">时间以 {{ zone }} 为准。每次可填写一个或两个时间，保存后可继续添加单次计划。请保持 TubeAiFolw 后端运行，超过计划时间 5 分钟后将跳过。</p>
-    <p class="muted">{{ instance.is_spot ? '抢占式实例仅支持定时开机。' : '开机后按平台规则计费，定时关机会中断实例上的运行任务。' }}</p>
-    <form @submit.prevent="save">
-      <fieldset :disabled="saving || !ready">
-        <label>开机时间
-          <input v-model="startAt" type="datetime-local" />
-        </label>
-        <label v-if="!instance.is_spot">关机时间
-          <input v-model="stopAt" type="datetime-local" />
-        </label>
-        <button class="primary" type="submit" :disabled="refreshing || (!startAt && !stopAt)">{{ saving ? '正在更新…' : '添加计划' }}</button>
-      </fieldset>
-    </form>
-    <p v-if="error" class="error-box" role="alert">{{ error }}</p>
-    <div class="section-heading">
-      <h3>计划记录</h3>
-      <button type="button" :disabled="refreshing || saving" @click="refresh">{{ refreshing ? '刷新中…' : '刷新计划' }}</button>
-    </div>
-    <p v-if="refreshError" class="error-box" role="alert">{{ refreshError }}</p>
-    <p v-else-if="!ready" class="muted">正在读取计划…</p>
-    <p v-else-if="!schedules.length" class="muted">暂无定时计划。</p>
-    <ul v-if="schedules.length" class="schedule-list">
-      <li v-for="item in schedules" :key="item.id">
-        <div class="schedule-row">
-          <strong>{{ item.action === 'start' ? '开机' : '关机' }} · {{ formatTime(item.scheduled_at) }}</strong>
-          <span>{{ labels[item.status] || item.status }}</span>
-        </div>
-        <p v-if="item.finished_at || item.result" class="muted">{{ item.finished_at ? `${formatTime(item.finished_at)} · ` : '' }}{{ item.result }}</p>
-        <button v-if="item.status === 'pending'" type="button" :disabled="saving || refreshing" @click="change(() => cancelPowerSchedule(connectionId, item.id))">取消计划</button>
-      </li>
-    </ul>
   </dialog>
 </template>
 
 <style scoped src="../cloud-gpu.css"></style>
 <style scoped>
-.schedule-drawer{position:fixed;inset:0 0 0 auto;margin:0;width:min(520px,100%);height:100%;max-width:none;max-height:none;box-sizing:border-box;padding:28px;border:0;background:var(--surface);color:var(--ink);overflow-y:auto}
-.schedule-drawer::backdrop{background:#0006}
-.schedule-drawer h2{font-size:20px}
+.schedule-drawer[open] { display: flex; flex-direction: column; }
+.schedule-drawer .taf-drawer-body { padding: 0 22px 16px; }
 .schedule-drawer input{box-sizing:border-box}
 .schedule-drawer form + p{margin-top:12px}
 .schedule-list{list-style:none;margin:0;padding:0}

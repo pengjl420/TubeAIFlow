@@ -102,7 +102,7 @@ async function submit(commit: boolean) {
 </script>
 
 <template>
-  <dialog ref="dialog" class="shot-import-drawer" aria-labelledby="shot-import-title" @cancel.prevent="close" @close="emit('close')"
+  <dialog ref="dialog" class="shot-import-drawer taf-drawer" aria-labelledby="shot-import-title" @cancel.prevent="close" @close="emit('close')"
     @pointerdown="trackBackdrop" @click.self="backdropPointerDown && close()">
     <header class="import-header">
       <div>
@@ -174,10 +174,7 @@ async function submit(commit: boolean) {
 </template>
 
 <style scoped>
-.shot-import-drawer { position: fixed; inset: 0 0 0 auto; margin: 0; box-sizing: border-box; width: min(520px, 100%); height: 100%; max-width: none; max-height: none; padding: 0; border: 0; background: var(--surface); color: var(--ink); box-shadow: -8px 0 30px #0002; }
 .shot-import-drawer[open] { display: flex; flex-direction: column; animation: import-drawer-slide .18s ease-out; }
-.shot-import-drawer::backdrop { background: #19253745; }
-:global(body:has(.shot-import-drawer[open])) { overflow: hidden; }
 @keyframes import-drawer-slide { from { transform: translateX(100%); } }
 @media (prefers-reduced-motion: reduce) { .shot-import-drawer[open] { animation: none; } }
 .import-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; padding: 22px 24px; border-bottom: 1px solid var(--line); }

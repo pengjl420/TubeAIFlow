@@ -1,7 +1,9 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { onBeforeRouteLeave } from 'vue-router'
-import { AudioLines, CheckCircle2, ChevronLeft, ChevronRight, Clock3, Copy, Download, FileText, Loader2, MoreVertical, Pause, Pencil, Play, Plus, RefreshCw, RotateCcw, Search, Trash2, X, XCircle } from 'lucide-vue-next'
+import { AudioLines, CheckCircle2, ChevronLeft, ChevronRight, Clock3, Copy, Download, FileText, Loader2, MoreVertical, Pause, Pencil, Play, Plus, RefreshCw, RotateCcw, Trash2, X, XCircle } from 'lucide-vue-next'
+import SearchField from '../components/common/SearchField.vue'
+import { isDrawerBackdropClick } from '../utils/dialog'
 import { listVoices, type VoiceProfile } from '../api/voices'
 import { voiceTagText } from '../utils/tts'
 import {
@@ -355,12 +357,6 @@ function closeTaskDrawer() {
   taskDrawer.value?.close()
 }
 
-function clickedBackdrop(event: MouseEvent, dialog: HTMLDialogElement | null) {
-  const bounds = dialog?.getBoundingClientRect()
-  return bounds && (event.clientX < bounds.left || event.clientX >= bounds.right ||
-    event.clientY < bounds.top || event.clientY >= bounds.bottom)
-}
-
 function closeTaskMenu(restoreFocus = false) {
   if (restoreFocus) taskMenuTrigger?.focus()
   taskMenuId.value = ''
@@ -659,30 +655,30 @@ onBeforeUnmount(() => {
 
 <template>
   <section class="voice-page">
-    <header class="taf-page-heading voice-heading taf-view-heading">
-      <div class="heading-title">
-        <h1>配音生成</h1>
-      </div>
-      <div class="heading-actions">
+    <h1 class="taf-visually-hidden">配音生成</h1>
+    <header class="voice-heading taf-view-heading taf-compact-heading">
+      <h2 id="voice-records-title" class="taf-record-heading">生成记录</h2>
+      <div class="taf-toolbar taf-header-toolbar">
         <button class="voice-button queue-link" type="button" @click="clearFilters(); focusHistory()">
           <Clock3 :size="17" /> {{ !lastUpdatedAt && loading ? '读取队列…' : `${runningCount} 生成中 · ${queuedCount} 排队中` }}
         </button>
-        <div v-if="tasks.length" class="task-toolbar">
-          <label class="task-search"><Search :size="16" aria-hidden="true" /><input v-model="taskSearch" type="search" aria-label="搜索配音任务" placeholder="搜索标题、文件、音色、逐字稿或任务 ID" /></label>
+        <template v-if="tasks.length">
+          <SearchField v-model="taskSearch" label="搜索配音任务"
+            placeholder="搜索标题、文件、音色、逐字稿或任务 ID" />
           <select v-model="statusFilter" aria-label="配音任务状态筛选">
             <option value="all">全部状态</option><option value="running">正在生成</option><option value="queued">排队中</option><option value="paused">已暂停</option><option value="failed">失败</option><option value="completed">已完成</option>
           </select>
           <button v-if="taskSearch || statusFilter !== 'all'" class="voice-button" type="button" @click="clearFilters">清除筛选</button>
-        </div>
+        </template>
         <button class="voice-button primary" type="button" aria-haspopup="dialog" @click="openPlanDrawer('new')">
           <Plus :size="17" /> 新建视频计划
         </button>
       </div>
     </header>
 
-    <dialog ref="planDrawer" class="voice-plan-drawer" aria-labelledby="voice-plan-drawer-title"
-      @cancel.prevent="closePlanDrawer" @click.self="clickedBackdrop($event, planDrawer) && closePlanDrawer()">
-      <header class="plan-drawer-header">
+    <dialog ref="planDrawer" class="voice-plan-drawer taf-drawer" aria-labelledby="voice-plan-drawer-title"
+      @cancel.prevent="closePlanDrawer" @click.self="isDrawerBackdropClick($event) && closePlanDrawer()">
+      <header class="plan-drawer-header taf-drawer-header">
         <h2 id="voice-plan-drawer-title" ref="planDrawerHeading" tabindex="-1">{{ planDrawerView === 'new' ? '新建视频计划' : '提交配音' }}</h2>
         <button class="voice-button square compact" type="button" aria-label="关闭视频计划" :disabled="submitting" @click="closePlanDrawer"><X :size="18" /></button>
       </header>
@@ -798,7 +794,7 @@ onBeforeUnmount(() => {
       </div>
     </dialog>
 
-    <section ref="historyPanel" class="history-panel" aria-label="生成记录" tabindex="-1">
+    <section ref="historyPanel" class="history-panel" aria-labelledby="voice-records-title" tabindex="-1">
       <div v-if="taskError" class="inline-message warning" role="status">
         <span>{{ lastUpdatedAt ? '刷新失败，正在显示上次获取的记录。' : '暂时无法加载生成记录。' }} {{ taskError }}</span>
         <button class="voice-button" type="button" :disabled="loading" @click="refreshTasks(true)">
@@ -814,7 +810,7 @@ onBeforeUnmount(() => {
               <h3>{{ task.display_name }}</h3>
               <p>{{ task.voice_profile_name }} · {{ voiceTagText(task.tts_engine, task.language) }} · {{ taskSegmentCount(task) }} 段<template v-if="task.execution === 'cloud'"> · 云 GPU</template></p>
             </div>
-            <span class="task-status" :class="task.status">
+            <span class="taf-status" :data-status="task.status">
               <Loader2 v-if="task.status === 'running'" class="spin" :size="15" /><Clock3 v-else-if="task.status === 'queued'" :size="15" /><Pause v-else-if="task.status === 'paused'" :size="15" /><CheckCircle2 v-else-if="task.status === 'completed'" :size="15" /><XCircle v-else :size="15" />
               {{ statusText(task) }}
             </span>
@@ -909,10 +905,10 @@ onBeforeUnmount(() => {
         </div>
       </footer>
     </section>
-    <dialog ref="taskDrawer" class="voice-plan-drawer task-drawer" aria-labelledby="voice-task-drawer-title"
-      @cancel.prevent="closeTaskDrawer()" @click.self="clickedBackdrop($event, taskDrawer) && closeTaskDrawer()">
+    <dialog ref="taskDrawer" class="voice-plan-drawer task-drawer taf-drawer" aria-labelledby="voice-task-drawer-title"
+      @cancel.prevent="closeTaskDrawer()" @click.self="isDrawerBackdropClick($event) && closeTaskDrawer()">
       <template v-if="drawerTask">
-        <header class="plan-drawer-header">
+        <header class="plan-drawer-header taf-drawer-header">
           <div>
             <h2 id="voice-task-drawer-title" ref="taskDrawerHeading" tabindex="-1">{{ drawerTask.display_name }}</h2>
             <p>{{ drawerTask.voice_profile_name }} · {{ voiceTagText(drawerTask.tts_engine, drawerTask.language) }} · {{ taskSegmentCount(drawerTask) }} 段</p>
@@ -992,38 +988,9 @@ onBeforeUnmount(() => {
   container-type: inline-size;
   min-width: 0;
 }
-.voice-page .voice-heading {
-  background: var(--surface);
-  border: 0;
-  border-bottom: 1px solid var(--voice-border);
-  margin: 0 calc(-1 * var(--page-gutter)) 16px;
-  min-height: 62px;
-  padding: 10px var(--page-gutter);
-  position: sticky;
-  top: 0;
-  z-index: 3;
-}
-.voice-page .voice-heading > .heading-title { flex-basis: 125px; }
-.heading-actions, .task-toolbar { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
-.heading-actions { justify-content: flex-end; margin-inline-start: auto; max-width: 100%; }
 .queue-link.voice-button { background: #eaf2ff; border-color: #cfddf5; color: #164eae; }
-.voice-plan-drawer {
-  background: #fff;
-  border: 0;
-  border-inline-start: 1px solid var(--voice-border);
-  box-shadow: -12px 0 40px #19253724;
-  color: var(--voice-text);
-  height: 100dvh;
-  inset: 0 0 0 auto;
-  margin: 0;
-  max-height: none;
-  max-width: 100%;
-  padding: 0;
-  position: fixed;
-  width: min(700px, 100%);
-}
+.voice-plan-drawer { --drawer-width: 700px; --drawer-padding: clamp(14px, 2vw, 26px); }
 .voice-plan-drawer[open] { animation: plan-drawer-slide .18s ease-out; display: flex; flex-direction: column; }
-.voice-plan-drawer::backdrop { background: #19294455; }
 .task-rename-dialog {
   background: #fff;
   border: 1px solid var(--voice-border);
@@ -1038,16 +1005,7 @@ onBeforeUnmount(() => {
 .task-rename-dialog h2 { font-size: 20px; margin: 0 0 4px; }
 .task-rename-dialog p { margin: 0; }
 .task-rename-actions { display: flex; gap: 8px; justify-content: flex-end; margin-top: 4px; }
-:global(body:has(.voice-plan-drawer[open])) { overflow: hidden; }
 @keyframes plan-drawer-slide { from { transform: translateX(100%); } }
-.plan-drawer-header {
-  align-items: flex-start;
-  display: flex;
-  gap: 12px;
-  justify-content: space-between;
-  padding: 22px var(--drawer-padding);
-}
-.voice-plan-drawer { --drawer-padding: clamp(14px, 2vw, 26px); }
 .plan-drawer-header > div { min-width: 0; overflow-wrap: anywhere; }
 .plan-drawer-header h2 { font-size: 23px; margin: 0; }
 .plan-drawer-header p { color: var(--voice-muted); font-size: 13px; margin: 6px 0 0; }
@@ -1154,25 +1112,7 @@ onBeforeUnmount(() => {
   gap: 10px;
   justify-content: space-between;
 }
-.task-toolbar { justify-content: flex-end; max-width: 100%; }
-.voice-page .task-toolbar select { width: auto; }
-.task-search {
-  align-items: center;
-  background: #fff;
-  border: 1px solid #cfdbe9;
-  border-radius: 8px;
-  color: var(--voice-muted);
-  display: flex;
-  width: 320px;
-  max-width: 100%;
-  gap: 8px;
-  min-width: 0;
-  padding-left: 10px;
-}
-.task-search svg { flex-shrink: 0; }
-.task-search input { border: 0; min-height: 38px; width: 100%; }
-.voice-page .task-search input:focus-visible { outline: none; }
-.task-search:has(input:focus-visible) { border-color: #68717d; }
+.voice-heading .taf-header-toolbar select { width: auto; }
 .empty { background: #f5f8fc; border-radius: 10px; color: var(--voice-muted); font-size: 14px; padding: 30px 14px; text-align: center; }
 .task-list { display: grid; gap: 16px; grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .task-card {
@@ -1193,12 +1133,6 @@ onBeforeUnmount(() => {
 .task-title { flex: 1 1 160px; min-width: 0; overflow-wrap: anywhere; }
 .task-title h3 { font-size: 18px; margin: 0; }
 .task-title p { color: var(--voice-muted); font-size: 13px; margin: 4px 0 0; }
-.task-status { align-items: center; background: #eef2fa; border-radius: 999px; color: #465775; display: inline-flex; flex-shrink: 0; font-size: 12px; font-weight: 700; gap: 6px; padding: 5px 9px; }
-.task-status.queued { background: #e3f4fc; color: #075987; }
-.task-status.running { background: #eaf2ff; color: #164eae; }
-.task-status.completed { background: #e5f6ed; color: #146344; }
-.task-status.paused { background: #fff4da; color: #805500; }
-.task-status.failed { background: #ffedf0; color: #a61f38; }
 .voice-generation-progress, .task-waiting {
   background: var(--voice-inset);
   border-radius: 10px;

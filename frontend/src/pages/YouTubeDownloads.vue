@@ -1,13 +1,20 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from 'vue'
-import { Download, FolderOpen, RefreshCw } from 'lucide-vue-next'
+import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue'
+import { Download, FolderOpen, Plus, RefreshCw, X } from 'lucide-vue-next'
+import SearchField from '../components/common/SearchField.vue'
 import {
   changeDownload, createDownloads, getDownloadTools, listDownloads, openDownloadFolder,
   type DownloadStage, type DownloadStatus, type DownloadTask, type DownloadTools, type Quality,
 } from '../api/youtubeDownloads'
+import { showToast } from '../services/feedback'
+import { isDrawerBackdropClick } from '../utils/dialog'
 import { formatDateTime, formatDuration } from '../utils/time'
 
 const tasks = ref<DownloadTask[]>([])
+const query = ref('')
+const statusFilter = ref<DownloadStatus | ''>('')
+const downloadDrawer = ref<HTMLDialogElement>()
+const recordsHeading = ref<HTMLHeadingElement>()
 const urlText = ref('')
 const urls = computed(() => urlText.value.split(/\r?\n/).map(line => line.trim()).filter(Boolean))
 const maxBatchSize = 100
@@ -15,7 +22,6 @@ const quality = ref<Quality>(1080)
 const submitting = ref(false)
 const busyTask = ref('')
 const submitError = ref('')
-const submitNotice = ref('')
 const taskError = ref<{ id: string; message: string }>()
 const listError = ref('')
 const loading = ref(true)
@@ -37,6 +43,32 @@ const statuses: Record<DownloadStatus, string> = {
 const stages: Record<DownloadStage, string> = {
   preparing: '正在读取视频信息', downloading: '正在下载音视频轨道',
   merging: '正在合并音视频', verifying: '正在验证视频文件',
+}
+const matchingTasks = computed(() => {
+  const search = query.value.trim()
+  const term = search.toLocaleLowerCase()
+  const link = URL.canParse(search) ? new URL(search) : null
+  const videoId = link && /(^|\.)(youtube\.com|youtu\.be)$/.test(link.hostname)
+    ? link.searchParams.get('v') || link.pathname.split('/').filter(Boolean).pop()
+    : null
+  return tasks.value.filter(task =>
+    (!statusFilter.value || task.status === statusFilter.value)
+    && (!term || task.title?.toLocaleLowerCase().includes(term)
+      || task.video_id.toLocaleLowerCase().includes(term) || task.video_id === videoId))
+})
+
+function openDownloadDrawer() {
+  downloadDrawer.value?.showModal()
+  if (!toolsReady.value && !checkingTools.value) void checkTools()
+}
+
+function closeDownloadDrawer() {
+  if (!submitting.value) downloadDrawer.value?.close()
+}
+
+function clearFilters() {
+  query.value = ''
+  statusFilter.value = ''
 }
 
 function message(error: unknown) {
@@ -88,13 +120,18 @@ async function submit() {
   if (!canSubmit.value) return
   submitting.value = true
   submitError.value = ''
-  submitNotice.value = ''
   try {
     const created = await createDownloads(urls.value, quality.value)
+    if (!active) return
     tasks.value = [...created, ...tasks.value]
     urlText.value = ''
-    submitNotice.value = `已添加 ${created.length} 条下载任务`
-    await refreshTasks()
+    downloadDrawer.value?.close()
+    clearFilters()
+    void refreshTasks()
+    showToast({ title: `已添加 ${created.length} 条下载任务`, tone: 'success' })
+    await nextTick()
+    recordsHeading.value?.focus({ preventScroll: true })
+    window.scrollTo({ top: 0 })
   } catch (error) {
     submitError.value = message(error)
   } finally {
@@ -129,58 +166,82 @@ onUnmounted(() => {
 
 <template>
   <section class="download-page">
-    <header class="taf-page-heading taf-view-heading">
-      <h1>YouTube 下载</h1>
-    </header>
+    <h1 class="taf-visually-hidden">YouTube 下载</h1>
 
-    <form class="taf-card download-form" @submit.prevent="submit">
-      <div class="input-heading">
-        <label for="download-links">视频链接</label>
-        <span class="link-count" :class="{ error: urls.length > maxBatchSize }">{{ urls.length }} / {{ maxBatchSize }} 条</span>
-      </div>
-      <textarea id="download-links" v-model="urlText" rows="3" :disabled="submitting"
-        :aria-invalid="!!submitError || urls.length > maxBatchSize"
-        :aria-describedby="submitError ? 'download-link-help submit-error' : 'download-link-help'"
-        placeholder="https://www.youtube.com/watch?v=…" required @input="submitError = ''; submitNotice = ''" />
-      <div class="download-form-footer">
-        <p id="download-link-help" class="field-help" :class="{ error: urls.length > maxBatchSize }">
-          {{ urls.length > maxBatchSize ? `单次最多提交 ${maxBatchSize} 条链接` : '每行粘贴一个视频链接，多条链接将依次下载。' }}
-        </p>
-        <div class="form-actions">
-          <label class="quality-field" for="download-quality">画质上限
+    <dialog ref="downloadDrawer" class="taf-drawer download-drawer" aria-labelledby="download-drawer-title"
+      @cancel.prevent="closeDownloadDrawer" @click.self="isDrawerBackdropClick($event) && closeDownloadDrawer()">
+      <header class="taf-drawer-header">
+        <h2 id="download-drawer-title">输入视频链接</h2>
+        <button class="download-button icon-button" type="button" aria-label="关闭下载抽屉" :disabled="submitting" @click="closeDownloadDrawer">
+          <X :size="18" aria-hidden="true" />
+        </button>
+      </header>
+      <form class="download-form" @submit.prevent="submit">
+        <div class="taf-drawer-body download-form-body">
+          <div class="input-heading">
+            <label for="download-links">视频链接</label>
+            <span class="link-count" :class="{ error: urls.length > maxBatchSize }">{{ urls.length }} / {{ maxBatchSize }} 条</span>
+          </div>
+          <textarea id="download-links" v-model="urlText" rows="7" :disabled="submitting"
+            :aria-invalid="!!submitError || urls.length > maxBatchSize"
+            :aria-describedby="submitError ? 'download-link-help submit-error' : 'download-link-help'"
+            placeholder="https://www.youtube.com/watch?v=…" autofocus required @input="submitError = ''" />
+          <p id="download-link-help" class="field-help" :class="{ error: urls.length > maxBatchSize }">
+            {{ urls.length > maxBatchSize ? `单次最多提交 ${maxBatchSize} 条链接` : '每行粘贴一个视频链接，多条链接将依次下载。' }}
+          </p>
+          <label class="quality-field">画质上限
             <select id="download-quality" v-model.number="quality" :disabled="submitting">
               <option :value="1080">1080p</option>
               <option :value="720">720p</option>
               <option :value="480">480p</option>
             </select>
           </label>
+          <p v-if="checkingTools" class="field-help" role="status">正在检测下载工具…</p>
+          <p v-else-if="!toolsReady" class="tool-notice" role="status">
+            {{ toolError || tools?.error || '下载工具尚未就绪' }}
+            <RouterLink to="/settings/download-tools">前往下载工具设置</RouterLink>
+          </p>
+          <p v-if="submitError" id="submit-error" class="form-message error" role="alert">{{ submitError }}</p>
+        </div>
+        <footer class="download-form-footer">
+          <button class="download-button" type="button" :disabled="submitting" @click="closeDownloadDrawer">取消</button>
           <button class="download-button primary" type="submit" :disabled="!canSubmit">
             <Download :size="16" aria-hidden="true" />
             {{ submitting ? '正在添加…' : urls.length > 1 ? '批量下载' : '开始下载' }}
           </button>
-        </div>
-      </div>
-      <p v-if="!checkingTools && !toolsReady" class="tool-notice" role="status">
-        {{ toolError || tools?.error || '下载工具尚未就绪' }}
-        <RouterLink to="/settings/download-tools">前往下载工具设置</RouterLink>
-      </p>
-      <p v-if="submitError" id="submit-error" class="form-message error" role="alert">{{ submitError }}</p>
-      <p v-if="submitNotice" class="form-message success" role="status">{{ submitNotice }}</p>
-    </form>
+        </footer>
+      </form>
+    </dialog>
 
     <section class="task-list" aria-labelledby="downloads-title">
-      <header class="task-heading">
-        <h2 id="downloads-title">下载记录</h2>
-        <button class="download-button" type="button" :disabled="loading || refreshing" @click="refreshManually">
-          <RefreshCw :size="15" aria-hidden="true" />
-          {{ refreshing ? '刷新中…' : '刷新' }}
-        </button>
+      <header class="taf-view-heading taf-compact-heading">
+        <h2 id="downloads-title" ref="recordsHeading" class="taf-record-heading" tabindex="-1">下载记录</h2>
+        <div class="taf-toolbar taf-header-toolbar">
+          <template v-if="tasks.length">
+            <SearchField v-model="query" label="搜索下载记录" placeholder="搜索视频标题、链接或 ID" />
+            <select v-model="statusFilter" aria-label="下载状态筛选">
+              <option value="">全部状态</option>
+              <option v-for="(label, status) in statuses" :key="status" :value="status">{{ label }}</option>
+            </select>
+          </template>
+          <button class="download-button" type="button" :disabled="loading || refreshing" @click="refreshManually">
+            <RefreshCw :size="15" aria-hidden="true" />
+            {{ refreshing ? '刷新中…' : '刷新' }}
+          </button>
+          <button class="download-button primary" type="button" aria-haspopup="dialog" :disabled="submitting" @click="openDownloadDrawer">
+            <Plus :size="16" aria-hidden="true" /> 输入视频链接
+          </button>
+        </div>
       </header>
       <p v-if="listError" class="taf-card list-message error" role="alert">{{ listError }}</p>
       <p v-else-if="loading" class="taf-card list-message" role="status">正在读取下载记录…</p>
       <p v-else-if="!tasks.length" class="taf-card list-message">暂无下载记录。</p>
 
-      <div v-if="tasks.length" class="taf-card table-scroll" tabindex="0" role="region" aria-labelledby="downloads-title">
+      <div v-if="tasks.length && !matchingTasks.length" class="taf-state">
+        <p role="status">没有匹配的下载记录。</p>
+        <button type="button" class="download-button" @click="clearFilters">清除筛选</button>
+      </div>
+      <div v-if="matchingTasks.length" class="taf-card table-scroll" tabindex="0" role="region" aria-labelledby="downloads-title">
         <table aria-labelledby="downloads-title">
           <thead>
             <tr>
@@ -194,14 +255,14 @@ onUnmounted(() => {
             </tr>
           </thead>
           <tbody>
-            <tr v-for="task in tasks" :key="task.id" :class="{ 'active-download': task.status === 'running' }">
+            <tr v-for="task in matchingTasks" :key="task.id" :class="{ 'active-download': task.status === 'running' }">
               <th scope="row" class="video">
                 <strong>{{ task.title || task.video_id }}</strong>
                 <small>最高 {{ task.quality }}p<span v-if="task.width && task.height"> · {{ task.width }} × {{ task.height }} · MP4</span></small>
                 <small v-if="task.output_path" class="output-path" :title="task.output_path">{{ task.output_path }}</small>
               </th>
               <td class="status">
-                <span class="status-label" :data-status="task.status">{{ statuses[task.status] }}</span>
+                <span class="taf-status" :data-status="task.status">{{ statuses[task.status] }}</span>
                 <small v-if="task.status === 'running' && task.stage">{{ stages[task.stage] }}</small>
                 <div v-if="task.status === 'running'" class="download-progress">
                   <progress :value="task.progress ?? undefined" max="100" aria-label="当前下载阶段进度" />
@@ -235,9 +296,14 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
-.download-page { display: grid; gap: 24px; min-width: 0; }
-.download-form { display: grid; min-width: 0; gap: 10px; padding: clamp(14px, 2vw, 22px); }
-.input-heading, .download-form-footer, .form-actions, .task-heading {
+.download-page { min-width: 0; }
+.download-drawer { --drawer-padding: clamp(14px, 3vw, 22px); }
+.download-drawer[open] { display: flex; flex-direction: column; animation: download-drawer-slide .18s ease-out; }
+@keyframes download-drawer-slide { from { transform: translateX(100%); } }
+@media (prefers-reduced-motion: reduce) { .download-drawer[open] { animation: none; } }
+.download-form { display: flex; flex: 1; flex-direction: column; min-height: 0; }
+.download-form-body { display: grid; align-content: start; gap: 10px; padding: 16px var(--drawer-padding); }
+.input-heading, .download-form-footer {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -259,8 +325,12 @@ onUnmounted(() => {
 }
 .download-form textarea:focus { border-color: var(--primary); background: var(--surface); }
 .download-form textarea[aria-invalid="true"] { border-color: #b4232c; }
-.download-form-footer { flex-wrap: wrap; row-gap: 10px; padding-top: 4px; }
-.form-actions { margin-inline-start: auto; }
+.download-form-footer {
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  padding: 14px var(--drawer-padding) max(14px, env(safe-area-inset-bottom));
+  border-top: 1px solid var(--line);
+}
 .quality-field { display: flex; align-items: center; gap: 8px; font-size: 13px; font-weight: 600; white-space: nowrap; }
 .quality-field select { width: 106px; min-height: 38px; }
 .download-page .download-button {
@@ -282,15 +352,16 @@ onUnmounted(() => {
 .download-page .primary { min-width: 118px; background: var(--primary); border-color: var(--primary); color: white; }
 .download-page .primary:hover:not(:disabled) { background: var(--primary-hover); border-color: var(--primary-hover); }
 .download-page .download-button:disabled { opacity: .55; cursor: not-allowed; }
+.download-page .icon-button { width: 38px; padding: 0; }
 .download-page .row-button { min-height: 32px; padding: 4px 9px; }
 .tool-notice, .form-message { padding: 8px 12px; border-radius: 8px; background: var(--surface-soft); }
 .tool-notice { background: var(--warning-soft); }
 .tool-notice a { margin-inline-start: 8px; text-decoration: underline; }
-.success { color: #176646; background: #edf8f2; }
 .form-message.error { background: #fff3f3; }
-.task-list { display: grid; gap: 12px; min-width: 0; }
-.task-heading h2, p { margin: 0; }
-.task-heading h2 { font-size: 19px; }
+.task-list { min-width: 0; }
+.task-list > :not(header) + :not(header) { margin-top: 12px; }
+.download-form p, .list-message { margin: 0; }
+.taf-header-toolbar select { width: auto; }
 .list-message { padding: 20px; color: var(--muted); }
 .table-scroll { overflow-x: auto; }
 table { width: 100%; min-width: 900px; border-collapse: collapse; font-size: 13px; }
@@ -302,23 +373,6 @@ tbody tr { border-top: 1px solid var(--line); }
 .video { width: 30%; min-width: 175px; max-width: 320px; overflow-wrap: anywhere; }
 .video strong { font-weight: 650; }
 .status { width: 17%; min-width: 125px; overflow-wrap: anywhere; }
-.status-label {
-  display: inline-block;
-  padding: 2px 8px;
-  border-radius: 12px;
-  background: #edf1f5;
-  color: #445366;
-  font-size: 12px;
-  font-weight: 650;
-  white-space: nowrap;
-}
-.status-label[data-status="running"] { background: #e5eeff; color: #184caa; }
-.status-label[data-status="completed"] { background: #e6f5ed; color: #176646; }
-.status-label[data-status="failed"] { background: #fdeaea; color: #a32424; }
-.status-label[data-status="cancelling"], .status-label[data-status="interrupted"] {
-  background: #fff1d9;
-  color: #79540b;
-}
 small { color: var(--muted); font-weight: 400; }
 .video small, .status > small { display: block; margin-top: 4px; }
 .output-path { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -326,10 +380,4 @@ small { color: var(--muted); font-weight: 400; }
 .download-progress { display: flex; align-items: center; gap: 6px; margin-top: 4px; }
 .download-progress progress { flex: 1; width: 0; min-width: 40px; height: 8px; accent-color: var(--primary); }
 .error { color: #a32424; }
-@media (max-width: 560px) {
-  .download-form-footer { display: grid; grid-template-columns: minmax(0, 1fr); }
-  .form-actions { display: grid; grid-template-columns: 1fr 1fr; align-items: end; margin: 0; }
-  .quality-field { display: grid; gap: 4px; }
-  .quality-field select { width: 100%; }
-}
 </style>

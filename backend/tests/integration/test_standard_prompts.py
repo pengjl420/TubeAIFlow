@@ -25,6 +25,7 @@ def test_v48_preserves_prompts_and_persists_library_changes(tmp_path, monkeypatc
         assert legacy.model_dump() == {
             "key": TRANSCRIPT_PROMPT_KEY, "title": "自定义分段", "content": "保留所有原文。",
             "updated_at": "previous", "category_id": "voice",
+            "position": 0,
         }
         original = [row.model_dump() for row in api.list_categories(session)["data"]]
         proposed = [original[1], {**original[0], "name": "口播"}, {"name": "发布"}]
@@ -65,4 +66,64 @@ def test_v48_preserves_prompts_and_persists_library_changes(tmp_path, monkeypatc
     database.create_db_and_tables()
     with Session(engine) as session:
         assert api.list_prompts(session)["data"] == []
+    engine.dispose()
+
+
+def test_prompt_order_preserves_legacy_order_and_other_category_slots(tmp_path, monkeypatch):
+    engine = create_engine(f"sqlite:///{tmp_path / 'app.db'}")
+    monkeypatch.setattr(database, "engine", engine)
+    database._apply_migrations(target_version=59)
+    with engine.begin() as connection:
+        connection.exec_driver_sql(
+            "INSERT INTO standard_prompts (key, title, content, updated_at, category_id) VALUES (?, ?, ?, ?, ?)",
+            [("b", "分镜", "内容", "previous", "storyboard"), ("a", "配音", "内容", "previous", "voice")],
+        )
+    database.create_db_and_tables()
+
+    with Session(engine) as session:
+        rows = api.list_prompts(session)["data"]
+        assert [row.key for row in rows] == ["a", "b", TRANSCRIPT_PROMPT_KEY]
+        transcript_updated_at = rows[-1].updated_at
+        payload = api.PromptOrderUpdate(
+            category_id="voice", expected=["a", TRANSCRIPT_PROMPT_KEY], keys=[TRANSCRIPT_PROMPT_KEY, "a"],
+        )
+        api.update_prompt_order(payload, session)
+        with pytest.raises(HTTPException) as stale:
+            api.update_prompt_order(payload, session)
+        assert stale.value.status_code == 409
+        session.rollback()
+        with pytest.raises(HTTPException) as invalid:
+            api.update_prompt_order(api.PromptOrderUpdate(
+                category_id="voice", expected=payload.keys, keys=["b", "a"],
+            ), session)
+        assert invalid.value.status_code == 400
+        session.rollback()
+        api.update_prompt("a", api.PromptUpdate(content="修改"), session)
+        new_key = api.create_prompt(api.PromptCreate(title="新提示词", content="内容"), session)["data"].key
+
+    engine.dispose()
+    database.create_db_and_tables()
+    with Session(engine) as session:
+        rows = api.list_prompts(session)["data"]
+        assert [row.key for row in rows] == [TRANSCRIPT_PROMPT_KEY, "b", "a", new_key]
+        assert rows[0].updated_at == transcript_updated_at
+    engine.dispose()
+
+
+def test_all_prompts_order_cannot_be_changed(tmp_path, monkeypatch):
+    engine = create_engine(f"sqlite:///{tmp_path / 'app.db'}")
+    monkeypatch.setattr(database, "engine", engine)
+    database.create_db_and_tables()
+
+    with Session(engine) as session:
+        storyboard = api.create_prompt(
+            api.PromptCreate(title="分镜提示词", content="内容", category_id="storyboard"), session,
+        )["data"].key
+        original = [TRANSCRIPT_PROMPT_KEY, storyboard]
+        with pytest.raises(HTTPException) as rejected:
+            api.update_prompt_order(api.PromptOrderUpdate(
+                category_id=None, expected=original, keys=original[::-1],
+            ), session)
+        assert rejected.value.status_code == 400
+        assert [row.key for row in api.list_prompts(session)["data"]] == original
     engine.dispose()

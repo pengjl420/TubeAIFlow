@@ -209,10 +209,15 @@ onBeforeUnmount(() => { if (cleanupTimer) clearInterval(cleanupTimer) })
 
 <template>
   <section class="settings-page settings-design-page">
-    <div v-if="loading" class="settings-loading"><RefreshCw class="spin" :size="22" /> 正在加载系统设置...</div>
+    <div v-if="loading" class="taf-state" role="status"><RefreshCw class="spin" :size="18" aria-hidden="true" />正在加载系统设置…</div>
     <template v-else-if="settings">
-      <p v-if="detecting" role="status">正在检测本地环境，配置可继续编辑…</p>
-      <p v-if="detectionError" role="alert">{{ detectionError }} <button @click="refreshEnvironment">重试检测</button></p>
+      <div v-if="detecting" class="taf-state" role="status">
+        <RefreshCw class="spin" :size="18" aria-hidden="true" />正在检测本地环境…
+      </div>
+      <div v-if="detectionError" class="taf-state">
+        <p role="alert">{{ detectionError }}</p>
+        <button type="button" @click="refreshEnvironment">重试检测</button>
+      </div>
       <Teleport to="#settings-header-actions">
         <template v-if="section === 'diagnostics'">
           <button class="secondary-button" type="button" :disabled="saving || detecting" @click="refreshEnvironment"><RefreshCw />重新检测</button>

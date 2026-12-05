@@ -1,6 +1,6 @@
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
-from sqlmodel import Session, select
+from sqlmodel import Session, func, select
 
 from app.database import get_session
 from app.infrastructure.output_names import new_record_id
@@ -19,6 +19,12 @@ class PromptUpdate(BaseModel):
 
 class PromptCreate(PromptUpdate):
     title: str = Field(min_length=1, max_length=80)
+
+
+class PromptOrderUpdate(BaseModel):
+    category_id: str | None = None
+    expected: list[str]
+    keys: list[str]
 
 
 class CategoryInput(BaseModel):
@@ -95,14 +101,43 @@ def _apply_prompt_fields(prompt: StandardPrompt, payload: PromptUpdate, session:
 
 @router.get("")
 def list_prompts(session: Session = Depends(get_session)) -> dict:
-    prompts = session.exec(select(StandardPrompt).order_by(StandardPrompt.key)).all()
+    prompts = session.exec(select(StandardPrompt).order_by(StandardPrompt.position, StandardPrompt.key)).all()
     return {"success": True, "data": prompts}
+
+
+@router.put("/order")
+def update_prompt_order(payload: PromptOrderUpdate, session: Session = Depends(get_session)) -> dict:
+    if payload.category_id is None:
+        raise HTTPException(status_code=400, detail="请进入具体分类后调整提示词顺序")
+    session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+    all_prompts = session.exec(
+        select(StandardPrompt).order_by(StandardPrompt.position, StandardPrompt.key)
+    ).all()
+    current = [prompt for prompt in all_prompts if prompt.category_id == payload.category_id]
+    prompts = {prompt.key: prompt for prompt in current}
+    if list(prompts) != payload.expected:
+        raise HTTPException(status_code=409, detail="提示词列表已在其他窗口更新，请刷新页面后重试")
+    if len(payload.keys) != len(prompts) or set(payload.keys) != prompts.keys():
+        raise HTTPException(status_code=400, detail="提示词排序无效")
+
+    positions = [prompt.position for prompt in current]
+    for key, position in zip(payload.keys, positions):
+        prompts[key].position = position
+    saved_positions = [{"key": prompt.key, "position": prompt.position} for prompt in all_prompts]
+    session.commit()
+    return {"success": True, "data": saved_positions}
 
 
 @router.post("", status_code=201)
 def create_prompt(payload: PromptCreate, session: Session = Depends(get_session)) -> dict:
     session.connection().exec_driver_sql("BEGIN IMMEDIATE")
-    prompt = StandardPrompt(key=new_record_id(session, StandardPrompt), title=payload.title, content=payload.content)
+    last_position = session.exec(select(func.max(StandardPrompt.position))).one()
+    prompt = StandardPrompt(
+        key=new_record_id(session, StandardPrompt),
+        title=payload.title,
+        content=payload.content,
+        position=0 if last_position is None else last_position + 1,
+    )
     _apply_prompt_fields(prompt, payload, session)
     session.add(prompt)
     session.commit()

@@ -12,7 +12,6 @@ import {
   Play,
   Plus,
   RefreshCw,
-  Search,
   Trash2,
   Upload,
   X,
@@ -30,6 +29,7 @@ import {
   type VoiceTtsEngine,
 } from '../../api/voices'
 import AudioPlayer from '../../components/common/AudioPlayer.vue'
+import SearchField from '../../components/common/SearchField.vue'
 import { confirmAction, feedbackState, showToast, usePageFeedback } from '../../services/feedback'
 import { formatDuration } from '../../utils/time'
 import { DEFAULT_ENGINE_BY_LANGUAGE, TTS_ENGINE_LABELS } from '../../utils/tts'
@@ -61,13 +61,14 @@ const error = ref('')
 const message = ref('')
 usePageFeedback(error, message, { errorTitle: '音色操作失败', messageTitle: '音色状态' })
 const search = ref('')
-const searchInput = ref<HTMLInputElement | null>(null)
+const searchInput = ref<InstanceType<typeof SearchField> | null>(null)
 const engineFilter = ref('')
 const languageFilter = ref<VoiceLanguage | ''>('')
 const quickFilter = ref<'all' | 'missing' | 'ready' | 'recent'>('all')
 const page = ref(1)
 const pageSize = ref(10)
 const hasFilters = computed(() => Boolean(search.value.trim() || engineFilter.value || languageFilter.value || quickFilter.value !== 'all'))
+watch(search, () => { page.value = 1 })
 const openActionsId = ref('')
 const activePreviewId = ref('')
 const activePreview = computed(() => voices.value.find(voice => voice.id === activePreviewId.value))
@@ -404,13 +405,6 @@ function runRowAction(voice: VoiceProfile, event: MouseEvent, action: 'duplicate
   else void remove(voice)
 }
 
-function clearSearch() {
-  if (!search.value) return
-  search.value = ''
-  page.value = 1
-  searchInput.value?.focus()
-}
-
 async function remove(voice: VoiceProfile) {
   if (saving.value) return
   const confirmed = await confirmAction({
@@ -457,11 +451,22 @@ onBeforeUnmount(() => {
 
 <template>
   <section class="voice-center" :class="{ 'has-player': activePreview }">
-    <header class="voice-page-header taf-view-heading">
-      <div>
-        <h1>音色中心</h1>
-      </div>
-      <div class="voice-header-actions">
+    <h1 class="taf-visually-hidden">音色中心</h1>
+    <header class="taf-view-heading taf-compact-heading">
+      <h2 class="taf-record-heading">音色列表</h2>
+      <div class="voice-toolbar taf-toolbar taf-header-toolbar">
+        <template v-if="voices.length">
+          <SearchField ref="searchInput" v-model="search"
+            label="搜索音色" placeholder="搜索音色名称、文件或引擎" />
+          <div class="voice-filters">
+            <select v-model="engineFilter" :class="{ 'is-filtered': engineFilter }" aria-label="配音引擎筛选" @change="page = 1"><option value="">全部引擎</option><option value="index_tts">IndexTTS</option><option value="moss_tts">MOSS-TTS</option><option value="cosyvoice">CosyVoice</option><option value="qwen3_tts">Qwen3-TTS（兼容）</option></select>
+            <select v-model="languageFilter" :class="{ 'is-filtered': languageFilter }" aria-label="语言筛选" @change="page = 1"><option value="">全部语言</option><option value="zh-CN">中文</option><option value="en-US">英文</option><option value="yue-HK">粤语</option></select>
+          </div>
+          <div class="voice-toolbar-actions">
+            <button v-if="hasFilters" class="clear-filters" type="button" @click="resetFilters">重置</button>
+            <button class="voice-refresh" aria-label="刷新音色" type="button" :disabled="loading || saving" @click="load()"><RefreshCw :size="16" :class="{ spin: loading }" /> 刷新</button>
+          </div>
+        </template>
         <button class="voice-primary" type="button" @click="openCreate"><Plus :size="17" /> 新建音色</button>
       </div>
     </header>
@@ -474,22 +479,6 @@ onBeforeUnmount(() => {
         <button v-for="filter in quickFilters" :key="filter.id" type="button" :aria-pressed="quickFilter === filter.id" @click="selectQuickFilter(filter.id)">
           {{ filter.label }} <span>{{ filter.count }}</span>
         </button>
-      </div>
-
-      <div v-if="voices.length" class="voice-toolbar" role="group" aria-label="搜索和筛选音色">
-        <div class="voice-search" role="search">
-          <Search :size="17" aria-hidden="true" />
-          <input ref="searchInput" v-model="search" type="search" aria-label="搜索音色" placeholder="搜索音色名称、文件或引擎" @input="page = 1" @keydown.esc="!$event.isComposing && clearSearch()" />
-          <button v-if="search" class="search-clear" type="button" aria-label="清空搜索" title="清空搜索" @click="clearSearch"><X :size="16" /></button>
-        </div>
-        <div class="voice-filters">
-          <select v-model="engineFilter" :class="{ 'is-filtered': engineFilter }" aria-label="配音引擎筛选" @change="page = 1"><option value="">全部引擎</option><option value="index_tts">IndexTTS</option><option value="moss_tts">MOSS-TTS</option><option value="cosyvoice">CosyVoice</option><option value="qwen3_tts">Qwen3-TTS（兼容）</option></select>
-          <select v-model="languageFilter" :class="{ 'is-filtered': languageFilter }" aria-label="语言筛选" @change="page = 1"><option value="">全部语言</option><option value="zh-CN">中文</option><option value="en-US">英文</option><option value="yue-HK">粤语</option></select>
-        </div>
-        <div class="voice-toolbar-actions">
-          <button v-if="hasFilters" class="clear-filters" type="button" @click="resetFilters">重置</button>
-          <button class="voice-refresh" aria-label="刷新音色" type="button" :disabled="loading || saving" @click="load()"><RefreshCw :size="16" :class="{ spin: loading }" /> 刷新</button>
-        </div>
       </div>
 
       <div v-if="pagedVoices.length" class="voice-table-head">
@@ -543,7 +532,7 @@ onBeforeUnmount(() => {
     <Transition name="drawer">
       <div v-if="drawerOpen" class="voice-overlay" @mousedown.self.prevent @click.self="requestClose">
         <aside class="voice-drawer" role="dialog" aria-modal="true" aria-labelledby="voice-drawer-heading" :inert="saving" @keydown="handleDrawerKeydown">
-          <header><div><h2 id="voice-drawer-heading" ref="drawerHeading" tabindex="-1">{{ drawerTitle }}</h2></div><button type="button" aria-label="关闭音色编辑" @click="requestClose"><X :size="18" /></button></header>
+          <header class="taf-drawer-header"><div><h2 id="voice-drawer-heading" ref="drawerHeading" tabindex="-1">{{ drawerTitle }}</h2></div><button type="button" aria-label="关闭音色编辑" @click="requestClose"><X :size="18" /></button></header>
           <div class="drawer-content">
             <section class="drawer-section">
               <h2>基本信息</h2>
@@ -623,22 +612,12 @@ onBeforeUnmount(() => {
   container-type: inline-size;
   min-width: 0;
 }
-.voice-page-header, .voice-toolbar, .voice-filters, .voice-toolbar-actions, .voice-pagination, .drawer-actions {
+.voice-filters, .voice-toolbar-actions, .voice-pagination, .drawer-actions {
   align-items: center;
   display: flex;
   flex-wrap: wrap;
   gap: 10px;
 }
-.voice-center .voice-page-header {
-  background: transparent;
-  border: 0;
-  justify-content: space-between;
-  margin: 0;
-  min-height: 94px;
-  padding: 18px 0;
-}
-.voice-center .voice-page-header > div:first-child { flex: 1 1 auto; }
-.voice-page-header h1 { margin: 0; }
 .voice-primary, .drawer-actions .save {
   align-items: center;
   background: var(--primary);
@@ -682,50 +661,6 @@ onBeforeUnmount(() => {
   padding: 2px 7px;
 }
 .voice-quick-filters button[aria-pressed="true"] span { background: var(--primary-soft); }
-.voice-toolbar { padding: 12px 18px; }
-.voice-search {
-  align-items: center;
-  background: var(--surface-soft);
-  border: 1px solid var(--line-strong);
-  border-radius: 9px;
-  color: var(--ink-soft);
-  display: flex;
-  flex: 1 1 265px;
-  gap: 8px;
-  max-width: 360px;
-  min-height: 40px;
-  min-width: 0;
-  padding-inline: 11px 5px;
-}
-.voice-search > svg { flex: none; }
-.voice-search input {
-  background: transparent;
-  border: 0;
-  flex: 1;
-  min-height: 36px;
-  min-width: 0;
-  padding: 0;
-}
-.voice-search input:focus { box-shadow: none; outline: none; }
-.voice-search input::-webkit-search-cancel-button { display: none; }
-.voice-search:focus-within {
-  background: var(--surface);
-  border-color: var(--primary);
-  box-shadow: 0 0 0 2px var(--primary-soft);
-}
-.search-clear {
-  background: transparent;
-  border-radius: 6px;
-  color: var(--ink-soft);
-  display: grid;
-  flex: none;
-  height: 28px;
-  min-height: 28px;
-  padding: 0;
-  place-items: center;
-  width: 28px;
-}
-.search-clear:hover { background: var(--primary-soft); color: var(--primary); }
 .voice-filters { gap: 6px; min-width: 0; }
 .voice-toolbar select { border-radius: 8px; min-height: 40px; min-width: 0; }
 .voice-toolbar select.is-filtered {
@@ -734,7 +669,7 @@ onBeforeUnmount(() => {
   color: #164580;
   font-weight: 650;
 }
-.voice-toolbar-actions { gap: 6px; margin-inline-start: auto; }
+.voice-toolbar-actions { gap: 6px; }
 .clear-filters, .voice-refresh, .icon-button, .voice-row-actions button,
 .reference-card button:not(.audio-player-toggle), .reference-card a, .voice-pagination button,
 .drawer-actions button, .voice-drawer > header button {
@@ -897,7 +832,7 @@ onBeforeUnmount(() => {
 .voice-pagination > span { margin-right: auto; }
 .voice-pagination > div { align-items: center; display: flex; gap: 6px; }
 .voice-overlay {
-  background: rgb(28 43 75 / 27%);
+  background: #19294455;
   inset: 0 auto 0 0;
   position: fixed;
   width: 100vw;
@@ -908,12 +843,12 @@ onBeforeUnmount(() => {
 .voice-drawer {
   background: #fff;
   border-left: 1px solid #dfe5ef;
-  box-shadow: -10px 0 30px rgb(26 42 70 / 12%);
+  box-shadow: -12px 0 40px #19253724;
   display: flex;
   flex-direction: column;
   inset: 0 0 0 auto;
   position: absolute;
-  width: min(506px, calc(100% - 12px));
+  width: min(520px, 100%);
 }
 .voice-drawer > header {
   align-items: center;
@@ -991,7 +926,6 @@ onBeforeUnmount(() => {
   .voice-usage-label { color: var(--ink-soft); display: block; }
 }
 @container (max-width: 720px) {
-  .voice-search { flex-basis: 100%; max-width: none; }
   .voice-filters { flex: 1 1 290px; }
   .voice-toolbar select { flex: 1 1 auto; }
 }

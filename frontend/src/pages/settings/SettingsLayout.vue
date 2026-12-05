@@ -19,8 +19,8 @@ const activeSection = computed(() => {
 
 <template>
   <section class="settings-center settings-design-shell">
-    <header class="settings-title taf-view-heading">
-      <h1>系统设置</h1>
+    <h1 class="taf-visually-hidden">系统设置</h1>
+    <header class="settings-title taf-view-heading taf-compact-heading">
       <div class="settings-section-heading">
         <h2 id="settings-section-title">{{ activeSection.label }}</h2>
         <p>{{ activeSection.description }}</p>

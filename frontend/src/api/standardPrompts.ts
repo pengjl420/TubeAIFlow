@@ -8,6 +8,7 @@ export interface StandardPrompt {
   content: string
   updated_at: string
   category_id: string | null
+  position: number
 }
 
 export type PromptFields = Pick<StandardPrompt, 'title' | 'content' | 'category_id'>
@@ -25,6 +26,12 @@ export interface CategoryFields {
 
 export async function listStandardPrompts() {
   return unwrap<StandardPrompt[]>(await apiClient.get('/standard-prompts'))
+}
+
+export async function updateStandardPromptOrder(categoryId: string, expected: string[], keys: string[]) {
+  return unwrap<Array<Pick<StandardPrompt, 'key' | 'position'>>>(
+    await apiClient.put('/standard-prompts/order', { category_id: categoryId, expected, keys }),
+  )
 }
 
 export async function createStandardPrompt(fields: PromptFields) {

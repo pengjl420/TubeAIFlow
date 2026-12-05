@@ -1,35 +1,25 @@
 <script setup lang="ts">
-import { computed } from 'vue'
 import { ChevronRight, FileSpreadsheet } from 'lucide-vue-next'
 import type { ShotBook } from '../../api/shotBooks'
 import { batchStatus } from '../../workflows/useShotMediaBatches'
 
-const props = defineProps<{ books: ShotBook[]; bookQuery: string; loading: boolean; hasError: boolean; refreshFailed: boolean }>()
-const matchingBooks = computed(() => {
-  const term = props.bookQuery.trim().toLowerCase()
-  return props.books.filter(item => [item.project_title, item.workbook_name, item.source_name]
-    .some(value => value.toLowerCase().includes(term)))
-})
+defineProps<{ books: ShotBook[]; hasBooks: boolean; loading: boolean; hasError: boolean; refreshFailed: boolean }>()
 </script>
 
 <template>
-  <section v-if="!loading && !hasError && !books.length" class="panel empty-library">
+  <section v-if="!loading && !hasError && !hasBooks" class="panel empty-library">
     <FileSpreadsheet :size="32" />
     <h2>还没有分镜文档</h2>
     <p>导入 Excel 工作簿后，即可逐镜编辑提示词和生成素材。</p>
   </section>
 
-  <section v-if="books.length" class="panel book-library" aria-labelledby="book-library-title">
-    <div class="heading">
-      <h2 id="book-library-title" class="library-label">分镜文档列表</h2>
-      <small role="status">{{ bookQuery.trim() ? `匹配 ${matchingBooks.length} / ${books.length} 份文档` : `共 ${books.length} 份文档` }}</small>
-    </div>
+  <section v-if="hasBooks" class="panel book-library" aria-labelledby="book-library-title">
     <p v-if="refreshFailed" class="refresh-notice" role="status">生成状态暂时无法更新，正在自动重试。</p>
-    <div v-if="matchingBooks.length" class="book-columns" aria-hidden="true">
+    <div v-if="books.length" class="book-columns" aria-hidden="true">
       <span>文档名称</span><span>字幕来源</span><span>画幅</span><span>生成状态</span><span>操作</span>
     </div>
-    <ul v-if="matchingBooks.length" class="book-list">
-      <li v-for="item in matchingBooks" :key="item.id">
+    <ul v-if="books.length" class="book-list">
+      <li v-for="item in books" :key="item.id">
         <RouterLink class="book-row" :to="{ path: '/shot-books', query: { book: item.id } }">
           <span class="book-name">
             <span class="book-icon"><FileSpreadsheet :size="20" aria-hidden="true" /></span>
@@ -55,10 +45,8 @@ const matchingBooks = computed(() => {
 
 <style scoped>
 small { color: var(--ink-soft); }
-.heading { display: flex; justify-content: flex-end; padding: 10px 18px; }
 .panel { min-width: 0; background: var(--surface); border: 1px solid var(--line); border-radius: 12px; }
 .book-library { container-type: inline-size; }
-.library-label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
 .empty { padding: 10px 18px; color: var(--ink-soft); }
 a:focus-visible { outline: 2px solid var(--primary); outline-offset: -2px; }
 .book-list { list-style: none; padding: 0; margin: 0; }

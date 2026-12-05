@@ -19,6 +19,11 @@ const navigation = [
     { to: '/settings/general', label: '系统设置', icon: Settings2 },
   ] },
 ]
+
+function isCurrentSection(path: string) {
+  if (path === '/settings/general') return isSettings.value
+  return route.path === path
+}
 </script>
 
 <template>
@@ -32,9 +37,14 @@ const navigation = [
       <nav class="side-nav taf-side-nav" aria-label="主导航">
         <section v-for="group in navigation" :key="group.label" class="nav-group">
           <span class="nav-group-label">{{ group.label }}</span>
-          <RouterLink v-for="item in group.items" :key="item.to" :to="item.to" active-class="is-active" :class="{ 'is-active': (item.to === '/settings/general' && isSettings) || (item.to === '/shot-books' && route.path.startsWith('/shot-books/')) }" :title="item.label" :aria-label="item.label">
-            <component :is="item.icon" :size="20" :stroke-width="1.9" />
-            <span class="nav-label">{{ item.label }}</span>
+          <RouterLink v-for="item in group.items" :key="item.to" :to="item.to"
+            v-slot="{ href, navigate, isExactActive }" custom>
+            <a :href="href" :class="{ 'is-active': isCurrentSection(item.to) }"
+              :aria-current="isExactActive ? 'page' : isCurrentSection(item.to) ? 'location' : undefined"
+              :aria-label="item.label" @click="navigate">
+              <component :is="item.icon" :size="20" :stroke-width="1.9" aria-hidden="true" />
+              <span class="nav-label">{{ item.label }}</span>
+            </a>
           </RouterLink>
         </section>
       </nav>

@@ -1,5 +1,13 @@
 import { API_BASE_URL, apiClient, unwrap } from './client'
 
+export interface ProductionAssociation {
+  id: string
+  title: string
+  book_id: string | null
+  batch_id: string | null
+  published: boolean
+}
+
 export interface ShotBook {
   id: string
   workbook_name: string
@@ -45,7 +53,7 @@ export interface Reference extends BookAsset { usage_note: string; required: boo
 export interface AssetWithDependencies extends BookAsset { required_by: string[] }
 
 export interface BookDetails { book: ShotBook; shots: Shot[]; issues: Issue[]; voice_title?: string | null }
-export interface ShotBookVoiceTask { id: string; title: string }
+export interface ShotBookVoiceTask { id: string; title: string; production?: ProductionAssociation }
 export interface ShotDetails { shot: Shot; cues: Cue[]; references: Reference[] }
 export interface ImportPreview {
   book: ShotBook
@@ -150,7 +158,11 @@ export interface MediaBatchDetails extends MediaBatch {
   items: { shot_id: string; image: BatchStage | null; video: BatchStage | null }[]
   has_recoverable_jobs: boolean
 }
-export const createMediaBatch = async (book: string, input: ShotImageRequest & { shot_ids?: string[]; use_linked_narration?: boolean }) =>
+export const getBookProduction = async (book: string) =>
+  unwrap<ProductionAssociation | null>(await apiClient.get(`${bookPath(book)}/production-link`))
+export const createMediaBatch = async (book: string, input: ShotImageRequest & {
+  shot_ids?: string[], use_linked_narration?: boolean, link_production?: boolean
+}) =>
   unwrap<MediaBatch>(await apiClient.post(mediaBatches(book), input, { timeout: 120000 }))
 export const listMediaBatches = async (book: string) =>
   unwrap<MediaBatch[]>(await apiClient.get(mediaBatches(book)))

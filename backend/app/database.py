@@ -10,9 +10,10 @@ from sqlmodel import Session, SQLModel, create_engine
 
 import app.models  # noqa: F401
 from app.config import DATABASE_PATH
+from app.infrastructure.video_production_triggers import install_video_production_triggers
 
 
-LATEST_SCHEMA_VERSION = 60
+LATEST_SCHEMA_VERSION = 61
 
 
 DATABASE_PATH.parent.mkdir(parents=True, exist_ok=True)
@@ -798,6 +799,7 @@ def _apply_migrations(*, target_version: int = LATEST_SCHEMA_VERSION, backup: bo
         )
         UPDATE standard_prompts SET position = (SELECT position FROM ordered WHERE ordered.key = standard_prompts.key)""",
     ]
+    migrations[61] = []
     with engine.begin() as connection:
         # Explicit BEGIN keeps DDL and the version marker in the same transaction.
         connection.exec_driver_sql("BEGIN IMMEDIATE")
@@ -921,6 +923,9 @@ def _apply_migrations(*, target_version: int = LATEST_SCHEMA_VERSION, backup: bo
                 columns = {item["name"] for item in inspect(connection).get_columns("youtube_download_tasks")}
                 if "published_filename" not in columns:
                     connection.exec_driver_sql("ALTER TABLE youtube_download_tasks ADD COLUMN published_filename VARCHAR")
+            if version == 61:
+                SQLModel.metadata.tables["video_productions"].create(connection, checkfirst=True)
+                SQLModel.metadata.tables["video_production_events"].create(connection, checkfirst=True)
             connection.exec_driver_sql(
                 "INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)",
                 (version, utc_now_iso()),
@@ -928,6 +933,7 @@ def _apply_migrations(*, target_version: int = LATEST_SCHEMA_VERSION, backup: bo
 
         if target_version == LATEST_SCHEMA_VERSION:
             SQLModel.metadata.create_all(connection)
+            install_video_production_triggers(connection)
             _install_referential_integrity_triggers(connection)
             _validate_database(connection)
 

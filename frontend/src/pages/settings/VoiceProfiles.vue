@@ -453,7 +453,11 @@ onBeforeUnmount(() => {
   <section class="voice-center" :class="{ 'has-player': activePreview }">
     <h1 class="taf-visually-hidden">音色中心</h1>
     <header class="taf-view-heading taf-compact-heading">
-      <h2 class="taf-record-heading">音色列表</h2>
+      <div v-if="voices.length" class="voice-quick-filters" role="group" aria-label="快捷筛选">
+        <button v-for="filter in quickFilters" :key="filter.id" type="button" :aria-pressed="quickFilter === filter.id" @click="selectQuickFilter(filter.id)">
+          {{ filter.label }} <span>{{ filter.count }}</span>
+        </button>
+      </div>
       <div class="voice-toolbar taf-toolbar taf-header-toolbar">
         <template v-if="voices.length">
           <SearchField ref="searchInput" v-model="search"
@@ -475,12 +479,6 @@ onBeforeUnmount(() => {
       <p role="alert">{{ loadError }}</p><button type="button" :disabled="loading" @click="load">重新加载</button>
     </div>
     <div v-if="loading || voices.length || !loadError" class="voice-table-card">
-      <div v-if="voices.length" class="voice-quick-filters" role="group" aria-label="快捷筛选">
-        <button v-for="filter in quickFilters" :key="filter.id" type="button" :aria-pressed="quickFilter === filter.id" @click="selectQuickFilter(filter.id)">
-          {{ filter.label }} <span>{{ filter.count }}</span>
-        </button>
-      </div>
-
       <div v-if="pagedVoices.length" class="voice-table-head">
         <span>音色 / 原始文件</span><span>引擎 / 语言</span><span>参考文本</span><span>配音计划</span><span>试听</span><span>最近更新</span><span>操作</span>
       </div>
@@ -632,11 +630,10 @@ onBeforeUnmount(() => {
 }
 .voice-center.has-player { padding-bottom: 92px; }
 .voice-quick-filters {
-  border-bottom: 1px solid #e7ecf3;
   display: flex;
   flex-wrap: wrap;
-  gap: 0 24px;
-  padding-inline: 18px;
+  gap: 0 18px;
+  min-width: 0;
 }
 .voice-quick-filters button {
   align-items: center;
@@ -647,7 +644,7 @@ onBeforeUnmount(() => {
   color: #52637a;
   display: inline-flex;
   gap: 7px;
-  min-height: 50px;
+  min-height: 40px;
   padding: 0;
   white-space: nowrap;
 }
@@ -697,7 +694,7 @@ onBeforeUnmount(() => {
   grid-template-columns: minmax(0, 2.5fr) minmax(90px, 1.05fr) minmax(76px, 1fr) 72px minmax(88px, .85fr) 92px 88px;
   padding: 10px 18px;
 }
-.voice-table-head { background: #f7f9fc; border-top: 1px solid #edf0f5; color: var(--ink-soft); font-weight: 650; }
+.voice-table-head { background: #f7f9fc; border-radius: 11px 11px 0 0; color: var(--ink-soft); font-weight: 650; }
 .voice-table-row { border-top: 1px solid #edf0f5; }
 .voice-center .voice-table-row { font-size: 14px; min-height: 70px; }
 .voice-table-row:hover { background: #f7faff; }
@@ -930,8 +927,7 @@ onBeforeUnmount(() => {
   .voice-toolbar select { flex: 1 1 auto; }
 }
 @container (max-width: 550px) {
-  .voice-quick-filters { gap: 0 14px; padding-inline: 12px; }
-  .voice-quick-filters button { min-height: 40px; }
+  .voice-quick-filters { gap: 0 14px; }
   .voice-preview-bar { display: grid; gap: 6px; grid-template-columns: minmax(0, 1fr) 34px; }
   .voice-preview-bar :deep(.audio-player) { grid-column: 1 / -1; grid-row: 2; }
   .preview-close { grid-column: 2; grid-row: 1; }

@@ -19,6 +19,7 @@ from app.infrastructure.recycle_bin import move_existing_to_recycle_bin
 from app.models.narration import VoiceProfile
 from app.models.cloud_voice_batch import CloudVoiceBatch
 from app.models.video_plan import VideoPlan, VideoTranscriptSegment
+from app.models.video_production import VideoProduction, VideoProductionEvent
 from app.models.voice_generation import VoiceGenerationTask
 from app.services import cloud_gpu
 from app.services.narration import cloud_voice, forced_subtitles, tts_service, voice_profile_service
@@ -56,6 +57,7 @@ def enqueue(
     session: Session, *, voice_profile_id: str, text: str, output_filename: str,
     plan: VideoPlan | None = None,
     cloud_port: int | None = None,
+    track_production: bool = True,
 ) -> VoiceGenerationTask:
     content = text.strip()
     if not content:
@@ -92,6 +94,20 @@ def enqueue(
                 raise ValueError("云端配音需要逐字稿分段计划")
             task.cloud_config_json = cloud_voice.snapshot(session, task, plan, profile, cloud_port)
         session.add(task)
+        if track_production:
+            session.flush([task])
+            record = VideoProduction(
+                id=new_record_id(session, VideoProduction),
+                title=plan.title if plan else Path(task.output_filename).stem,
+                voice_task_id=task.id,
+                created_at=task.created_at,
+                updated_at=task.created_at,
+            )
+            session.add(record)
+            session.flush([record])
+            session.add(VideoProductionEvent(
+                production_id=record.id, stage="voice", action="queued", source="auto", note=task.id,
+            ))
         session.commit()
         session.refresh(task)
     with task_log_context(task.id):

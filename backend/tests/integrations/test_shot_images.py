@@ -33,6 +33,7 @@ from app.models.shot_book import (
 )
 from app.models.shot_image import ShotGenerationDefaults, ShotImageConnection, ShotImageJob, ShotMediaBatch
 from app.models.video_plan import VideoPlan
+from app.models.video_production import VideoProduction, VideoProductionEvent
 from app.models.voice_generation import VoiceGenerationTask
 from app.services import shot_image_queue as queue
 
@@ -41,7 +42,8 @@ from app.services import shot_image_queue as queue
 def setup(tmp_path, monkeypatch):
     engine = create_engine(f"sqlite:///{tmp_path / 'db.sqlite'}")
     for model in (VideoPlan, VoiceGenerationTask, ShotBook, BookShot, BookAsset, BookAssetImage, BookShotAsset, BookCue, BookShotCue, BookIssue,
-                  ShotImageConnection, ShotGenerationDefaults, ShotImageJob, ShotMediaBatch, CloudGPUInstance):
+                  ShotImageConnection, ShotGenerationDefaults, ShotImageJob, ShotMediaBatch, CloudGPUInstance,
+                  VideoProduction, VideoProductionEvent):
         model.__table__.create(engine)
     with Session(engine) as session:
         session.add(ShotBook(id="book", workbook_name="shots.xlsx", project_title="Example", schema_version="1",

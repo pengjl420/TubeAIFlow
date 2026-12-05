@@ -20,6 +20,7 @@ const router = createRouter({
   routes: [
     { path: '/', redirect: '/voice-generation' },
     { path: '/cloud-gpu', redirect: '/settings/cloud-gpu' },
+    { path: '/video-productions', component: () => import('./pages/VideoProductions.vue'), meta: { title: '制作管理' } },
     { path: '/voice-generation', component: VoiceGeneration, meta: { title: '配音生成' } },
     { path: '/shot-books', component: () => import('./pages/ShotBooks.vue'), meta: { title: '分镜管理' } },
     { path: '/shot-books/import', redirect: to => ({ path: '/shot-books', query: { ...to.query, import: '1' } }) },

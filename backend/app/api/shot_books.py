@@ -23,6 +23,7 @@ from app.models.shot_book import (
 )
 from app.models.shot_image import ACTIVE_ASSET_STATUSES, BATCH_RUNNING_STATUSES, ShotImageJob, ShotMediaBatch
 from app.models.video_plan import VideoPlan
+from app.models.video_production import VideoProduction
 from app.models.voice_generation import VoiceGenerationTask
 from app.services.shot_image_queue import cancel_remote, image_path, inspect_image
 from app.services.shot_media_delivery import merge_process_id
@@ -89,8 +90,13 @@ def _voice_tasks():
 
 @router.get("/voice-tasks")
 def list_voice_tasks(session: Session = Depends(get_session)):
-    rows = session.exec(_voice_tasks().order_by(VoiceGenerationTask.created_at.desc(), VoiceGenerationTask.id))
-    return {"success": True, "data": [{"id": task_id, "title": title} for task_id, title in rows]}
+    rows = session.exec(_voice_tasks().add_columns(VideoProduction).outerjoin(
+        VideoProduction, VideoProduction.voice_task_id == VoiceGenerationTask.id,
+    ).order_by(VoiceGenerationTask.created_at.desc(), VoiceGenerationTask.id))
+    return {"success": True, "data": [
+        {"id": task_id, "title": title, **({"production": production.association()} if production else {})}
+        for task_id, title, production in rows
+    ]}
 
 
 @router.post("/import")

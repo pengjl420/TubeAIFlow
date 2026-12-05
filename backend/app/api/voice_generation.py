@@ -41,6 +41,12 @@ def _get_task_or_404(session: Session, task_id: str) -> VoiceGenerationTask:
     return task
 
 
+@router.get("/tasks/{task_id}")
+def get_task(task_id: str, session: Session = Depends(get_session)) -> dict:
+    task = _get_task_or_404(session, task_id)
+    return {"success": True, "data": voice_generation_queue.serialize_task(session, task)}
+
+
 @router.patch("/tasks/{task_id}")
 def rename_task(task_id: str, payload: TaskRename, session: Session = Depends(get_session)) -> dict:
     session.connection().exec_driver_sql("BEGIN IMMEDIATE")

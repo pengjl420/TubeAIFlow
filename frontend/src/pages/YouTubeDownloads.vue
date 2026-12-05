@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { Download, FolderOpen, Plus, RefreshCw, X } from 'lucide-vue-next'
 import SearchField from '../components/common/SearchField.vue'
 import {
@@ -13,6 +13,8 @@ import { formatDateTime, formatDuration } from '../utils/time'
 const tasks = ref<DownloadTask[]>([])
 const query = ref('')
 const statusFilter = ref<DownloadStatus | ''>('')
+const page = ref(1)
+const pageSize = 10
 const downloadDrawer = ref<HTMLDialogElement>()
 const recordsHeading = ref<HTMLHeadingElement>()
 const urlText = ref('')
@@ -56,6 +58,14 @@ const matchingTasks = computed(() => {
     && (!term || task.title?.toLocaleLowerCase().includes(term)
       || task.video_id.toLocaleLowerCase().includes(term) || task.video_id === videoId))
 })
+const totalPages = computed(() => Math.max(1, Math.ceil(matchingTasks.value.length / pageSize)))
+const pagedTasks = computed(() => {
+  const start = (page.value - 1) * pageSize
+  return matchingTasks.value.slice(start, start + pageSize)
+})
+
+watch([query, statusFilter], () => { page.value = 1 })
+watch(totalPages, count => { page.value = Math.min(page.value, count) })
 
 function openDownloadDrawer() {
   downloadDrawer.value?.showModal()
@@ -69,6 +79,7 @@ function closeDownloadDrawer() {
 function clearFilters() {
   query.value = ''
   statusFilter.value = ''
+  page.value = 1
 }
 
 function message(error: unknown) {
@@ -255,7 +266,7 @@ onUnmounted(() => {
             </tr>
           </thead>
           <tbody>
-            <tr v-for="task in matchingTasks" :key="task.id" :class="{ 'active-download': task.status === 'running' }">
+            <tr v-for="task in pagedTasks" :key="task.id" :class="{ 'active-download': task.status === 'running' }">
               <th scope="row" class="video">
                 <strong>{{ task.title || task.video_id }}</strong>
                 <small>最高 {{ task.quality }}p<span v-if="task.width && task.height"> · {{ task.width }} × {{ task.height }} · MP4</span></small>
@@ -291,6 +302,11 @@ onUnmounted(() => {
           </tbody>
         </table>
       </div>
+      <nav v-if="totalPages > 1" class="download-pagination" aria-label="下载记录分页">
+        <button class="download-button" type="button" :disabled="page <= 1" @click="page--">上一页</button>
+        <span role="status">第 {{ page }} / {{ totalPages }} 页</span>
+        <button class="download-button" type="button" :disabled="page >= totalPages" @click="page++">下一页</button>
+      </nav>
     </section>
   </section>
 </template>
@@ -364,6 +380,15 @@ onUnmounted(() => {
 .taf-header-toolbar select { width: auto; }
 .list-message { padding: 20px; color: var(--muted); }
 .table-scroll { overflow-x: auto; }
+.download-pagination {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 12px;
+  color: var(--muted);
+  font-size: 13px;
+}
 table { width: 100%; min-width: 900px; border-collapse: collapse; font-size: 13px; }
 th, td { text-align: start; padding: 12px; vertical-align: top; }
 thead { background: var(--surface-soft); color: var(--muted); }

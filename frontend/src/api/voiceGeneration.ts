@@ -50,6 +50,10 @@ export async function listVoiceGenerationTasks(limit = 100) {
   )
 }
 
+export async function getVoiceGenerationTask(taskId: string) {
+  return unwrap<VoiceGenerationTask>(await apiClient.get(`/tools/voice-generation/tasks/${encodeURIComponent(taskId)}`))
+}
+
 export async function pauseVoiceGenerationTask(taskId: string) {
   return unwrap<VoiceGenerationTask>(await apiClient.post(`/tools/voice-generation/tasks/${taskId}/pause`))
 }

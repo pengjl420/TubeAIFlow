@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 import { useRoute } from 'vue-router'
-import { AudioLines, Clapperboard, Download, FileText, Mic2, Settings2 } from 'lucide-vue-next'
+import { AudioLines, Clapperboard, Download, FileText, ListChecks, Mic2, Settings2 } from 'lucide-vue-next'
 import AppFeedback from './components/common/AppFeedback.vue'
 
 const route = useRoute()
@@ -9,6 +9,7 @@ const isSettings = computed(() => route.path.startsWith('/settings/'))
 const mainContent = ref<HTMLElement>()
 const navigation = [
   { label: '独立工具', items: [
+    { to: '/video-productions', label: '制作管理', icon: ListChecks },
     { to: '/voice-generation', label: '配音生成', icon: Mic2 },
     { to: '/shot-books', label: '分镜管理', icon: Clapperboard },
     { to: '/youtube-downloads', label: 'YT下载', icon: Download },

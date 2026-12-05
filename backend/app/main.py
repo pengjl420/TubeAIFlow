@@ -19,6 +19,7 @@ from app.api import (
     shot_media_batches,
     standard_prompts,
     video_plans,
+    video_productions,
     voices,
     voice_generation,
     youtube_downloads,
@@ -139,6 +140,7 @@ app.include_router(settings.router, prefix="/api")
 app.include_router(voices.router, prefix="/api")
 app.include_router(voice_generation.router, prefix="/api")
 app.include_router(video_plans.router, prefix="/api")
+app.include_router(video_productions.router, prefix="/api")
 app.include_router(shot_books.router, prefix="/api")
 app.include_router(shot_connections.router, prefix="/api")
 app.include_router(shot_images.router, prefix="/api")

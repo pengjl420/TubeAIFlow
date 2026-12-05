@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { onBeforeRouteLeave } from 'vue-router'
+import { onBeforeRouteLeave, useRoute } from 'vue-router'
 import { AudioLines, CheckCircle2, ChevronLeft, ChevronRight, Clock3, Copy, Download, FileText, Loader2, MoreVertical, Pause, Pencil, Play, Plus, RefreshCw, RotateCcw, Trash2, X, XCircle } from 'lucide-vue-next'
 import SearchField from '../components/common/SearchField.vue'
 import { isDrawerBackdropClick } from '../utils/dialog'
@@ -9,6 +9,7 @@ import { voiceTagText } from '../utils/tts'
 import {
   deleteVoiceGenerationTask,
   listVoiceGenerationTasks,
+  getVoiceGenerationTask,
   pauseVoiceGenerationTask,
   reconcileVoiceCloudBatch,
   renameVoiceGenerationTask,
@@ -23,6 +24,8 @@ import { createPlanAndGenerateAudio, generatePlanAudio, listVideoPlans, previewT
 import { ApiError } from '../api/client'
 import { confirmAction, dismissToast, showToast, type ToastOptions } from '../services/feedback'
 
+const route = useRoute()
+const trackProduction = ref(true)
 const voices = ref<VoiceProfile[]>([])
 const tasks = ref<VoiceGenerationTask[]>([])
 const voiceProfileId = ref('')
@@ -284,6 +287,11 @@ async function refreshTasks(manual = false) {
     taskRequest = (async () => {
       try {
         const items = await listVoiceGenerationTasks()
+        const target = route.query.task
+        if (typeof target === 'string' && target && !items.some(item => item.id === target)) {
+          try { items.unshift(await getVoiceGenerationTask(target)) }
+          catch (cause) { if (!(cause instanceof ApiError) || cause.status !== 404) throw cause }
+        }
         if (!mounted || revision !== pageRevision) return
         tasks.value = items
         lastUpdatedAt.value = new Date()
@@ -423,12 +431,14 @@ async function submitTask(plan?: VideoPlanSummary) {
   submitting.value = true
   drawerError.value = ''
   try {
-    const task = plan ? await generatePlanAudio(plan.id) : await createPlanAndGenerateAudio({
+    const task = plan ? await generatePlanAudio(plan.id, undefined, trackProduction.value) : await createPlanAndGenerateAudio({
+      track_production: trackProduction.value,
       title: title.value,
       voice_profile_id: voiceProfileId.value,
       original_transcript: text.value,
       output_filename: normalizedFilename.value,
     })
+    trackProduction.value = true
     pageRevision++
     plansRevision++
     if (plan) {
@@ -629,11 +639,19 @@ function refreshOnReturn() {
   void loadVoices()
 }
 
+async function openLinkedTask() {
+  const id = route.query.task
+  if (typeof id === 'string' && id) revealTask(id)
+  await refreshTasks(true)
+}
+
+watch(() => route.query.task, () => { if (mounted) void openLinkedTask() })
+
 onMounted(() => {
   mounted = true
   void loadVoices()
   void loadPlans()
-  void refreshTasks(true)
+  void openLinkedTask()
   pollTimer = window.setInterval(() => {
     if (!document.hidden && (activeCount.value || subtitlesPending.value || taskError.value)) void refreshTasks()
   }, 2500)
@@ -742,6 +760,10 @@ onBeforeUnmount(() => {
             </ol>
           </details>
         </div>
+        <label class="production-option">
+          <input v-model="trackProduction" type="checkbox" role="switch" :disabled="submitting" />
+          <span>同步到制作管理 <small>开启后，提交配音时自动建立制作记录。</small></span>
+        </label>
         <footer class="plan-footer">
           <small v-if="validation" id="save-hint">{{ validation }}</small>
           <button class="voice-button" type="button" :disabled="submitting" @click="openPlanDrawer('saved')">使用已有计划</button>
@@ -783,6 +805,10 @@ onBeforeUnmount(() => {
             <p v-else-if="!planLoading && !planError" class="plan-empty">可从「新建视频计划」直接提交配音。</p>
           </section>
         </div>
+        <label v-if="selectedPlan && !selectedPlan.task_id" class="production-option">
+          <input v-model="trackProduction" type="checkbox" role="switch" :disabled="submitting" />
+          <span>同步到制作管理 <small>开启后，提交配音时自动建立制作记录。</small></span>
+        </label>
         <footer class="plan-footer">
           <button class="voice-button" type="button" :disabled="submitting" @click="openPlanDrawer('new')">返回新建</button>
           <button v-if="planTask" class="voice-button" type="button" @click="showPlanTask(planTask.id)">查看配音任务 <ChevronRight :size="16" /></button>
@@ -977,6 +1003,19 @@ onBeforeUnmount(() => {
   </section>
 </template>
 <style scoped>
+.production-option { display:flex; align-items:center; gap:8px; padding:8px 22px; font-size:13px; }
+.production-option input {
+  appearance:none; flex:none; position:relative; width:34px; height:19px; margin:0;
+  border:1px solid var(--line-strong); border-radius:99px; background:#c8d3e2; cursor:pointer;
+}
+.production-option input:checked { background:var(--primary); border-color:var(--primary); }
+.production-option input::after {
+  content:""; position:absolute; top:2px; left:2px; width:13px; height:13px;
+  border-radius:50%; background:#fff;
+}
+.production-option input:checked::after { left:17px; }
+.production-option input:disabled { opacity:.55; cursor:wait; }
+.production-option small { display:block; margin-top:2px; color:var(--ink-soft); }
 .voice-page {
   --voice-text: #192537;
   --voice-muted: #53647b;

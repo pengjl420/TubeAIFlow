@@ -545,7 +545,7 @@ body:has(dialog.taf-drawer[open]) { overflow: hidden; }
     border-top: 1px solid var(--line);
   }
   .app-content.taf-content { padding-bottom: var(--mobile-nav-height); }
-  .taf-side-nav.taf-side-nav { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .taf-side-nav.taf-side-nav { grid-template-columns: repeat(4, minmax(0, 1fr)); }
   .side-nav.taf-side-nav a {
     min-height: 43px;
     padding-block: 4px;

@@ -18,6 +18,7 @@ class TranscriptRequest(BaseModel):
 
 
 class ExecutionRequest(BaseModel):
+    track_production: bool = True
     cloud_port: int | None = Field(default=None, ge=1024, le=65535)
 
 
@@ -99,7 +100,7 @@ def save_plan(payload: VideoPlanRequest, session: Session = Depends(get_session)
 
 @router.post("/tts")
 def create_plan_and_generate_audio(payload: VideoPlanRequest, session: Session = Depends(get_session)) -> dict:
-    return _enqueue_plan(session, _prepare_plan(payload, session), payload.cloud_port)
+    return _enqueue_plan(session, _prepare_plan(payload, session), payload)
 
 
 @router.get("")
@@ -136,10 +137,10 @@ def get_plan(plan_id: str, session: Session = Depends(get_session)) -> dict:
 
 @router.post("/{plan_id}/tts")
 def generate_plan_audio(plan_id: str, session: Session = Depends(get_session), payload: ExecutionRequest | None = None) -> dict:
-    return _enqueue_plan(session, _get_plan(session, plan_id), payload.cloud_port if payload else None)
+    return _enqueue_plan(session, _get_plan(session, plan_id), payload or ExecutionRequest())
 
 
-def _enqueue_plan(session: Session, plan: VideoPlan, cloud_port: int | None = None) -> dict:
+def _enqueue_plan(session: Session, plan: VideoPlan, execution: ExecutionRequest) -> dict:
     try:
         task = queue.enqueue(
             session,
@@ -147,7 +148,8 @@ def _enqueue_plan(session: Session, plan: VideoPlan, cloud_port: int | None = No
             voice_profile_id=plan.voice_profile_id,
             text=plan.original_transcript,
             output_filename=plan.output_filename,
-            cloud_port=cloud_port,
+            cloud_port=execution.cloud_port,
+            track_production=execution.track_production,
         )
     except (OSError, ValueError) as exc:
         session.rollback()

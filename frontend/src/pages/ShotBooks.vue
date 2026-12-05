@@ -11,10 +11,10 @@ import { useShotMediaBatches } from '../workflows/useShotMediaBatches'
 import { ApiError } from '../api/client'
 import { confirmAction, showToast } from '../services/feedback'
 import {
-  deleteBook, deleteShot, getBook, getShot, listBookAssets, listBooks,
+  deleteBook, deleteShot, getBook, getBookProduction, getShot, listBookAssets, listBooks,
   mediaBatchVideoUrl, referenceImageUrl, renameBook,
   saveShot, selectGeneratedReference, setReferenceRequirement, uploadReference, type AssetWithDependencies, type BookAsset,
-  type BookDetails, type Reference, type ShotBook,
+  type BookDetails, type ProductionAssociation, type Reference, type ShotBook,
   type ShotDetails, type ShotFields,
 } from '../api/shotBooks'
 
@@ -164,6 +164,38 @@ const batchOverviewLabel = computed(() => {
 })
 const batchDialog = ref<HTMLDialogElement>()
 const batchDrawerOpen = ref(false)
+const productionLink = ref<ProductionAssociation | null>()
+const productionLinkLoading = ref(false)
+const productionLinkError = ref('')
+const linkBatchToProduction = ref(true)
+let productionLinkRequest = 0
+const fullBatchScope = computed(() => !!book.value?.shots.length && batchCount.value === book.value.shots.length)
+const canLinkProduction = computed(() => productionLink.value && !productionLink.value.published
+  && !productionLink.value.batch_id && fullBatchScope.value)
+
+async function loadProductionLink() {
+  const id = bookId.value
+  const request = ++productionLinkRequest
+  productionLinkError.value = ''
+  productionLinkLoading.value = !!id
+  if (!id) { productionLink.value = undefined; return }
+  try {
+    const data = await getBookProduction(id)
+    if (request === productionLinkRequest) productionLink.value = data
+  } catch (err) {
+    if (request === productionLinkRequest) {
+      productionLink.value = undefined
+      productionLinkError.value = (err as Error).message
+    }
+  } finally {
+    if (request === productionLinkRequest) productionLinkLoading.value = false
+  }
+}
+watch([bookId, batchMode], () => {
+  productionLink.value = undefined
+  if (batchMode.value) void loadProductionLink()
+  else { productionLinkRequest++; productionLinkLoading.value = false }
+})
 const useLinkedNarration = ref(false)
 const batchPage = ref(1)
 const batchPageSize = 5
@@ -174,6 +206,11 @@ const mergeStatus = computed(() => {
   return status && ['merge_pending', 'merging', 'succeeded', 'merge_failed'].includes(status) ? batchLabels[status] : '未开始'
 })
 
+watch(() => route.query.batch, async id => {
+  if (typeof id !== 'string' || !id || book.value?.book.id !== bookId.value) return
+  view.value = 'batch'
+  await Promise.all([refreshBatchConfig(), selectBatch(id)])
+})
 watch(batchId, () => { batchPage.value = 1 })
 watch(batchPageCount, count => { batchPage.value = Math.min(batchPage.value, count) })
 
@@ -188,6 +225,8 @@ async function selectBatch(id: string) {
 function openBatchDrawer() {
   batchResult.value = ''
   useLinkedNarration.value = false
+  linkBatchToProduction.value = true
+  void loadProductionLink()
   batchDrawerOpen.value = true
   batchDialog.value?.showModal()
 }
@@ -197,7 +236,10 @@ function closeBatchDrawer() {
 }
 
 async function createBatch() {
-  if (await submitBatch(useLinkedNarration.value)) closeBatchDrawer()
+  const link = !!canLinkProduction.value && linkBatchToProduction.value
+  const created = await submitBatch(useLinkedNarration.value, link)
+  if (created) closeBatchDrawer()
+  void loadProductionLink()
 }
 
 const deleteBlocked = computed(() => loading.value || fetchingShot.value || saving.value
@@ -254,7 +296,10 @@ watch([page, selected], async () => {
   else if (bounds.bottom > viewport.bottom) list.scrollTop += bounds.bottom - viewport.bottom
 })
 onBeforeRouteLeave(() => !saving.value && !assetBusy.value && !batchBusy.value && !deleting.value && !renaming.value && confirmDiscard())
-onBeforeRouteUpdate((to, from) => to.query.book === from.query.book || (!deleteBlocked.value && confirmDiscard()))
+onBeforeRouteUpdate((to, from) => {
+  if (to.query.book === from.query.book && to.query.batch === from.query.batch) return true
+  return !deleteBlocked.value && confirmDiscard()
+})
 watch(bookId, async id => {
   detailRequest++
   inventoryRequest++
@@ -370,7 +415,12 @@ async function openBook(id: string) {
     source.value = ''
     issueFilter.value = false
     page.value = 1
-    await openShot(data.shots[0]?.shot_id || '', true)
+    if (typeof route.query.batch === 'string' && route.query.batch) {
+      view.value = 'batch'
+      await Promise.all([refreshBatchConfig(), selectBatch(route.query.batch)])
+    } else {
+      await openShot(data.shots[0]?.shot_id || '', true)
+    }
   } catch (reason) {
     if (!disposed && bookId.value === id) error.value = (reason as Error).message
   }
@@ -879,6 +929,7 @@ async function remove(shotId?: string) {
               <div>
                 <h3>{{ new Date(batchDetails.created_at * 1000).toLocaleString('zh-CN') }}</h3>
                 <small>{{ batchDetails.items.length }} 镜 · <span role="status">{{ batchStatus(batchDetails) }}</span></small>
+                <span v-if="productionLink?.batch_id === batchDetails.id" class="badge status-success">已关联视频制作 · {{ productionLink.title }}</span>
               </div>
             </div>
             <div class="batch-timings">
@@ -972,6 +1023,19 @@ async function remove(shotId?: string) {
               <button type="button" :aria-pressed="batchScope === 'selected'" @click="batchScope = 'selected'">选择镜头</button>
             </div>
           </fieldset>
+          <section class="notice production-association" aria-label="视频制作关联">
+            <strong>视频制作关联</strong>
+            <p v-if="productionLinkLoading" role="status">正在读取关联状态…</p>
+            <p v-else-if="productionLinkError" role="status">
+              {{ productionLinkError }} <button type="button" @click="loadProductionLink">重试</button>
+            </p>
+            <p v-else-if="!productionLink">当前分镜尚未关联视频制作记录。</p>
+            <p v-else-if="productionLink.published">「{{ productionLink.title }}」已发布。</p>
+            <p v-else-if="productionLink.batch_id">「{{ productionLink.title }}」已关联批次 {{ productionLink.batch_id }}。可在「制作管理」中更换关联。</p>
+            <p v-else-if="!fullBatchScope">「{{ productionLink.title }}」需要覆盖全部镜头的批次来推进制作状态。</p>
+            <label v-else><input v-model="linkBatchToProduction" type="checkbox" :disabled="batchBusy"> 关联到「{{ productionLink.title }}」</label>
+            <small v-if="canLinkProduction && linkBatchToProduction">提交后同步排队、生成与合并状态。</small>
+          </section>
           <label v-if="batchScope === 'all' && book.voice_title">
             <input v-model="useLinkedNarration" type="checkbox" :disabled="batchBusy"> 使用关联配音 · {{ book.voice_title }}
           </label>
@@ -1010,7 +1074,7 @@ async function remove(shotId?: string) {
         <footer class="heading drawer-footer">
           <button type="button" :disabled="batchBusy" @click="closeBatchDrawer">取消</button>
           <button form="create-shot-batch" type="submit" class="shot-primary"
-            :disabled="batchBusy || assetBusy || deleting || !batchHasLoaded || !!batchRefreshError || !!batchBlock">
+            :disabled="batchBusy || assetBusy || deleting || productionLinkLoading || !batchHasLoaded || !!batchRefreshError || !!batchBlock">
             {{ batchBusy ? '正在提交…' : `提交 ${batchCount} 镜到队列` }}
           </button>
         </footer>
@@ -1144,6 +1208,8 @@ async function remove(shotId?: string) {
   </div>
 </template>
 <style scoped>
+.production-association { display:grid; gap:4px; }
+.production-association :is(p,small) { margin:0; overflow-wrap:anywhere; }
 .shot-workspace { --storyboard-preview-width: 224px; max-width: 1560px; margin: 0 auto; color: var(--ink); font-size: 14px; container-type: inline-size; }
 .heading, .links, .book-meta, .save-bar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .heading { justify-content: space-between; }

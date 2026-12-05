@@ -21,6 +21,7 @@ from app.models.shot_book import BookShot, ShotBook
 from app.models.shot_image import (
     ACTIVE_ASSET_STATUSES, BATCH_GPU_STATUSES, BATCH_RUNNING_STATUSES, ShotImageJob, ShotMediaBatch,
 )
+from app.models.video_production import VideoProduction, VideoProductionEvent
 from app.models.voice_generation import VoiceGenerationTask
 from app.services import shot_image_queue, shot_media_delivery
 
@@ -28,6 +29,7 @@ from app.api.shot_connections import generation_connection
 from app.api.shot_images import enqueue
 from app.services.shot_output_paths import book_archive_name
 from app.services.shot_workflows import ImageRequest
+from app.shared.time import utc_now_iso
 
 router = APIRouter(tags=["shot-media-batches"])
 BATCHES = "/shot-books/{book_id}/media-batches"
@@ -36,6 +38,7 @@ BATCHES = "/shot-books/{book_id}/media-batches"
 class MediaBatchRequest(ImageRequest):
     shot_ids: list[str] | None = Field(default=None, min_length=1)
     use_linked_narration: bool = False
+    link_production: bool | None = None
 
 
 class MediaMergeRequest(BaseModel):
@@ -72,6 +75,18 @@ def _batch_for_request(session: Session, request_id: str) -> ShotMediaBatch | No
     )).first()
 
 
+def _production_for_book(session: Session, book_id: str) -> VideoProduction | None:
+    return session.exec(select(VideoProduction).where(VideoProduction.book_id == book_id)).first()
+
+
+@router.get("/shot-books/{book_id}/production-link")
+def get_production_link(book_id: str, session: Session = Depends(get_session)):
+    if session.get(ShotBook, book_id) is None:
+        raise HTTPException(404, "分镜文档不存在。")
+    production = _production_for_book(session, book_id)
+    return {"success": True, "data": production.association() if production else None}
+
+
 @router.post(BATCHES, status_code=202)
 def create_media_batch(book_id: str, payload: MediaBatchRequest, session: Session = Depends(get_session)):
     session.connection().exec_driver_sql("BEGIN IMMEDIATE")
@@ -87,13 +102,20 @@ def create_media_batch(book_id: str, payload: MediaBatchRequest, session: Sessio
         raise HTTPException(422, "请先为云端连接保存图生视频工作流。")
     query = select(BookShot).where(BookShot.book_id == book_id).order_by(BookShot.shot_order)
     wanted = set(payload.shot_ids or [])
-    shots = [shot for shot in session.exec(query) if not wanted or shot.shot_id in wanted]
+    all_shots = session.exec(query).all()
+    shots = [shot for shot in all_shots if not wanted or shot.shot_id in wanted]
     if not shots or (wanted and len(wanted) != len(shots)):
         raise HTTPException(422, "批量范围内没有可用镜头，或包含不存在的镜头。")
     missing = [shot.shot_id for shot in shots if not shot.image_prompt.strip() or not shot.motion_prompt.strip()]
     if missing:
         raise HTTPException(422, "请先补齐图片和视频提示词：" + "、".join(missing[:10])
                             + (f" 等 {len(missing)} 镜" if len(missing) > 10 else ""))
+    full_batch = len(shots) == len(all_shots)
+    production = _production_for_book(session, book_id) if full_batch and payload.link_production is not False else None
+    can_link = production is not None and production.batch_id is None and production.published_at is None
+    if payload.link_production is True and not can_link:
+        raise HTTPException(409, "无法关联此批次。请刷新关联状态，并确认所选范围包含全部镜头。")
+
     batch = ShotMediaBatch(id=new_record_id(session, ShotMediaBatch), book_id=book_id, port=connection.port,
                            request_id=request_id, archive_name=book_archive_name(book),
                            workspace=str(get_settings().workspace_dir.resolve()), created_at=time.time(),
@@ -132,6 +154,12 @@ def create_media_batch(book_id: str, payload: MediaBatchRequest, session: Sessio
                 narration_path = narration
             except (OSError, RuntimeError, ValueError) as exc:
                 raise HTTPException(422, f"无法归档关联配音：{exc}") from exc
+        if can_link and production is not None:
+            production.batch_id = batch.id
+            production.updated_at = utc_now_iso()
+            session.add(VideoProductionEvent(
+                production_id=production.id, stage="batch", action="linked", source="auto", note=batch.id,
+            ))
         session.commit()
         snapshot_committed = True
     except IntegrityError as exc:

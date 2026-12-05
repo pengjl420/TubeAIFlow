@@ -2,8 +2,9 @@
 import { computed, nextTick, onMounted, ref } from 'vue'
 import { Check, FileSpreadsheet, Upload, X } from 'lucide-vue-next'
 import {
-  importBook, listShotBookVoiceTasks, previewBook, type ImportPreview, type ShotBook, type ShotBookVoiceTask,
+  getBookProduction, importBook, listShotBookVoiceTasks, previewBook, type ImportPreview, type ShotBook, type ShotBookVoiceTask,
 } from '../../api/shotBooks'
+import { showToast } from '../../services/feedback'
 
 const emit = defineEmits<{ close: []; imported: [book: ShotBook] }>()
 const dialog = ref<HTMLDialogElement>()
@@ -12,6 +13,15 @@ const preview = ref<ImportPreview>()
 const projectTitle = ref('')
 const voiceTaskId = ref('')
 const voiceTasks = ref<ShotBookVoiceTask[]>([])
+const selectedVoice = computed(() => voiceTasks.value.find(task => task.id === voiceTaskId.value))
+const productionHint = computed(() => {
+  if (!selectedVoice.value) return ''
+  const production = selectedVoice.value.production
+  if (!production) return '这个配音任务没有视频制作记录。'
+  if (production.published) return `「${production.title}」已发布，仍保留原有制作记录。`
+  if (production.book_id) return `「${production.title}」已有分镜文档。可在「制作管理」中更换关联。`
+  return `导入成功后，自动关联「${production.title}」并将分镜 Excel 更新为已导入。`
+})
 const loadingVoices = ref(false)
 const voiceError = ref('')
 const action = ref<'preview' | 'import'>()
@@ -71,8 +81,7 @@ async function loadVoiceTasks() {
 }
 
 function applyVoiceTitle() {
-  const voice = voiceTasks.value.find(task => task.id === voiceTaskId.value)
-  projectTitle.value = voice?.title ?? preview.value?.book.project_title ?? ''
+  projectTitle.value = selectedVoice.value?.title ?? preview.value?.book.project_title ?? ''
   error.value = ''
 }
 
@@ -84,6 +93,15 @@ async function submit(commit: boolean) {
     if (commit) {
       const book = preview.value?.imported ? preview.value.book :
         await importBook(file.value, projectTitle.value.trim(), voiceTaskId.value)
+      if (!preview.value?.imported && voiceTaskId.value) {
+        void getBookProduction(book.id).then(production => {
+          if (production) showToast({
+            title: '分镜已关联视频制作记录',
+            description: `「${production.title}」的分镜 Excel 状态为已导入。`,
+            tone: 'success',
+          })
+        }).catch(() => {})
+      }
       emit('imported', book)
     } else {
       preview.value = await previewBook(file.value)
@@ -142,6 +160,7 @@ async function submit(commit: boolean) {
                 <option v-for="task in voiceTasks" :key="task.id" :value="task.id">{{ task.title }}</option>
               </select>
             </label>
+            <p v-if="productionHint" class="production-hint" role="status">{{ productionHint }}</p>
             <p v-if="voiceError" role="status">
               {{ voiceError }}
               <button type="button" :disabled="!!action" @click="loadVoiceTasks">重试</button>
@@ -207,6 +226,7 @@ button:disabled { opacity: .52; cursor: default; }
 .selected-workbook svg { flex: none; color: var(--primary); }
 .document-name { display: grid; gap: 6px; font-weight: 600; }
 .voice-choice { margin-bottom: 12px; }
+.import-card .production-hint { margin:0 0 12px; padding:8px 10px; border-radius:7px; background:var(--primary-soft); color:#164eae; font-size:12px; overflow-wrap:anywhere; }
 .document-name input { box-sizing: border-box; width: 100%; min-height: 38px; padding: 8px 10px; border: 1px solid var(--line-strong); border-radius: 8px; background: var(--surface); color: var(--ink); font-weight: 400; }
 .import-warnings { color: #89500a; background: #fff2db; padding: 10px; border-radius: 8px; }
 .preview-heading { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }

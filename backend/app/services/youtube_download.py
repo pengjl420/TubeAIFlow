@@ -109,24 +109,51 @@ def tool_status() -> dict:
     return result
 
 
-def task_directory(task: YouTubeDownloadTask) -> Path:
+def _download_directory(task: YouTubeDownloadTask) -> Path:
     workspace = Path(task.workspace)
-    downloads = ensure_inside_workspace(workspace / "youtube-downloads", workspace)
+    return ensure_inside_workspace(workspace / "youtube-downloads", workspace)
+
+
+def _legacy_directory(task: YouTubeDownloadTask) -> Path:
+    downloads = _download_directory(task)
     return ensure_inside_workspace(downloads / task.id, downloads)
 
 
 def output_file(task: YouTubeDownloadTask) -> Path:
-    directory = task_directory(task)
+    if task.published_filename:
+        directory = _download_directory(task)
+        path = directory / task.published_filename
+        ensure_inside_workspace(path, directory)
+        return path
+    directory = _legacy_directory(task)
     return ensure_inside_workspace(directory / (task.output_filename or f"{task.video_id}.mp4"), directory)
 
 
-def _title_output(task: YouTubeDownloadTask) -> Path:
+def _title_stem(task: YouTubeDownloadTask) -> str:
     title = task.title or ""
     if title.lower().endswith(".mp4"):
         title = title[:-4]
-    stem = safe_file_stem(title, task.video_id, limit=100)
-    directory = task_directory(task)
-    return ensure_inside_workspace(directory / f"{stem}.mp4", directory)
+    return safe_file_stem(title, task.video_id, limit=100)
+
+
+def _reserve_filename(session: Session, task: YouTubeDownloadTask) -> str:
+    directory = _download_directory(task)
+    directory.mkdir(parents=True, exist_ok=True)
+    reserved = {name.casefold() for name in session.exec(select(YouTubeDownloadTask.published_filename).where(
+        YouTubeDownloadTask.workspace == task.workspace, YouTubeDownloadTask.published_filename.is_not(None),
+    ))}
+    stem = _title_stem(task)
+    filename = f"{stem}.mp4"
+    number = 2
+    while filename.casefold() in reserved or os.path.lexists(directory / filename):
+        filename = f"{stem} ({number}).mp4"
+        number += 1
+    return filename
+
+
+def _staging_directory(task: YouTubeDownloadTask) -> Path:
+    workspace = Path(task.workspace)
+    return ensure_inside_workspace(workspace / ".youtube-download-staging" / task.id / str(task.staging_generation), workspace)
 
 
 def wake_worker() -> None:
@@ -210,15 +237,30 @@ def _finish(task_id: str, stop: threading.Event, *, source: Path | None = None,
     with Session(engine) as session:
         session.connection().exec_driver_sql("BEGIN IMMEDIATE")
         task = session.get(YouTubeDownloadTask, task_id)
+        if (task.status == "running" and not stop.is_set() and source is not None
+                and media is not None and not task.published_filename):
+            # Save the destination before moving the file so a retry can recover it after a crash.
+            task.published_filename = _reserve_filename(session, task)
+            session.commit()
+            session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+            session.refresh(task)
         if task.status == "cancelling":
             task.status = "cancelled"
         elif stop.is_set():
             task.status = "interrupted"
         elif source is not None and media is not None:
-            destination = _title_output(task)
+            destination = output_file(task)
             if source != destination:
-                source.replace(destination)
-            task.output_filename = destination.name
+                try:
+                    if os.name == "nt":
+                        source.rename(destination)
+                    else:
+                        destination.hardlink_to(source)
+                        source.unlink()
+                except FileExistsError:
+                    task.published_filename = None
+                    session.commit()
+                    raise ValueError("保存时出现同名文件，请重试") from None
             task.status = "completed"
             task.width = media["width"]
             task.height = media["height"]
@@ -228,7 +270,14 @@ def _finish(task_id: str, stop: threading.Event, *, source: Path | None = None,
         task.stage = None
         task.progress = None
         task.finished_at = utc_now_iso()
+        staging = _staging_directory(task) if task.status == "completed" else None
         session.commit()
+    if staging is not None:
+        for directory in (staging, staging.parent):
+            try:
+                directory.rmdir()
+            except OSError:
+                break
 
 
 def _progress(task_id: str, stage: str, progress: float | None = None, title: str | None = None) -> None:
@@ -245,11 +294,13 @@ def _progress(task_id: str, stage: str, progress: float | None = None, title: st
 def _prepare_output(task: YouTubeDownloadTask) -> tuple[Path, dict]:
     process_runner.check_cancelled(PROCESS_KEY)
     # Publishing can succeed just before the application loses its database transaction.
-    for final in (_title_output(task), output_file(task)):
+    legacy = _legacy_directory(task)
+    legacy_title = ensure_inside_workspace(legacy / f"{_title_stem(task)}.mp4", legacy)
+    legacy_video = ensure_inside_workspace(legacy / (task.output_filename or f"{task.video_id}.mp4"), legacy)
+    for final in (output_file(task), legacy_title, legacy_video):
         if final.is_file():
             return final, _probe(final, task.quality)
-    directory = task_directory(task)
-    staging = ensure_inside_workspace(directory / f".partial-{task.staging_generation}", directory)
+    staging = _staging_directory(task)
     staging.mkdir(parents=True, exist_ok=True)
     reported = _run_download(task, staging)
     path = ensure_inside_workspace(staging / reported, staging)

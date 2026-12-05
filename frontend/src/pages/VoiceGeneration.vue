@@ -667,6 +667,13 @@ onBeforeUnmount(() => {
         <button class="voice-button queue-link" type="button" @click="clearFilters(); focusHistory()">
           <Clock3 :size="17" /> {{ !lastUpdatedAt && loading ? '读取队列…' : `${runningCount} 生成中 · ${queuedCount} 排队中` }}
         </button>
+        <div v-if="tasks.length" class="task-toolbar">
+          <label class="task-search"><Search :size="16" aria-hidden="true" /><input v-model="taskSearch" type="search" aria-label="搜索配音任务" placeholder="搜索标题、文件、音色、逐字稿或任务 ID" /></label>
+          <select v-model="statusFilter" aria-label="配音任务状态筛选">
+            <option value="all">全部状态</option><option value="running">正在生成</option><option value="queued">排队中</option><option value="paused">已暂停</option><option value="failed">失败</option><option value="completed">已完成</option>
+          </select>
+          <button v-if="taskSearch || statusFilter !== 'all'" class="voice-button" type="button" @click="clearFilters">清除筛选</button>
+        </div>
         <button class="voice-button primary" type="button" aria-haspopup="dialog" @click="openPlanDrawer('new')">
           <Plus :size="17" /> 新建视频计划
         </button>
@@ -797,13 +804,6 @@ onBeforeUnmount(() => {
         <button class="voice-button" type="button" :disabled="loading" @click="refreshTasks(true)">
           <RefreshCw :class="{ spin: loading }" :size="15" /> {{ loading ? '重试中' : '重试' }}
         </button>
-      </div>
-      <div v-if="tasks.length" class="task-toolbar">
-        <label class="task-search"><Search :size="16" /><input v-model="taskSearch" type="search" aria-label="搜索配音任务" placeholder="搜索标题、文件、音色、逐字稿或任务 ID" /></label>
-        <select v-model="statusFilter" aria-label="配音任务状态筛选">
-          <option value="all">全部状态</option><option value="running">正在生成</option><option value="queued">排队中</option><option value="paused">已暂停</option><option value="failed">失败</option><option value="completed">已完成</option>
-        </select>
-        <button v-if="taskSearch || statusFilter !== 'all'" class="voice-button" type="button" @click="clearFilters">清除筛选</button>
       </div>
       <div v-if="!tasks.length && !taskError" class="empty" role="status">{{ loading ? '正在加载生成记录…' : '提交配音后，可在这里查看进度和下载结果。' }}</div>
       <div v-else-if="tasks.length && !pagedTasks.length" class="empty" role="status">没有符合筛选条件的配音任务。</div>
@@ -993,7 +993,7 @@ onBeforeUnmount(() => {
   min-width: 0;
 }
 .voice-page .voice-heading {
-  background: #f1f5f9;
+  background: var(--surface);
   border: 0;
   border-bottom: 1px solid var(--voice-border);
   margin: 0 calc(-1 * var(--page-gutter)) 16px;
@@ -1003,7 +1003,9 @@ onBeforeUnmount(() => {
   top: 0;
   z-index: 3;
 }
-.heading-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.voice-page .voice-heading > .heading-title { flex-basis: 125px; }
+.heading-actions, .task-toolbar { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.heading-actions { justify-content: flex-end; margin-inline-start: auto; max-width: 100%; }
 .queue-link.voice-button { background: #eaf2ff; border-color: #cfddf5; color: #164eae; }
 .voice-plan-drawer {
   background: #fff;
@@ -1145,14 +1147,15 @@ onBeforeUnmount(() => {
 
 .history-panel { min-width: 0; }
 .history-panel:focus-visible { outline: 2px solid var(--voice-accent); outline-offset: 3px; }
-.task-toolbar, .history-footer {
+.history-footer {
   align-items: center;
   display: flex;
   flex-wrap: wrap;
   gap: 10px;
   justify-content: space-between;
 }
-.task-toolbar { justify-content: flex-start; margin-bottom: 16px; }
+.task-toolbar { justify-content: flex-end; max-width: 100%; }
+.voice-page .task-toolbar select { width: auto; }
 .task-search {
   align-items: center;
   background: #fff;
@@ -1160,9 +1163,9 @@ onBeforeUnmount(() => {
   border-radius: 8px;
   color: var(--voice-muted);
   display: flex;
-  flex: 1 1 210px;
+  width: 320px;
+  max-width: 100%;
   gap: 8px;
-  max-width: 540px;
   min-width: 0;
   padding-left: 10px;
 }

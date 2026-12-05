@@ -23,7 +23,7 @@ def download_db(tmp_path, monkeypatch):
     database._apply_migrations(target_version=57)
     with engine.begin() as connection:
         # v57's create step uses current model metadata. Reproduce the deployed v57 columns.
-        for name in ("started_at", "finished_at", "output_filename"):
+        for name in ("started_at", "finished_at", "output_filename", "published_filename"):
             connection.exec_driver_sql(f"ALTER TABLE youtube_download_tasks DROP COLUMN {name}")
         connection.exec_driver_sql(
             "INSERT INTO youtube_download_tasks (id, video_id, quality, workspace, status, staging_generation, title, created_at) "
@@ -55,8 +55,14 @@ def test_rejects_unsupported_url(url):
         downloads.parse_video_id(url)
 
 
-def test_download_publishes_probe_verified_output(tmp_path, monkeypatch, download_db):
+@pytest.mark.parametrize("existing_file", [False, True])
+def test_download_publishes_probe_verified_output(tmp_path, monkeypatch, download_db, existing_file):
     engine = download_db
+    output_dir = tmp_path / "youtube-downloads"
+    original = output_dir / "测试视频_第一集.mp4"
+    if existing_file:
+        output_dir.mkdir()
+        original.write_bytes(b"existing-video")
     script = """
 import json
 from pathlib import Path
@@ -86,10 +92,13 @@ print('TAF_FILE ' + json.dumps(str(path)))
         assert task["created_at"] <= task["started_at"] <= task["completed_at"]
         assert task["elapsed_seconds"] >= 0
         output = downloads.output_file(session.get(YouTubeDownloadTask, task_id))
-        assert output.name == "测试视频_第一集.mp4"
+        assert output == (output_dir / "测试视频_第一集 (2).mp4" if existing_file else original)
         assert task["output_path"] == str(output)
         assert output.read_bytes() == b"fake-video"
-        assert not (output.parent / ".partial-0" / f"{VIDEO_ID}.mp4").exists()
+        assert not any(path.is_dir() for path in output_dir.iterdir())
+        assert not (tmp_path / ".youtube-download-staging" / task_id).exists()
+        if existing_file:
+            assert original.read_bytes() == b"existing-video"
 
 
 def test_batch_validates_all_urls_before_creating_tasks(tmp_path, monkeypatch, download_db):

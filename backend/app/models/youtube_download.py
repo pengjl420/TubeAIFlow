@@ -24,3 +24,4 @@ class YouTubeDownloadTask(SQLModel, table=True):
     started_at: str | None = None
     finished_at: str | None = None
     output_filename: str | None = None
+    published_filename: str | None = None

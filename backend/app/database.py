@@ -12,7 +12,7 @@ import app.models  # noqa: F401
 from app.config import DATABASE_PATH
 
 
-LATEST_SCHEMA_VERSION = 58
+LATEST_SCHEMA_VERSION = 59
 
 
 DATABASE_PATH.parent.mkdir(parents=True, exist_ok=True)
@@ -790,6 +790,7 @@ def _apply_migrations(*, target_version: int = LATEST_SCHEMA_VERSION, backup: bo
     migrations[56] = []
     migrations[57] = []
     migrations[58] = []
+    migrations[59] = []
     with engine.begin() as connection:
         # Explicit BEGIN keeps DDL and the version marker in the same transaction.
         connection.exec_driver_sql("BEGIN IMMEDIATE")
@@ -909,6 +910,10 @@ def _apply_migrations(*, target_version: int = LATEST_SCHEMA_VERSION, backup: bo
                 SQLModel.metadata.tables["youtube_download_tasks"].create(connection, checkfirst=True)
             if version == 58:
                 _migrate_youtube_download_timings(connection)
+            if version == 59:
+                columns = {item["name"] for item in inspect(connection).get_columns("youtube_download_tasks")}
+                if "published_filename" not in columns:
+                    connection.exec_driver_sql("ALTER TABLE youtube_download_tasks ADD COLUMN published_filename VARCHAR")
             connection.exec_driver_sql(
                 "INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)",
                 (version, utc_now_iso()),

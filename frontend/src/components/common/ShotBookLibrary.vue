@@ -1,13 +1,12 @@
 <script setup lang="ts">
 import { computed } from 'vue'
-import { ChevronRight, FileSpreadsheet, Search } from 'lucide-vue-next'
+import { ChevronRight, FileSpreadsheet } from 'lucide-vue-next'
 import type { ShotBook } from '../../api/shotBooks'
 import { batchStatus } from '../../workflows/useShotMediaBatches'
 
-const props = defineProps<{ books: ShotBook[]; loading: boolean; hasError: boolean; refreshFailed: boolean }>()
-const bookQuery = defineModel<string>({ required: true })
+const props = defineProps<{ books: ShotBook[]; bookQuery: string; loading: boolean; hasError: boolean; refreshFailed: boolean }>()
 const matchingBooks = computed(() => {
-  const term = bookQuery.value.trim().toLowerCase()
+  const term = props.bookQuery.trim().toLowerCase()
   return props.books.filter(item => [item.project_title, item.workbook_name, item.source_name]
     .some(value => value.toLowerCase().includes(term)))
 })
@@ -23,10 +22,6 @@ const matchingBooks = computed(() => {
   <section v-if="books.length" class="panel book-library" aria-labelledby="book-library-title">
     <div class="heading">
       <h2 id="book-library-title" class="library-label">分镜文档列表</h2>
-      <label class="book-search">
-        <Search :size="16" aria-hidden="true" />
-        <input v-model="bookQuery" type="search" aria-label="搜索分镜文档" placeholder="搜索标题、文件名或来源">
-      </label>
       <small role="status">{{ bookQuery.trim() ? `匹配 ${matchingBooks.length} / ${books.length} 份文档` : `共 ${books.length} 份文档` }}</small>
     </div>
     <p v-if="refreshFailed" class="refresh-notice" role="status">生成状态暂时无法更新，正在自动重试。</p>
@@ -60,15 +55,12 @@ const matchingBooks = computed(() => {
 
 <style scoped>
 small { color: var(--ink-soft); }
-.heading { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; padding: 14px 18px; }
+.heading { display: flex; justify-content: flex-end; padding: 10px 18px; }
 .panel { min-width: 0; background: var(--surface); border: 1px solid var(--line); border-radius: 12px; }
 .book-library { container-type: inline-size; }
 .library-label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
 .empty { padding: 10px 18px; color: var(--ink-soft); }
-.book-search { display: flex; position: relative; align-items: center; flex: 0 1 350px; }
-.book-search svg { position: absolute; left: 10px; color: var(--ink-soft); pointer-events: none; }
-.book-search input { color: inherit; border: 1px solid var(--line-strong); border-radius: 8px; background: var(--surface); padding: 8px 10px 8px 33px; width: 100%; min-width: 0; font: inherit; }
-:where(a, input):focus-visible { outline: 2px solid var(--primary); outline-offset: -2px; }
+a:focus-visible { outline: 2px solid var(--primary); outline-offset: -2px; }
 .book-list { list-style: none; padding: 0; margin: 0; }
 .book-list li { border-top: 1px solid var(--line); }
 .book-row, .book-columns { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 1fr) minmax(44px, .5fr) minmax(84px, .7fr) 96px; align-items: center; gap: 14px; padding: 13px 18px; }

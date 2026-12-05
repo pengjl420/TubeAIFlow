@@ -679,9 +679,15 @@ async function remove(shotId?: string) {
           </p>
         </div>
       </div>
-      <button v-if="!bookId" type="button" class="shot-primary" aria-haspopup="dialog" @click="importOpen = true">
-        <Plus :size="17" /> 导入分镜
-      </button>
+      <div v-if="!bookId" class="library-actions">
+        <label v-if="books.length" class="book-search">
+          <Search :size="16" aria-hidden="true" />
+          <input v-model="bookQuery" type="search" aria-label="搜索分镜文档" placeholder="搜索标题、文件名或来源">
+        </label>
+        <button type="button" class="shot-primary" aria-haspopup="dialog" @click="importOpen = true">
+          <Plus :size="17" /> 导入分镜
+        </button>
+      </div>
       <button v-if="book" type="button" aria-haspopup="dialog" :disabled="deleting" @click="openRename">重命名</button>
       <details v-if="book" :key="book.book.id" class="document-actions">
         <summary class="action-trigger" aria-label="文档操作" title="文档操作"><MoreHorizontal :size="19" /></summary>
@@ -706,7 +712,7 @@ async function remove(shotId?: string) {
     <p v-if="deleting || deleteFeedback" class="notice" role="status">{{ deleting ? '正在删除…' : deleteFeedback }}</p>
     <p v-if="error" role="alert" class="shot-error">{{ error }}</p>
     <button v-if="error && !book && !loading" @click="refresh">重新读取</button>
-    <ShotBookLibrary v-if="!bookId" v-model="bookQuery" :books="books" :loading="loading" :has-error="!!error"
+    <ShotBookLibrary v-if="!bookId" :book-query="bookQuery" :books="books" :loading="loading" :has-error="!!error"
       :refresh-failed="listRefreshFailed" />
     <ShotBookImportDrawer v-if="importOpen && !bookId" @close="closeImport" @imported="openImportedBook" />
     <dialog ref="renameDialog" class="rename-dialog" aria-labelledby="rename-book-title" @cancel.prevent="closeRename">
@@ -1139,6 +1145,10 @@ async function remove(shotId?: string) {
 .book-heading { display: flex; align-items: flex-start; gap: 10px; flex: 1 1 260px; min-width: 0; }
 .book-workspace-heading > .book-heading { flex-basis: 170px; }
 .book-heading-text { min-width: 0; overflow-wrap: anywhere; }
+.library-actions { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 8px; margin-inline-start: auto; max-width: 100%; }
+.book-search { display: flex; position: relative; align-items: center; width: 300px; max-width: 100%; }
+.book-search svg { position: absolute; left: 10px; color: var(--ink-soft); pointer-events: none; }
+.book-search input { color: inherit; border: 1px solid var(--line-strong); border-radius: 8px; background: var(--surface); padding: 8px 10px 8px 33px; width: 100%; min-width: 0; font: inherit; }
 .page-heading h1 { margin: 0 0 5px; font-size: 28px; }
 h2 { margin: 0; font-size: 18px; }
 h3 { font-size: 14px; }

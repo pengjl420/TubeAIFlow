@@ -60,7 +60,7 @@ def _task(session: Session, task_id: str) -> YouTubeDownloadTask:
 
 
 def _serialize(task: YouTubeDownloadTask) -> dict:
-    data = task.model_dump(exclude={"workspace", "staging_generation", "output_filename", "finished_at"})
+    data = task.model_dump(exclude={"workspace", "staging_generation", "output_filename", "published_filename", "finished_at"})
     data["output_path"] = str(downloads.output_file(task)) if task.status == "completed" else None
     data["completed_at"] = task.finished_at if task.status == "completed" else None
     data["elapsed_seconds"] = (

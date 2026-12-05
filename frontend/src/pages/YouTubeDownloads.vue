@@ -160,9 +160,9 @@ onUnmounted(() => {
           </button>
         </div>
       </div>
-      <p v-if="checkingTools || !toolsReady" class="tool-notice" role="status">
-        {{ checkingTools ? '正在检查下载工具…' : toolError || tools?.error || '下载工具尚未就绪' }}
-        <RouterLink v-if="!checkingTools" to="/settings/download-tools">前往下载工具设置</RouterLink>
+      <p v-if="!checkingTools && !toolsReady" class="tool-notice" role="status">
+        {{ toolError || tools?.error || '下载工具尚未就绪' }}
+        <RouterLink to="/settings/download-tools">前往下载工具设置</RouterLink>
       </p>
       <p v-if="submitError" id="submit-error" class="form-message error" role="alert">{{ submitError }}</p>
       <p v-if="submitNotice" class="form-message success" role="status">{{ submitNotice }}</p>

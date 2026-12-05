@@ -12,7 +12,10 @@ const batchLabels: Record<string, string> = {
   submission_unknown: '提交状态未知', closed: '已人工结束',
 }
 
-export function batchStatus(batch: Pick<MediaBatch, 'status' | 'paused'>) {
+export function batchStatus(batch: Pick<MediaBatch, 'status' | 'paused'> & Partial<Pick<MediaBatch, 'queue_position'>>) {
+  if (batch.status === 'queued' && batch.queue_position) {
+    return batch.paused ? `已暂停 · 第 ${batch.queue_position} 位` : `排队第 ${batch.queue_position} 位`
+  }
   return batch.paused ? '已暂停' : batchLabels[batch.status] || batch.status
 }
 
@@ -58,7 +61,8 @@ export function useShotMediaBatches({ book, batchMode, dirty, assetBusy, deletin
   const batchResult = ref('')
   const activeBatch = computed(() => batchHistory.value.find(item =>
     ['images', 'videos', 'merge_pending', 'merging'].includes(item.status)))
-  const queuedBatches = computed(() => batchHistory.value.filter(item => item.status === 'queued'))
+  const queuedBatches = computed(() => batchHistory.value.filter(item => item.status === 'queued')
+    .sort((a, b) => (a.queue_position ?? Infinity) - (b.queue_position ?? Infinity)))
   const overviewBatch = computed(() => activeBatch.value || queuedBatches.value.find(item => !item.paused) ||
     queuedBatches.value[0] || batchHistory.value[0])
   const canPauseBatch = computed(() => ['queued', 'images', 'videos', 'merge_pending'].includes(batchDetails.value?.status || ''))

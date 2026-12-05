@@ -95,6 +95,7 @@ class ShotMediaBatch(SQLModel, table=True):
     __table_args__ = (
         Index("ix_shot_media_batch_request_id", "request_id", unique=True),
         Index("ix_shot_media_batch_book", "book_id", "created_at"),
+        Index("ix_shot_media_batch_queue", "status", "queue_sequence", "created_at", "id"),
         Index("ix_shot_media_batch_active_port", "port", unique=True, sqlite_where=text(
             "status IN ('images','videos')"
         )),
@@ -110,6 +111,7 @@ class ShotMediaBatch(SQLModel, table=True):
     archive_name: str = Field(default="", sa_column_kwargs={"server_default": ""})
     request_id: str | None = None
     status: str = "images"
+    queue_sequence: int = Field(default=0, sa_column_kwargs={"server_default": "0"})
     paused: bool = Field(default=False, sa_column_kwargs={"server_default": "0"})
     items_json: str = "[]"
     narration_id: str | None = None

@@ -8,6 +8,8 @@ from sqlalchemy import create_engine as create_sqlalchemy_engine, event, inspect
 from sqlalchemy.exc import IntegrityError
 
 from app import database
+from app.models.shot_book import ShotBook
+from app.models.shot_image import ShotImageConnection
 
 
 class HistoricalDatabaseMigrationTests(unittest.TestCase):
@@ -93,6 +95,39 @@ class HistoricalDatabaseMigrationTests(unittest.TestCase):
             versions,
             [(version,) for version in range(1, 43)],
         )
+
+    def test_v63_preserves_the_previous_fifo_order_for_queued_batches(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            engine = create_sqlalchemy_engine(f"sqlite:///{Path(directory) / 'queue.db'}")
+            try:
+                with patch.object(database, "engine", engine):
+                    database._apply_migrations(target_version=62)
+                    with engine.begin() as connection:
+                        connection.exec_driver_sql("DROP INDEX ix_shot_media_batch_queue")
+                        connection.exec_driver_sql("ALTER TABLE shot_media_batches DROP COLUMN queue_sequence")
+                        book = ShotBook(id="book", workbook_name="shots.xlsx", project_title="Example", schema_version="1",
+                                        source_kind="srt", source_name="Example", source_sha256="sha", aspect_ratio="16:9",
+                                        style_prompt="", style_negative_prompt="")
+                        connection.execute(ShotBook.__table__.insert(), book.model_dump())
+                        tunnel = ShotImageConnection(port=8189, credential_id="test")
+                        connection.execute(ShotImageConnection.__table__.insert(), tunnel.model_dump())
+                        connection.exec_driver_sql("""
+                            INSERT INTO shot_media_batches
+                                (id, book_id, port, workspace, created_at, status, paused, items_json, error,
+                                 finished_at, merge_started_at)
+                            VALUES ('b', 'book', 8189, '', 1, 'queued', 1, '[]', '', 0, 0),
+                                   ('c', 'book', 8189, '', 2, 'queued', 0, '[]', '', 0, 0),
+                                   ('a', 'book', 8189, '', 1, 'queued', 0, '[]', '', 0, 0),
+                                   ('done', 'book', 8189, '', 0, 'succeeded', 0, '[]', '', 0, 0)
+                        """)
+                    database._apply_migrations()
+                    with engine.connect() as connection:
+                        rows = connection.exec_driver_sql("""
+                            SELECT id, queue_sequence, paused FROM shot_media_batches ORDER BY queue_sequence
+                        """).all()
+                self.assertEqual(rows, [("done", 0, 0), ("a", 1, 0), ("b", 2, 1), ("c", 3, 0)])
+            finally:
+                engine.dispose()
 
     def test_scene_revision_migration_installs_referential_integrity_triggers(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

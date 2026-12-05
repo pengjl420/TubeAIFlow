@@ -31,7 +31,7 @@ function isCurrentSection(path: string) {
   <div class="app-shell taf-shell" :class="{ 'is-settings': isSettings }">
     <a class="taf-skip-link" href="#main-content" @click.prevent="mainContent?.focus()">跳到页面内容</a>
     <aside class="sidebar taf-sidebar">
-      <RouterLink class="brand taf-brand" to="/voice-generation" aria-label="前往配音生成">
+      <RouterLink class="brand taf-brand" to="/video-productions" aria-label="前往制作管理">
         <img class="brand-mark taf-brand-mark" src="/brand/tubeaifolw-logo.png" alt="" width="32" height="32" />
         <strong>TubeAiFolw</strong>
       </RouterLink>

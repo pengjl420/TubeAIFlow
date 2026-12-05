@@ -1,13 +1,14 @@
 import json
 import shutil
 import time
+from hashlib import sha256
 from pathlib import Path
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
-from sqlalchemy import update
+from sqlalchemy import func, update
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session, select
 
@@ -25,6 +26,7 @@ from app.models.video_production import VideoProduction, VideoProductionEvent
 from app.models.voice_generation import VoiceGenerationTask
 from app.services import shot_image_queue, shot_media_delivery
 
+from app.api.shot_books import shot_book_release_dates
 from app.api.shot_connections import generation_connection
 from app.api.shot_images import enqueue
 from app.services.shot_output_paths import book_archive_name
@@ -45,9 +47,26 @@ class MediaMergeRequest(BaseModel):
     use_latest_videos: bool = False
 
 
-def _batch_summary(batch: ShotMediaBatch) -> dict:
+class QueuePositionRequest(BaseModel):
+    position: int = Field(ge=1, strict=True)
+    queue_version: str = Field(min_length=64, max_length=64)
+
+
+def _batch_position(session: Session, batch: ShotMediaBatch) -> int | None:
+    if batch.status != "queued":
+        return None
+    positions = shot_image_queue.queued_batch_positions()
+    return session.exec(select(positions.c.position).where(positions.c.id == batch.id)).first()
+
+
+def _queue_version(batch_ids: list[str]) -> str:
+    return sha256(json.dumps(batch_ids).encode()).hexdigest()
+
+
+def _batch_summary(batch: ShotMediaBatch, queue_position: int | None = None) -> dict:
     return {"id": batch.id, "port": batch.port, "status": batch.status, "error": batch.error,
             "paused": batch.paused,
+            "queue_position": queue_position,
             "created_at": batch.created_at, "elapsed_ms": shot_image_queue.elapsed_ms(
                 batch.created_at, batch.finished_at),
             "merge_elapsed_ms": shot_image_queue.elapsed_ms(
@@ -93,7 +112,8 @@ def create_media_batch(book_id: str, payload: MediaBatchRequest, session: Sessio
     request_id = payload.request_id.hex
     existing = _batch_for_request(session, request_id)
     if existing is not None:
-        return {"success": True, "data": _batch_summary(_require_batch(session, book_id, existing.id))}
+        batch = _require_batch(session, book_id, existing.id)
+        return {"success": True, "data": _batch_summary(batch, _batch_position(session, batch))}
     book = session.get(ShotBook, book_id)
     if book is None:
         raise HTTPException(404, "视频不存在。")
@@ -116,10 +136,12 @@ def create_media_batch(book_id: str, payload: MediaBatchRequest, session: Sessio
     if payload.link_production is True and not can_link:
         raise HTTPException(409, "无法关联此批次。请刷新关联状态，并确认所选范围包含全部镜头。")
 
+    last_sequence = session.exec(select(func.max(ShotMediaBatch.queue_sequence))
+                                 .where(ShotMediaBatch.status == "queued")).one()
     batch = ShotMediaBatch(id=new_record_id(session, ShotMediaBatch), book_id=book_id, port=connection.port,
                            request_id=request_id, archive_name=book_archive_name(book),
                            workspace=str(get_settings().workspace_dir.resolve()), created_at=time.time(),
-                           status="queued")
+                           status="queued", queue_sequence=(last_sequence or 0) + 1)
     items = [{"shot_id": shot.shot_id, "start_ms": shot.start_ms, "end_ms": shot.end_ms} for shot in shots]
     _validate_batch_timing(items)
     narration_path = None
@@ -166,7 +188,8 @@ def create_media_batch(book_id: str, payload: MediaBatchRequest, session: Sessio
         session.rollback()
         existing = _batch_for_request(session, request_id)
         if existing is not None:
-            return {"success": True, "data": _batch_summary(_require_batch(session, book_id, existing.id))}
+            batch = _require_batch(session, book_id, existing.id)
+            return {"success": True, "data": _batch_summary(batch, _batch_position(session, batch))}
         raise HTTPException(409, "无法保存批量任务，请刷新后重试。") from exc
     except HTTPException:
         session.rollback()
@@ -174,14 +197,37 @@ def create_media_batch(book_id: str, payload: MediaBatchRequest, session: Sessio
     finally:
         if narration_path and not snapshot_committed:
             narration_path.unlink(missing_ok=True)
-    return {"success": True, "data": _batch_summary(batch)}
+    return {"success": True, "data": _batch_summary(batch, _batch_position(session, batch))}
+
+
+@router.get("/shot-books/media-batches/queue")
+def list_media_batch_queue(session: Session = Depends(get_session)):
+    dates = shot_book_release_dates()
+    rows = session.exec(select(
+        ShotMediaBatch.id, ShotMediaBatch.book_id, ShotBook.project_title,
+        ShotMediaBatch.created_at, ShotMediaBatch.paused, dates.c.release_date,
+    ).select_from(ShotMediaBatch).join(ShotBook, ShotBook.id == ShotMediaBatch.book_id)
+        .join(dates, dates.c.book_id == ShotBook.id)
+        .where(ShotMediaBatch.status == "queued").order_by(*shot_image_queue.queued_batch_order())).all()
+    return {"success": True, "data": {
+        "queue_version": _queue_version([row.id for row in rows]),
+        "items": [
+            {"id": row.id, "book_id": row.book_id, "title": row.project_title,
+             "created_at": row.created_at, "paused": row.paused, "queue_position": position,
+             "release_date": row.release_date}
+            for position, row in enumerate(rows, 1)
+        ],
+    }}
 
 
 @router.get(BATCHES)
 def list_media_batches(book_id: str, session: Session = Depends(get_session)):
-    batches = session.exec(select(ShotMediaBatch).where(ShotMediaBatch.book_id == book_id)
+    positions = shot_image_queue.queued_batch_positions()
+    batches = session.exec(select(ShotMediaBatch, positions.c.position)
+                           .outerjoin(positions, positions.c.id == ShotMediaBatch.id)
+                           .where(ShotMediaBatch.book_id == book_id)
                            .order_by(ShotMediaBatch.created_at.desc()))
-    return {"success": True, "data": [_batch_summary(batch) for batch in batches]}
+    return {"success": True, "data": [_batch_summary(batch, position) for batch, position in batches]}
 
 
 @router.get(BATCHES + "/{batch_id}")
@@ -205,11 +251,33 @@ def get_media_batch(book_id: str, batch_id: str, session: Session = Depends(get_
             }
         items.append(shot)
     return {"success": True, "data": {
-        **_batch_summary(batch), "items": items,
+        **_batch_summary(batch, _batch_position(session, batch)), "items": items,
         "image_elapsed_ms": durations.get("image"),
         "video_elapsed_ms": durations.get("video"),
         "has_recoverable_jobs": any(job.status in ("waiting_remote", "waiting_download") for job in jobs.values()),
     }}
+
+
+@router.patch(BATCHES + "/{batch_id}/queue-position")
+def move_media_batch(book_id: str, batch_id: str, payload: QueuePositionRequest,
+                     session: Session = Depends(get_session)):
+    session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+    batch = _require_batch(session, book_id, batch_id)
+    if batch.status != "queued":
+        raise HTTPException(409, "此批次已离开待启动队列。")
+    queued = list(session.exec(select(ShotMediaBatch).where(ShotMediaBatch.status == "queued")
+                               .order_by(*shot_image_queue.queued_batch_order())))
+    if payload.queue_version != _queue_version([item.id for item in queued]):
+        raise HTTPException(409, "排队顺序已变化，请重新选择位次。")
+    if payload.position > len(queued):
+        raise HTTPException(422, f"排队位次必须在 1 至 {len(queued)} 之间。")
+    queued.remove(batch)
+    queued.insert(payload.position - 1, batch)
+    for sequence, item in enumerate(queued, 1):
+        item.queue_sequence = sequence
+    summary = _batch_summary(batch, payload.position)
+    session.commit()
+    return {"success": True, "data": summary}
 
 
 @router.post(BATCHES + "/{batch_id}/pause")
@@ -222,7 +290,7 @@ def pause_media_batch(book_id: str, batch_id: str, session: Session = Depends(ge
         session.rollback()
         raise HTTPException(409, "当前阶段无法暂停。")
     session.commit()
-    return {"success": True, "data": _batch_summary(batch)}
+    return {"success": True, "data": _batch_summary(batch, _batch_position(session, batch))}
 
 
 @router.post(BATCHES + "/{batch_id}/resume")
@@ -249,7 +317,7 @@ def resume_media_batch(book_id: str, batch_id: str, session: Session = Depends(g
     except IntegrityError as exc:
         session.rollback()
         raise HTTPException(409, "分镜或云端连接已有其他批次或生成任务，请处理后再继续。") from exc
-    return {"success": True, "data": _batch_summary(batch)}
+    return {"success": True, "data": _batch_summary(batch, _batch_position(session, batch))}
 
 
 def _restore_failed_batch(session: Session, batch: ShotMediaBatch) -> None:

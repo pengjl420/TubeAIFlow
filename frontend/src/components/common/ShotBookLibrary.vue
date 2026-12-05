@@ -36,11 +36,15 @@ defineProps<{ books: ShotBook[]; hasBooks: boolean; loading: boolean; hasError: 
           <span class="book-ratio"><small>{{ item.aspect_ratio || '—' }}</small></span>
           <span class="book-status">
             <small class="mobile-status-label">生成状态</small>
-            <small class="status-badge" :class="{
+            <small v-if="!item.queued_batches?.length || item.batch_status?.status !== 'queued'" class="status-badge" :class="{
               success: !item.batch_status?.paused && item.batch_status?.status === 'succeeded',
               warning: item.batch_status?.paused || ['failed', 'merge_failed'].includes(item.batch_status?.status || ''),
               active: item.batch_status && !item.batch_status.paused && ['queued', 'images', 'videos', 'merge_pending', 'merging'].includes(item.batch_status.status),
             }">{{ item.batch_status ? batchStatus(item.batch_status) : '暂无批次' }}</small>
+            <small v-for="batch in item.queued_batches" :key="batch.id" class="status-badge"
+              :class="batch.paused ? 'warning' : 'active'">
+              {{ batchStatus({ status: 'queued', paused: batch.paused, queue_position: batch.queue_position }) }}
+            </small>
           </span>
           <span class="book-action"><span>打开工作区</span><ChevronRight :size="16" aria-hidden="true" /></span>
         </RouterLink>
@@ -55,12 +59,12 @@ small { color: var(--ink-soft); }
 .panel { min-width: 0; background: var(--surface); border: 1px solid var(--line); border-radius: 12px; }
 .book-library { container-type: inline-size; padding: 0; }
 .empty { padding: 10px 18px; color: var(--ink-soft); }
-a:focus-visible { outline: 2px solid var(--primary); outline-offset: -2px; }
 .book-list { list-style: none; padding: 0; margin: 0; }
 .book-list li { border-top: 1px solid var(--line); }
 .book-row, .book-columns { display: grid; grid-template-columns: minmax(0, 2fr) 88px minmax(0, 1fr) minmax(44px, .5fr) minmax(84px, .7fr) 96px; align-items: center; gap: 14px; padding: 13px 18px; }
 .book-columns { position: sticky; top: 0; z-index: 1; border-radius: 11px 11px 0 0; font-size: 13px; font-weight: 600; background: var(--surface-soft); color: var(--ink-soft); }
 .book-row { color: var(--ink); text-decoration: none; }
+.book-row:focus-visible { outline: 2px solid var(--primary); outline-offset: -2px; }
 .book-list li:last-child .book-row { border-radius: 0 0 12px 12px; }
 .book-row:hover { background: var(--primary-soft); }
 .book-name, .book-action { display: flex; align-items: center; gap: 10px; min-width: 0; }
@@ -68,7 +72,7 @@ a:focus-visible { outline: 2px solid var(--primary); outline-offset: -2px; }
 .book-icon { display: grid; place-items: center; width: 39px; height: 39px; flex: none; color: var(--primary); background: var(--primary-soft); border-radius: 8px; }
 .book-source { overflow-wrap: anywhere; }
 .book-ratio small { display: inline-block; padding: 3px 7px; border-radius: 6px; background: var(--surface-soft); }
-.book-status { display: flex; align-items: center; gap: 6px; }
+.book-status { display: grid; justify-items: start; gap: 6px; }
 .mobile-status-label { display: none; }
 .status-badge { padding: 3px 7px; border-radius: 6px; background: var(--surface-soft); }
 .status-badge.active { color: var(--primary); background: var(--primary-soft); }
@@ -81,7 +85,7 @@ a:focus-visible { outline: 2px solid var(--primary); outline-offset: -2px; }
   .book-row { grid-template-columns: minmax(0, 1fr) auto auto; gap: 5px 10px; }
   .book-name { grid-column: 1 / -1; }
   .book-source { padding-left: 49px; }
-  .book-status { grid-column: 1 / 3; grid-row: 2; padding-left: 49px; flex-wrap: wrap; }
+  .book-status { grid-column: 1 / 3; grid-row: 2; padding-left: 49px; }
   .book-release { grid-column: 3; grid-row: 2; justify-self: end; }
   .mobile-status-label { display: inline; }
 }

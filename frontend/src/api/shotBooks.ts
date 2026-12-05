@@ -18,6 +18,7 @@ export interface ShotBook {
   style_prompt: string
   style_negative_prompt: string
   batch_status?: Pick<MediaBatch, 'status' | 'paused'> | null
+  queued_batches?: (Pick<MediaBatch, 'id' | 'paused'> & { queue_position: number })[]
 }
 
 export interface ShotFields {
@@ -146,11 +147,24 @@ export interface MediaBatch {
   port: number
   status: string
   paused: boolean
+  queue_position: number | null
   error: string
   created_at: number
   elapsed_ms: number
   merge_elapsed_ms: number | null
   duration_ms: number | null
+}
+export interface MediaBatchQueue {
+  queue_version: string
+  items: {
+    id: string
+    book_id: string
+    title: string
+    created_at: number
+    release_date: string | null
+    paused: boolean
+    queue_position: number
+  }[]
 }
 interface BatchStage { status: string; error: string; elapsed_ms: number | null }
 export interface MediaBatchDetails extends MediaBatch {
@@ -167,6 +181,12 @@ export const createMediaBatch = async (book: string, input: ShotImageRequest & {
   unwrap<MediaBatch>(await apiClient.post(mediaBatches(book), input, { timeout: 120000 }))
 export const listMediaBatches = async (book: string) =>
   unwrap<MediaBatch[]>(await apiClient.get(mediaBatches(book)))
+export const listMediaBatchQueue = async () =>
+  unwrap<MediaBatchQueue>(await apiClient.get(`${base}/media-batches/queue`))
+export const moveMediaBatch = async (book: string, id: string, position: number, queueVersion: string) =>
+  unwrap<MediaBatch>(await apiClient.patch(`${mediaBatches(book)}/${encodeURIComponent(id)}/queue-position`, {
+    position, queue_version: queueVersion,
+  }))
 export const getMediaBatch = async (book: string, id: string) =>
   unwrap<MediaBatchDetails>(await apiClient.get(`${mediaBatches(book)}/${encodeURIComponent(id)}`))
 export const updateMediaBatch = async (book: string, id: string, action: 'pause' | 'resume' | 'merge',

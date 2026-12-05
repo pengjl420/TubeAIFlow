@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { ArrowDownToLine, ChevronLeft, ChevronRight, Clapperboard, Images, ListChecks, MoreHorizontal, Plus, Upload, Workflow, X } from 'lucide-vue-next'
+import { ArrowDownToLine, ChevronLeft, ChevronRight, Clapperboard, Images, ListChecks, ListOrdered, MoreHorizontal, Plus, Upload, Workflow, X } from 'lucide-vue-next'
 import ListPagination from '../components/common/ListPagination.vue'
 import ReleaseDateFilter from '../components/common/ReleaseDateFilter.vue'
 import SearchField from '../components/common/SearchField.vue'
@@ -9,6 +9,7 @@ import { compareByReleaseDate, matchesReleaseDate } from '../utils/releaseDate'
 import { onBeforeRouteLeave, onBeforeRouteUpdate, useRoute, useRouter } from 'vue-router'
 import ShotBookLibrary from '../components/common/ShotBookLibrary.vue'
 import ShotBookImportDrawer from '../components/common/ShotBookImportDrawer.vue'
+import ShotBatchQueueDialog from '../components/common/ShotBatchQueueDialog.vue'
 import ShotCloudTest from '../components/common/ShotCloudTest.vue'
 import { useShotMediaBatches } from '../workflows/useShotMediaBatches'
 import { ApiError } from '../api/client'
@@ -176,6 +177,13 @@ const {
   resetBatchState, submitBatch, changeBatch,
   batchTime,
 } = useShotMediaBatches({ book, batchMode, dirty, assetBusy, deleting })
+const queueDialogOpen = ref(false)
+
+function queuePositionSaved() {
+  showToast({ title: '排队位次已更新', tone: 'success' })
+  void refreshLibraryStatus()
+}
+
 const batchOverviewLabel = computed(() => {
   const run = overviewBatch.value
   if (batchHistoryError.value) return run ? `${batchStatus(run)} · 更新失败` : '读取失败'
@@ -335,26 +343,34 @@ watch(bookId, async id => {
   if (!disposed && bookId.value === id) pageHeading.value?.focus()
 })
 onMounted(refresh)
+let libraryStatusRequest = 0
+
+async function refreshLibraryStatus() {
+  const request = ++libraryStatusRequest
+  const current = () => !disposed && !bookId.value && request === libraryStatusRequest
+  try {
+    const result = await listBooks()
+    if (!current()) return
+    books.value = result
+    listRefreshFailed.value = false
+    error.value = ''
+  } catch {
+    if (current()) listRefreshFailed.value = true
+  }
+}
+
 watch(bookId, (id, previous, onCleanup) => {
+  queueDialogOpen.value = false
   if (id) return
   let stopped = false
   let timer: number | undefined
   onCleanup(() => {
     stopped = true
+    libraryStatusRequest++
     window.clearTimeout(timer)
   })
   async function pollList() {
-    if (!loading.value) {
-      try {
-        const result = await listBooks()
-        if (stopped || bookId.value) return
-        books.value = result
-        listRefreshFailed.value = false
-        error.value = ''
-      } catch {
-        if (!stopped && !bookId.value) listRefreshFailed.value = true
-      }
-    }
+    if (!loading.value) await refreshLibraryStatus()
     if (!stopped) timer = window.setTimeout(() => void pollList(), 3000)
   }
   if (previous) void pollList()
@@ -762,6 +778,10 @@ async function remove(shotId?: string) {
           aria-label="清除筛选" title="清除筛选" @click="clearBookFilters">
           <X :size="15" aria-hidden="true" /><span>清除筛选</span>
         </button>
+        <button type="button" class="taf-list-action" aria-label="调整位次" title="调整位次"
+          aria-haspopup="dialog" @click="queueDialogOpen = true">
+          <ListOrdered :size="16" aria-hidden="true" /><span>调整位次</span>
+        </button>
         <button type="button" class="taf-list-action primary" aria-label="导入分镜" title="导入分镜"
           aria-haspopup="dialog" @click="importOpen = true">
           <Plus :size="16" aria-hidden="true" /><span>导入分镜</span>
@@ -798,6 +818,8 @@ async function remove(shotId?: string) {
     </div>
     <ListPagination v-if="!bookId" v-model:page="bookPage" v-model:page-size="bookPageSize" :pages="bookPages" :total="matchingBooks.length" />
     <ShotBookImportDrawer v-if="importOpen && !bookId" @close="closeImport" @imported="openImportedBook" />
+    <ShotBatchQueueDialog v-if="queueDialogOpen && !bookId"
+      @close="queueDialogOpen = false" @saved="queuePositionSaved" @refresh="refreshLibraryStatus" />
     <dialog ref="renameDialog" class="rename-dialog" aria-labelledby="rename-book-title" @cancel.prevent="closeRename">
       <form @submit.prevent="saveBookName">
         <h2 id="rename-book-title">修改分镜文档名称</h2>

@@ -1,5 +1,6 @@
 import json
 import time
+from collections import defaultdict
 from pathlib import Path
 from typing import Annotated
 
@@ -25,7 +26,7 @@ from app.models.shot_image import ACTIVE_ASSET_STATUSES, BATCH_RUNNING_STATUSES,
 from app.models.video_plan import VideoPlan
 from app.models.video_production import VideoProduction
 from app.models.voice_generation import VoiceGenerationTask
-from app.services.shot_image_queue import cancel_remote, image_path, inspect_image
+from app.services.shot_image_queue import cancel_remote, image_path, inspect_image, queued_batch_positions
 from app.services.shot_media_delivery import merge_process_id
 from app.services.shot_references import describe_asset, image_status, load_references, reference_path, store_reference
 from app.services.shot_output_paths import book_archive_name, book_archive_path
@@ -150,9 +151,7 @@ def import_book(
     return {"success": True, "data": _require(session, book.id)}
 
 
-@router.get("")
-def list_books(session: Session = Depends(get_session)):
-    candidate = aliased(ShotMediaBatch)
+def shot_book_release_dates():
     book_production = aliased(VideoProduction)
     voice_production = aliased(VideoProduction)
     release_date = case(
@@ -160,6 +159,29 @@ def list_books(session: Session = Depends(get_session)):
         (voice_production.id.is_not(None), voice_production.release_date),
         else_=VoiceGenerationTask.release_date,
     )
+    return (
+        select(ShotBook.id.label("book_id"), release_date.label("release_date"))
+        .select_from(ShotBook)
+        .outerjoin(book_production, book_production.book_id == ShotBook.id)
+        .outerjoin(voice_production, voice_production.voice_task_id == ShotBook.voice_task_id)
+        .outerjoin(VoiceGenerationTask, VoiceGenerationTask.id == ShotBook.voice_task_id)
+        .subquery()
+    )
+
+
+@router.get("")
+def list_books(session: Session = Depends(get_session)):
+    positions = queued_batch_positions()
+    queued_by_book = defaultdict(list)
+    queued = session.exec(select(
+        positions.c.id, positions.c.book_id, positions.c.paused, positions.c.position,
+    ).order_by(positions.c.position))
+    for row in queued:
+        queued_by_book[row.book_id].append({
+            "id": row.id, "paused": row.paused, "queue_position": row.position,
+        })
+    candidate = aliased(ShotMediaBatch)
+    dates = shot_book_release_dates()
     overview_id = (
         select(candidate.id)
         .where(candidate.book_id == ShotBook.id)
@@ -177,16 +199,16 @@ def list_books(session: Session = Depends(get_session)):
         .scalar_subquery()
     )
     rows = session.exec(
-        select(ShotBook, ShotMediaBatch.status, ShotMediaBatch.paused, release_date)
+        select(ShotBook, ShotMediaBatch.status, ShotMediaBatch.paused, dates.c.release_date)
         .select_from(ShotBook)
         .outerjoin(ShotMediaBatch, ShotMediaBatch.id == overview_id)
-        .outerjoin(book_production, book_production.book_id == ShotBook.id)
-        .outerjoin(voice_production, voice_production.voice_task_id == ShotBook.voice_task_id)
-        .outerjoin(VoiceGenerationTask, VoiceGenerationTask.id == ShotBook.voice_task_id)
+        .join(dates, dates.c.book_id == ShotBook.id)
         .order_by(ShotBook.created_at.desc(), ShotBook.id)
     )
     return {"success": True, "data": [
-        {**book.model_dump(), "release_date": tag, "batch_status": {"status": status, "paused": paused} if status else None}
+        {**book.model_dump(), "release_date": tag,
+         "batch_status": {"status": status, "paused": paused} if status else None,
+         "queued_batches": queued_by_book.get(book.id, [])}
         for book, status, paused, tag in rows
     ]}
 

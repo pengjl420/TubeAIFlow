@@ -537,6 +537,98 @@ def test_local_merge_allows_single_generation_on_the_same_connection(setup, tmp_
         assert conflict.value.status_code == 409
 
 
+def test_media_batch_queue_order_is_shared_by_position_api_and_dispatch(setup, tmp_path):
+    api, engine = setup
+    base = "/api/shot-books"
+    queue_url = f"{base}/media-batches/queue"
+    with Session(engine) as session:
+        template = session.get(ShotBook, "book")
+        for book_id in ("second", "third", "parallel"):
+            session.add(ShotBook(**{**template.model_dump(), "id": book_id, "project_title": book_id}))
+        for book_id in ("book", "second", "third"):
+            voice_id = f"{book_id}-voice"
+            session.add(VoiceGenerationTask(id=voice_id, voice_profile_id="profile", voice_profile_name="Voice",
+                                            text="Example", output_filename="voice.wav", queue_sequence=1,
+                                            release_date="2026-12-05"))
+            session.get(ShotBook, book_id).voice_task_id = voice_id
+        session.add(VideoProduction(id="book-production", title="Book production", book_id="book",
+                                    release_date="2026-12-07"))
+        session.add(VideoProduction(id="voice-production", title="Voice production", voice_task_id="second-voice",
+                                    release_date="2026-12-06"))
+        for port in (8189, 8190):
+            session.add(ShotImageConnection(port=port, credential_id="test"))
+        for position, (batch_id, book_id, port) in enumerate((
+            ("a", "book", 8189), ("b", "second", 8189), ("c", "third", 8189), ("d", "parallel", 8190),
+        ), 1):
+            session.add(ShotMediaBatch(id=batch_id, book_id=book_id, port=port, workspace=str(tmp_path),
+                                       created_at=position, status="queued", queue_sequence=position,
+                                       paused=batch_id == "a"))
+        session.commit()
+
+    first = api.get(queue_url).json()["data"]
+    assert [item["id"] for item in first["items"]] == ["a", "b", "c", "d"]
+    dates = {item["id"]: item["release_date"] for item in api.get(base).json()["data"]}
+    assert [item["release_date"] for item in first["items"]] == ["2026-12-07", "2026-12-06", "2026-12-05", None]
+    assert all(item["release_date"] == dates[item["book_id"]] for item in first["items"])
+    assert first["items"][0]["paused"] is True
+    third_url = f"{base}/third/media-batches/c"
+    other_url = f"{base}/second/media-batches/b"
+    assert api.patch(f"{third_url}/queue-position", json={
+        "position": 5, "queue_version": first["queue_version"],
+    }).status_code == 422
+    moved = api.patch(f"{third_url}/queue-position", json={
+        "position": 1, "queue_version": first["queue_version"],
+    })
+    assert moved.status_code == 200, moved.text
+    assert moved.json()["data"]["queue_position"] == 1
+    assert api.patch(f"{other_url}/queue-position", json={
+        "position": 1, "queue_version": first["queue_version"],
+    }).status_code == 409
+    latest = api.get(queue_url).json()["data"]
+    assert [item["id"] for item in latest["items"]] == ["c", "a", "b", "d"]
+    assert api.get(third_url).json()["data"]["queue_position"] == 1
+    assert api.get(f"{base}/book/media-batches").json()["data"][0]["queue_position"] == 2
+
+    engine.dispose()  # Force the worker to load the saved order through a new database connection.
+    with Session(engine) as session:
+        session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+        queue._start_queued_batches(session)
+        session.commit()
+    assert api.get(third_url).json()["data"]["queue_position"] is None
+    assert api.get(f"{base}/parallel/media-batches/d").json()["data"]["status"] == "images"
+    assert api.patch(f"{third_url}/queue-position", json={
+        "position": 1, "queue_version": latest["queue_version"],
+    }).status_code == 409
+    assert api.get(other_url).json()["data"]["status"] == "queued"
+    paused_url = f"{base}/book/media-batches/a"
+    remaining = api.get(queue_url).json()["data"]
+    assert api.patch(f"{paused_url}/queue-position", json={
+        "position": 2, "queue_version": remaining["queue_version"],
+    }).json()["data"]["paused"] is True
+    with Session(engine) as session:
+        session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+        finished = session.get(ShotMediaBatch, "c")
+        finished.status = "succeeded"
+        session.flush()
+        queue._start_queued_batches(session)
+        session.commit()
+    assert api.get(other_url).json()["data"]["status"] == "images"
+    assert api.get(paused_url).json()["data"]["queue_position"] == 1
+    with Session(engine) as session:
+        session.add(ShotMediaBatch(id="extra", book_id="book", port=8189, workspace=str(tmp_path),
+                                   created_at=5, status="queued", queue_sequence=3))
+        session.add(ShotMediaBatch(id="merging", book_id="book", port=8189, workspace=str(tmp_path),
+                                   created_at=6, status="merging"))
+        session.commit()
+    books = api.get(base).json()["data"]
+    book = next(item for item in books if item["id"] == "book")
+    assert book["batch_status"]["status"] == "merging"
+    assert book["queued_batches"] == [
+        {"id": "a", "paused": True, "queue_position": 1},
+        {"id": "extra", "paused": False, "queue_position": 2},
+    ]
+
+
 def test_batch_keeps_remote_queue_filled_while_archive_is_blocked(setup, monkeypatch, tmp_path):
     _, engine = setup
     job_ids = [f"job-{index}" for index in range(1, 5)]
@@ -1414,6 +1506,7 @@ def test_media_batch_waits_for_every_image_and_preserves_order_through_merge(set
     assert queued_response.status_code == 202, queued_response.text
     queued = queued_response.json()["data"]
     assert queued["status"] == "queued"
+    assert queued["queue_position"] == 1
     assert api.post(url, json=queued_request).json()["data"]["id"] == queued["id"]
     queued_url = f"{url}/{queued['id']}"
     assert api.post(f"{queued_url}/pause").json()["data"]["paused"] is True

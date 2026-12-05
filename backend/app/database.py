@@ -13,7 +13,7 @@ from app.config import DATABASE_PATH
 from app.infrastructure.video_production_triggers import install_video_production_triggers
 
 
-LATEST_SCHEMA_VERSION = 62
+LATEST_SCHEMA_VERSION = 63
 
 
 DATABASE_PATH.parent.mkdir(parents=True, exist_ok=True)
@@ -801,6 +801,7 @@ def _apply_migrations(*, target_version: int = LATEST_SCHEMA_VERSION, backup: bo
     ]
     migrations[61] = []
     migrations[62] = []
+    migrations[63] = []
     with engine.begin() as connection:
         # Explicit BEGIN keeps DDL and the version marker in the same transaction.
         connection.exec_driver_sql("BEGIN IMMEDIATE")
@@ -931,6 +932,25 @@ def _apply_migrations(*, target_version: int = LATEST_SCHEMA_VERSION, backup: bo
                 for table in ("video_productions", "voice_generation_tasks"):
                     if "release_date" not in {column["name"] for column in inspect(connection).get_columns(table)}:
                         connection.exec_driver_sql(f"ALTER TABLE {table} ADD COLUMN release_date VARCHAR")
+            if version == 63:
+                columns = {column["name"] for column in inspect(connection).get_columns("shot_media_batches")}
+                if "queue_sequence" not in columns:
+                    connection.exec_driver_sql(
+                        "ALTER TABLE shot_media_batches ADD COLUMN queue_sequence INTEGER NOT NULL DEFAULT 0"
+                    )
+                connection.exec_driver_sql("""
+                    WITH ordered AS (
+                        SELECT id, ROW_NUMBER() OVER (ORDER BY created_at, id) AS position
+                        FROM shot_media_batches WHERE status = 'queued'
+                    )
+                    UPDATE shot_media_batches
+                    SET queue_sequence = (SELECT position FROM ordered WHERE ordered.id = shot_media_batches.id)
+                    WHERE status = 'queued'
+                """)
+                connection.exec_driver_sql("""
+                    CREATE INDEX IF NOT EXISTS ix_shot_media_batch_queue
+                    ON shot_media_batches (status, queue_sequence, created_at, id)
+                """)
             connection.exec_driver_sql(
                 "INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)",
                 (version, utc_now_iso()),

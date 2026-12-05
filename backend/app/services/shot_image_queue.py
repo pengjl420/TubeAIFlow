@@ -548,9 +548,20 @@ def _fail_batch(session: Session, batch: ShotMediaBatch, label: str, error: str)
     ).values(status="batch_skipped", finished_at=batch.finished_at, error="批量任务已停止。"))
 
 
+def queued_batch_order():
+    return (ShotMediaBatch.queue_sequence, ShotMediaBatch.created_at, ShotMediaBatch.id)
+
+
+def queued_batch_positions():
+    return select(
+        ShotMediaBatch.id, ShotMediaBatch.book_id, ShotMediaBatch.paused,
+        func.row_number().over(order_by=queued_batch_order()).label("position"),
+    ).where(ShotMediaBatch.status == "queued").subquery()
+
+
 def _start_queued_batches(session: Session) -> None:
     queued = session.exec(select(ShotMediaBatch).where(ShotMediaBatch.status == "queued")
-                          .order_by(ShotMediaBatch.created_at, ShotMediaBatch.id)).all()
+                          .order_by(*queued_batch_order())).all()
     if not queued:
         return
     running = session.exec(select(ShotMediaBatch.port, ShotMediaBatch.book_id, ShotMediaBatch.status).where(
@@ -569,7 +580,7 @@ def _start_queued_batches(session: Session) -> None:
             # A queued batch waiting on its own local merge cannot claim idle GPU capacity.
             continue
         can_start = not batch.paused and batch.port not in ports and batch.book_id not in books
-        # Keep the head of each book and connection queue in submission order.
+        # Keep the head of each book and connection queue in dispatch order.
         ports.add(batch.port)
         books.add(batch.book_id)
         if not can_start:

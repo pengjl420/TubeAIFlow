@@ -52,6 +52,11 @@ class QueuePositionRequest(BaseModel):
     queue_version: str = Field(min_length=64, max_length=64)
 
 
+class QueueOrderRequest(BaseModel):
+    batch_ids: list[str] = Field(min_length=1)
+    queue_version: str = Field(min_length=64, max_length=64)
+
+
 def _batch_position(session: Session, batch: ShotMediaBatch) -> int | None:
     if batch.status != "queued":
         return None
@@ -218,6 +223,23 @@ def list_media_batch_queue(session: Session = Depends(get_session)):
             for position, row in enumerate(rows, 1)
         ],
     }}
+
+
+@router.put("/shot-books/media-batches/queue")
+def save_media_batch_queue(payload: QueueOrderRequest, session: Session = Depends(get_session)):
+    session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+    queued = {batch.id: batch for batch in session.exec(
+        select(ShotMediaBatch).where(ShotMediaBatch.status == "queued")
+        .order_by(*shot_image_queue.queued_batch_order())
+    )}
+    if payload.queue_version != _queue_version(list(queued)):
+        raise HTTPException(409, "排队顺序已变化，请重新调整位次。")
+    if len(payload.batch_ids) != len(queued) or set(payload.batch_ids) != queued.keys():
+        raise HTTPException(422, "保存的顺序必须包含每个排队批次，且每个批次只能出现一次。")
+    for sequence, batch_id in enumerate(payload.batch_ids, 1):
+        queued[batch_id].queue_sequence = sequence
+    session.commit()
+    return {"success": True, "data": True}
 
 
 @router.get(BATCHES)

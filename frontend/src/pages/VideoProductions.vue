@@ -544,9 +544,6 @@ tbody th { min-width:160px; width:23%; }
 small { display:block; margin-top:4px; color:var(--ink-soft); font-size:12px; font-weight:400; overflow-wrap:anywhere; }
 .prod-title,.prod-link { padding:0; min-height:0; background:none; text-align:left; color:var(--ink); font-weight:650; }
 .prod-title:hover,.prod-link:hover,.prod-jumps a:hover { text-decoration:underline; }
-.taf-release-tag { color:var(--ink-soft); background:var(--surface-soft); }
-.taf-release-tag[data-tone="red"] { color:#931f2c; background:#fde7e9; }
-.taf-release-tag[data-tone="yellow"] { color:#764700; background:#fff2cb; }
 .prod-link,.prod-jumps a { display:inline-flex; align-items:center; gap:4px; color:#1558bb; white-space:nowrap; font-size:12px; font-weight:600; }
 .prod-jumps { display:flex; align-items:center; flex-wrap:wrap; gap:4px 10px; }
 .prod-jumps small { margin:0; }

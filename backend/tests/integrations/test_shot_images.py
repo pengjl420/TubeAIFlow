@@ -586,6 +586,21 @@ def test_media_batch_queue_order_is_shared_by_position_api_and_dispatch(setup, t
     }).status_code == 409
     latest = api.get(queue_url).json()["data"]
     assert [item["id"] for item in latest["items"]] == ["c", "a", "b", "d"]
+    assert api.put(queue_url, json={
+        "batch_ids": ["b", "c", "d", "a"], "queue_version": first["queue_version"],
+    }).status_code == 409
+    assert api.put(queue_url, json={
+        "batch_ids": ["b", "c", "d", "d"], "queue_version": latest["queue_version"],
+    }).status_code == 422
+    assert api.get(queue_url).json()["data"] == latest
+    assert api.put(queue_url, json={
+        "batch_ids": ["b", "d", "a", "c"], "queue_version": latest["queue_version"],
+    }).status_code == 200
+    reordered = api.get(queue_url).json()["data"]
+    assert [item["id"] for item in reordered["items"]] == ["b", "d", "a", "c"]
+    assert api.put(queue_url, json={
+        "batch_ids": ["c", "a", "b", "d"], "queue_version": reordered["queue_version"],
+    }).status_code == 200
     assert api.get(third_url).json()["data"]["queue_position"] == 1
     assert api.get(f"{base}/book/media-batches").json()["data"][0]["queue_position"] == 2
 

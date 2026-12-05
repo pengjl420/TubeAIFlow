@@ -38,6 +38,7 @@ const listRefreshFailed = ref(false)
 const book = ref<BookDetails>()
 const bookQuery = ref('')
 const releaseDateFilter = ref('')
+const releaseCalendar = ref(new Date())
 const bookSearchTerm = computed(() => bookQuery.value.trim().toLowerCase())
 const compareBooks = compareByReleaseDate<ShotBook>(item =>
   !item.batch_status?.paused && item.batch_status?.status === 'succeeded')
@@ -370,6 +371,7 @@ watch(bookId, (id, previous, onCleanup) => {
     window.clearTimeout(timer)
   })
   async function pollList() {
+    releaseCalendar.value = new Date()
     if (!loading.value) await refreshLibraryStatus()
     if (!stopped) timer = window.setTimeout(() => void pollList(), 3000)
   }
@@ -792,18 +794,24 @@ async function remove(shotId?: string) {
         <summary class="action-trigger" aria-label="文档操作" title="文档操作"><MoreHorizontal :size="19" /></summary>
         <button type="button" class="shot-danger" :disabled="deleteBlocked" @click="remove()">删除分镜文档</button>
       </details>
-      <div v-if="book" role="tablist" aria-label="分镜工作区" class="workspace-nav">
-        <button v-for="(tab, index) in workspaceTabs" :id="`workspace-tab-${tab.id}`" :key="tab.id"
-          type="button" role="tab" :aria-selected="view === tab.id" :tabindex="view === tab.id ? 0 : -1"
-          :aria-controls="view === tab.id ? `workspace-panel-${tab.id}` : undefined"
-          @click="setView(tab.id)" @keydown="focusWorkspaceTab($event, index)">
-          <component :is="tab.icon" :size="16" aria-hidden="true" /> {{ tab.label }}
-          <small v-if="tab.id === 'assets'">{{ availableCount }}/{{ assets.length }}</small>
-          <small v-else-if="tab.id === 'batch'" class="batch-overview" role="status" :class="{
-            'status-success': !batchHistoryError && overviewBatch?.status === 'succeeded',
-            'status-warning': batchHistoryError || overviewBatch?.paused || !!overviewBatch?.error,
-          }">{{ batchOverviewLabel }}</small>
-          <small v-else-if="tab.id === 'issues'">{{ book.issues.length }}</small>
+      <div v-if="book" class="workspace-toolbar">
+        <div role="tablist" aria-label="分镜工作区" class="workspace-nav">
+          <button v-for="(tab, index) in workspaceTabs" :id="`workspace-tab-${tab.id}`" :key="tab.id"
+            type="button" role="tab" :aria-selected="view === tab.id" :tabindex="view === tab.id ? 0 : -1"
+            :aria-controls="view === tab.id ? `workspace-panel-${tab.id}` : undefined"
+            @click="setView(tab.id)" @keydown="focusWorkspaceTab($event, index)">
+            <component :is="tab.icon" :size="16" aria-hidden="true" /> {{ tab.label }}
+            <small v-if="tab.id === 'assets'">{{ availableCount }}/{{ assets.length }}</small>
+            <small v-else-if="tab.id === 'batch'" class="batch-overview" role="status" :class="{
+              'status-success': !batchHistoryError && overviewBatch?.status === 'succeeded',
+              'status-warning': batchHistoryError || overviewBatch?.paused || !!overviewBatch?.error,
+            }">{{ batchOverviewLabel }}</small>
+            <small v-else-if="tab.id === 'issues'">{{ book.issues.length }}</small>
+          </button>
+        </div>
+        <button v-if="batchMode" class="shot-primary" type="button" aria-haspopup="dialog"
+          :disabled="batchBusy || deleting" @click="openBatchDrawer">
+          <Plus :size="16" aria-hidden="true" /> 创建批次
         </button>
       </div>
     </header>
@@ -814,11 +822,11 @@ async function remove(shotId?: string) {
       <p v-if="error" role="alert" class="shot-error">{{ error }}</p>
       <button v-if="error && !book && !loading" @click="refresh">重新读取</button>
       <ShotBookLibrary v-if="!bookId" :books="pagedBooks" :has-books="books.length > 0" :loading="loading" :has-error="!!error"
-        :refresh-failed="listRefreshFailed" />
+        :refresh-failed="listRefreshFailed" :release-calendar="releaseCalendar" />
     </div>
     <ListPagination v-if="!bookId" v-model:page="bookPage" v-model:page-size="bookPageSize" :pages="bookPages" :total="matchingBooks.length" />
     <ShotBookImportDrawer v-if="importOpen && !bookId" @close="closeImport" @imported="openImportedBook" />
-    <ShotBatchQueueDialog v-if="queueDialogOpen && !bookId"
+    <ShotBatchQueueDialog v-if="queueDialogOpen && !bookId" :release-calendar="releaseCalendar"
       @close="queueDialogOpen = false" @saved="queuePositionSaved" @refresh="refreshLibraryStatus" />
     <dialog ref="renameDialog" class="rename-dialog" aria-labelledby="rename-book-title" @cancel.prevent="closeRename">
       <form @submit.prevent="saveBookName">
@@ -837,10 +845,6 @@ async function remove(shotId?: string) {
     </dialog>
 
     <section v-if="book && view === 'assets'" id="workspace-panel-assets" class="taf-list-scroll" role="tabpanel" tabindex="0" aria-labelledby="workspace-tab-assets">
-      <header class="section-heading">
-        <h2>参考资产</h2>
-        <p>{{ availableCount }} / {{ assets.length }} 个资产已准备参考图</p>
-      </header>
       <p v-if="assetError" class="shot-error" role="alert">{{ assetError }}</p>
       <p v-if="!assets.length" class="panel empty">此文档没有参考资产。</p>
       <div v-else class="asset-layout">
@@ -908,9 +912,6 @@ async function remove(shotId?: string) {
     </section>
 
     <section v-if="book && view === 'issues'" id="workspace-panel-issues" class="taf-list-scroll" role="tabpanel" tabindex="0" aria-labelledby="workspace-tab-issues">
-      <header class="section-heading">
-        <h2>审核提醒</h2><p>按对象查阅工作簿中的提醒，直接定位关联镜头。</p>
-      </header>
       <div class="panel">
         <div class="heading issue-toolbar">
           <div class="subnav" role="group" aria-label="提醒类型">
@@ -939,10 +940,6 @@ async function remove(shotId?: string) {
     </section>
 
     <section v-if="book && batchMode" id="workspace-panel-batch" class="taf-list-scroll" role="tabpanel" tabindex="0" aria-labelledby="workspace-tab-batch">
-      <header class="section-heading heading">
-        <div><h2>批量生成</h2><p>跟踪逐镜生成进度，查看并下载合并成片。</p></div>
-        <button class="shot-primary" type="button" aria-haspopup="dialog" :disabled="batchBusy || deleting" @click="openBatchDrawer"><Plus :size="16" /> 创建批次</button>
-      </header>
       <p v-if="!batchDrawerOpen && (batchResult || batchRefreshError)" role="alert" class="batch-result">
         {{ batchResult || batchRefreshError }}
         <button v-if="batchRefreshError" type="button" @click="refreshBatches">重试</button>
@@ -1288,7 +1285,9 @@ button:disabled { opacity: .52; cursor: default; }
 .document-actions .action-trigger { display: grid; place-items: center; width: 36px; height: 36px; border: 1px solid var(--line); border-radius: 8px; color: var(--ink-soft); list-style: none; }
 .document-actions[open] .action-trigger, .document-actions .action-trigger:hover { background: var(--surface-soft); }
 .document-actions button { position: absolute; right: 0; top: 100%; z-index: 3; white-space: nowrap; box-shadow: var(--shadow-card); }
-.workspace-nav { display: flex; flex: 0 0 100%; gap: 4px; min-width: 0; overflow-x: auto; scrollbar-width: thin; }
+.workspace-toolbar { display: flex; flex: 0 0 100%; align-items: center; gap: 8px; min-width: 0; }
+.workspace-toolbar > button { flex: none; white-space: nowrap; }
+.workspace-nav { display: flex; flex: 1; gap: 4px; min-width: 0; overflow-x: auto; scrollbar-width: thin; }
 .workspace-nav button { flex: none; min-height: 36px; padding: 5px 10px; border: 0; border-radius: 7px; background: transparent; color: var(--ink-soft); font-size: 13px; font-weight: 600; white-space: nowrap; }
 .workspace-nav button[aria-selected=true] { background: var(--primary-soft); color: var(--primary); }
 .workspace-nav button:focus-visible { outline-offset: -2px; }
@@ -1326,9 +1325,6 @@ select:not(.taf-release-filter), input:not([type=checkbox]), textarea { color: i
 .reference-list li, .issue-list li { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; border-top: 1px solid var(--line); padding: 10px 0; overflow-wrap: anywhere; }
 .cues { max-height: 280px; overflow: auto; }
 .reference-thumb { display: block; width: 100px; aspect-ratio: 16 / 10; object-fit: contain; background: var(--surface-soft); border-radius: 6px; }
-.section-heading { margin: 18px 0 16px; }
-.section-heading h2 { font-size: 24px; line-height: 1.3; }
-.section-heading p { color: var(--ink-soft); margin: 4px 0 0; }
 .status-success, .workspace-nav .status-success { color: #17684f; background: #e8f5ee; }
 .status-warning, .workspace-nav .status-warning { color: #89500a; background: #fff2db; }
 .asset-layout, .batch-layout { display: grid; gap: 14px; align-items: start; }

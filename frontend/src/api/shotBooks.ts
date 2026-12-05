@@ -183,9 +183,9 @@ export const listMediaBatches = async (book: string) =>
   unwrap<MediaBatch[]>(await apiClient.get(mediaBatches(book)))
 export const listMediaBatchQueue = async () =>
   unwrap<MediaBatchQueue>(await apiClient.get(`${base}/media-batches/queue`))
-export const moveMediaBatch = async (book: string, id: string, position: number, queueVersion: string) =>
-  unwrap<MediaBatch>(await apiClient.patch(`${mediaBatches(book)}/${encodeURIComponent(id)}/queue-position`, {
-    position, queue_version: queueVersion,
+export const saveMediaBatchQueue = async (batchIds: string[], queueVersion: string) =>
+  unwrap<boolean>(await apiClient.put(`${base}/media-batches/queue`, {
+    batch_ids: batchIds, queue_version: queueVersion,
   }))
 export const getMediaBatch = async (book: string, id: string) =>
   unwrap<MediaBatchDetails>(await apiClient.get(`${mediaBatches(book)}/${encodeURIComponent(id)}`))

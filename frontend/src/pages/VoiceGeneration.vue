@@ -8,7 +8,7 @@ import ReleaseDateFilter from '../components/common/ReleaseDateFilter.vue'
 import ReleaseDateInput from '../components/common/ReleaseDateInput.vue'
 import SearchField from '../components/common/SearchField.vue'
 import { isDrawerBackdropClick } from '../utils/dialog'
-import { compareByReleaseDate, matchesReleaseDate, releaseDateFromToday, shiftReleaseDate } from '../utils/releaseDate'
+import { compareByReleaseDate, matchesReleaseDate, productionReleaseTone, releaseDateFromToday, shiftReleaseDate } from '../utils/releaseDate'
 import { listVoices, type VoiceProfile } from '../api/voices'
 import { voiceTagText } from '../utils/tts'
 import {
@@ -42,6 +42,7 @@ const newReleaseDateBase = computed(() => newReleaseDate.value || releaseDateFro
 const previousReleaseDate = computed(() => shiftReleaseDate(newReleaseDateBase.value, -1))
 const nextReleaseDate = computed(() => shiftReleaseDate(newReleaseDateBase.value, 1))
 const releaseDateFilter = ref('')
+const releaseCalendar = ref(new Date())
 const voices = ref<VoiceProfile[]>([])
 const tasks = ref<VoiceGenerationTask[]>([])
 const voiceProfileId = ref('')
@@ -672,6 +673,7 @@ function protectDraft(event: BeforeUnloadEvent) {
 
 function refreshOnReturn() {
   if (document.hidden) return
+  releaseCalendar.value = new Date()
   void refreshTasks()
   void loadPlans()
   void loadVoices()
@@ -691,7 +693,9 @@ onMounted(() => {
   void loadPlans()
   void openLinkedTask()
   pollTimer = window.setInterval(() => {
-    if (!document.hidden && (activeCount.value || subtitlesPending.value || taskError.value)) void refreshTasks()
+    if (document.hidden) return
+    releaseCalendar.value = new Date()
+    if (activeCount.value || subtitlesPending.value || taskError.value) void refreshTasks()
   }, 2500)
   document.addEventListener('pointerdown', dismissTaskMenu)
   document.addEventListener('focusin', dismissTaskMenu)
@@ -746,7 +750,8 @@ onBeforeUnmount(() => {
               <p>{{ task.voice_profile_name }} · {{ voiceTagText(task.tts_engine, task.language) }} · {{ taskSegmentCount(task) }} 段<template v-if="task.execution === 'cloud'"> · 云 GPU</template></p>
             </div>
             <div class="task-badges">
-              <span v-if="task.release_date" class="taf-release-tag">{{ task.release_date }}</span>
+              <span v-if="task.release_date" class="taf-release-tag"
+                :data-tone="productionReleaseTone(task.release_date, releaseCalendar)">{{ task.release_date }}</span>
               <span class="taf-status" :data-status="task.status">
                 <Loader2 v-if="task.status === 'running'" class="spin" :size="15" /><Clock3 v-else-if="task.status === 'queued'" :size="15" /><Pause v-else-if="task.status === 'paused'" :size="15" /><CheckCircle2 v-else-if="task.status === 'completed'" :size="15" /><XCircle v-else :size="15" />
                 {{ statusText(task) }}

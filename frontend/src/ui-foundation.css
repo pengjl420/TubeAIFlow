@@ -399,7 +399,9 @@ main.taf-main:has(> .taf-list-view) {
 .taf-list-tabs button[aria-selected="true"] span { background:var(--primary-soft); }
 .taf-list-toolbar select { min-height:40px; border:1px solid var(--line-strong); border-radius:8px; color:var(--ink); background-color:var(--surface); font-size:13px; }
 .taf-toolbar .taf-release-filter { min-height:38px; min-width:108px; border:1px solid var(--line-strong); border-radius:8px; color:var(--ink); background-color:var(--surface); font-size:13px; }
-.taf-release-tag { flex:none; padding-inline:6px; border-radius:5px; color:var(--primary); background:var(--primary-soft); font-size:12px; font-weight:500; line-height:16px; font-variant-numeric:tabular-nums; white-space:nowrap; }
+.taf-release-tag { flex:none; padding-inline:6px; border-radius:5px; color:var(--ink-soft); background:var(--surface-soft); font-size:12px; font-weight:500; line-height:16px; font-variant-numeric:tabular-nums; white-space:nowrap; }
+.taf-release-tag[data-tone="red"] { color:#931f2c; background:#fde7e9; }
+.taf-release-tag[data-tone="yellow"] { color:#764700; background:#fff2cb; }
 .taf-release-line { display:flex; align-items:center; gap:6px; min-width:0; }
 .taf-release-line:has(.taf-release-tag) > :first-child { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .taf-list-toolbar .taf-list-action { display:inline-flex; align-items:center; justify-content:center; gap:6px; min-height:38px; padding:6px 12px; border:1px solid var(--line-strong); border-radius:8px; background:var(--surface); color:var(--ink); font-size:13px; font-weight:600; white-space:nowrap; }

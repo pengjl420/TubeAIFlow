@@ -1,9 +1,10 @@
 <script setup lang="ts">
 import { ChevronRight, FileSpreadsheet } from 'lucide-vue-next'
 import type { ShotBook } from '../../api/shotBooks'
+import { productionReleaseTone } from '../../utils/releaseDate'
 import { batchStatus } from '../../workflows/useShotMediaBatches'
 
-defineProps<{ books: ShotBook[]; hasBooks: boolean; loading: boolean; hasError: boolean; refreshFailed: boolean }>()
+defineProps<{ books: ShotBook[]; hasBooks: boolean; loading: boolean; hasError: boolean; refreshFailed: boolean; releaseCalendar: Date }>()
 </script>
 
 <template>
@@ -29,7 +30,8 @@ defineProps<{ books: ShotBook[]; hasBooks: boolean; loading: boolean; hasError: 
             </span>
           </span>
           <span class="book-release" title="发布日期">
-            <span v-if="item.release_date" class="taf-release-tag">{{ item.release_date }}</span>
+            <span v-if="item.release_date" class="taf-release-tag"
+              :data-tone="productionReleaseTone(item.release_date, releaseCalendar)">{{ item.release_date }}</span>
             <small v-else>—</small>
           </span>
           <small class="book-source">{{ item.source_name || '—' }}</small>

@@ -1,9 +1,11 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
-import { ArrowUpRight, Check, ChevronLeft, ChevronRight, Link2, Plus, RefreshCw, X } from 'lucide-vue-next'
+import { ArrowUpRight, Check, Link2, Plus, RefreshCw, X } from 'lucide-vue-next'
 import { getProduction, listProductions, publishProduction, saveProductionLinks, saveProductionProgress, undoProductionPublication } from '../api/videoProductions'
 import type { Production, ProductionDetail, ProductionLinks, ProductionStatus, Stage } from '../api/videoProductions'
 import { listBooks, listMediaBatches, listShotBookVoiceTasks } from '../api/shotBooks'
+import ListPagination from '../components/common/ListPagination.vue'
+import ListStatusTabs from '../components/common/ListStatusTabs.vue'
 import SearchField from '../components/common/SearchField.vue'
 import { ApiError } from '../api/client'
 import { formatDateTime, formatDuration } from '../utils/time'
@@ -29,13 +31,12 @@ const records = ref<Production[]>([])
 const query = ref('')
 const stageFilter = ref<Stage | ''>('')
 type StatusFilter = keyof typeof filters
-const statusIds = Object.keys(filters) as StatusFilter[]
 const filter = ref<StatusFilter>('all')
-const tabList = ref<HTMLElement>()
-const tabId = (id: StatusFilter) => 'production-status-' + id
+const tabId = (id: StatusFilter) => 'production-results-status-' + id
 const hasFilters = computed(() => !!query.value || !!stageFilter.value || filter.value !== 'all')
 const page = ref(1)
-const pageSize = 20
+const pageSize = ref(10)
+const listViewport = ref<HTMLElement>()
 const loading = ref(false)
 const error = ref('')
 const detail = ref<ProductionDetail>()
@@ -78,19 +79,19 @@ const filtered = computed(() => {
     && (!term || [row.id, row.title, row.voice_task_id, row.book_id, row.batch_id, row.youtube_url]
       .some(value => value?.toLowerCase().includes(term))))
 })
-const pages = computed(() => Math.max(1, Math.ceil(filtered.value.length / pageSize)))
-const paged = computed(() => filtered.value.slice((page.value - 1) * pageSize, page.value * pageSize))
+const pages = computed(() => Math.max(1, Math.ceil(filtered.value.length / pageSize.value)))
+const paged = computed(() => filtered.value.slice((page.value - 1) * pageSize.value, page.value * pageSize.value))
 const editable = computed(() => stages.filter(stage => detail.value?.stages[stage].source === 'manual'))
 const drawerTitle = computed(() => ({
   detail: detail.value?.title || '视频详情', links: detailId.value ? '编辑关联' : '新建视频记录',
   progress: '调整进度', publish: '填写 YouTube 视频链接', history: '变更记录',
 })[mode.value])
 
-watch([query, filter, stageFilter], () => {
+watch([query, filter, stageFilter, pageSize], () => {
   page.value = 1
-  window.scrollTo({ top: 0, behavior: 'instant' })
 })
 watch(pages, value => { page.value = Math.min(page.value, value) })
+watch([query, filter, stageFilter, pageSize, page], () => { listViewport.value?.scrollTo(0, 0) }, { flush: 'post' })
 watch(progressStage, fillProgress)
 watch([() => links.value.book_id, mode, batchOptionsRetry], async ([id, view], _, onCleanup) => {
   let current = true
@@ -116,22 +117,6 @@ function clearFilters() {
   query.value = ''
   stageFilter.value = ''
   filter.value = 'all'
-}
-
-async function onTabKey(event: KeyboardEvent, index: number) {
-  const last = statusIds.length - 1
-  const positions: Record<string, number> = {
-    ArrowLeft: index === 0 ? last : index - 1,
-    ArrowRight: index === last ? 0 : index + 1,
-    Home: 0,
-    End: last,
-  }
-  const target = positions[event.key]
-  if (target === undefined) return
-  event.preventDefault()
-  filter.value = statusIds[target]
-  await nextTick()
-  tabList.value?.querySelectorAll<HTMLButtonElement>('[role="tab"]')[target]?.focus()
 }
 
 function label(value: string) { return labels[value] || value }
@@ -310,41 +295,35 @@ onUnmounted(() => { window.clearInterval(timer); detailRevision++ })
 
 
 <template>
-  <section>
+  <section class="taf-list-view">
     <h1 class="taf-visually-hidden">制作管理</h1>
-    <header class="taf-view-heading taf-compact-heading prod-heading">
-      <div ref="tabList" class="prod-tabs" role="tablist" aria-label="制作状态">
-        <button v-for="(id, index) in statusIds" :id="tabId(id)" :key="id" type="button" role="tab"
-          aria-controls="production-results" :aria-selected="id === filter" :tabindex="id === filter ? 0 : -1"
-          @click="filter = id" @keydown="onTabKey($event, index)">
-          {{ filters[id] }} <span>{{ counts[id] }}</span>
-        </button>
-      </div>
-      <div class="taf-toolbar prod-filters">
+    <header class="taf-view-heading taf-compact-heading taf-list-heading">
+      <ListStatusTabs v-model="filter" :labels="filters" :counts="counts" label="制作状态" panel-id="production-results" />
+      <div class="taf-toolbar taf-list-toolbar">
         <SearchField v-model="query" label="搜索视频制作记录" placeholder="搜索视频名称、任务 ID 或 YouTube 链接" />
         <select v-model="stageFilter" aria-label="当前环节">
           <option value="">全部环节</option>
           <option v-for="stage in stages" :key="stage" :value="stage">{{ stageNames[stage] }}</option>
         </select>
-        <button v-if="hasFilters" type="button" class="prod-button" aria-label="清除筛选" title="清除筛选" @click="clearFilters">
+        <button v-if="hasFilters" type="button" class="taf-list-action" aria-label="清除筛选" title="清除筛选" @click="clearFilters">
           <X :size="15" aria-hidden="true" /><span>清除筛选</span>
         </button>
-        <button type="button" class="prod-button" aria-label="刷新" title="刷新" :disabled="loading" @click="refresh">
+        <button type="button" class="taf-list-action" aria-label="刷新" title="刷新" :disabled="loading" @click="refresh">
           <RefreshCw :size="15" aria-hidden="true" /><span>刷新</span>
         </button>
-        <button type="button" class="prod-button primary" aria-label="新建视频记录" title="新建视频记录" aria-haspopup="dialog" @click="openLinks()">
+        <button type="button" class="taf-list-action primary" aria-label="新建视频记录" title="新建视频记录" aria-haspopup="dialog" @click="openLinks()">
           <Plus :size="16" aria-hidden="true" /><span>新建视频记录</span>
         </button>
       </div>
     </header>
-    <div id="production-results" role="tabpanel" :aria-labelledby="tabId(filter)" tabindex="0">
+    <div id="production-results" ref="listViewport" class="taf-list-scroll" role="tabpanel" :aria-labelledby="tabId(filter)" tabindex="0">
       <div v-if="error" class="prod-message prod-error" role="alert">{{ error }} <button class="prod-button" @click="refresh">重试</button></div>
       <div v-else-if="!filtered.length" class="prod-message" role="status">
         {{ loading && !records.length ? '正在加载视频制作记录…' : records.length ? '没有符合筛选条件的视频。' : '提交配音后可自动建立记录，也可以手动添加历史视频。' }}
       </div>
-      <div v-if="filtered.length" class="prod-table" tabindex="0" role="region" aria-label="视频制作记录">
-        <table>
-          <thead><tr><th>视频</th><th>当前环节</th><th>状态 / 下一步</th><th>快捷入口</th><th>最近更新 ↓</th><th>操作</th></tr></thead>
+      <div v-if="filtered.length" class="prod-table">
+        <table aria-label="视频制作记录">
+          <thead><tr><th scope="col">视频</th><th scope="col">当前环节</th><th scope="col">状态 / 下一步</th><th scope="col">快捷入口</th><th scope="col">最近更新 ↓</th><th scope="col">操作</th></tr></thead>
           <tbody>
             <tr v-for="row in paged" :key="row.id">
               <th scope="row"><button class="prod-title" @click="open(row)">{{ row.title }}</button><small>建于 {{ formatDateTime(row.created_at) }}</small></th>
@@ -367,14 +346,10 @@ onUnmounted(() => { window.clearInterval(timer); detailRevision++ })
             </tr>
           </tbody>
         </table>
-        <footer class="prod-pager">
-          <span>共 {{ filtered.length }} 支视频</span>
-          <div><button class="prod-button compact" aria-label="上一页" :disabled="page === 1" @click="page--"><ChevronLeft :size="15" /></button>
-            {{ page }} / {{ pages }}
-            <button class="prod-button compact" aria-label="下一页" :disabled="page >= pages" @click="page++"><ChevronRight :size="15" /></button></div>
-        </footer>
       </div>
     </div>
+
+    <ListPagination v-model:page="page" v-model:page-size="pageSize" :pages="pages" :total="filtered.length" />
 
     <dialog ref="drawer" class="taf-drawer prod-drawer" aria-labelledby="production-drawer-title"
       @close="afterClose" @cancel="saving && $event.preventDefault()"
@@ -502,22 +477,15 @@ onUnmounted(() => { window.clearInterval(timer); detailRevision++ })
 .prod-button.primary { background:var(--primary); border-color:var(--primary); color:#fff; }
 .prod-button.primary:hover:enabled { background:var(--primary-hover); }
 .prod-button.compact { min-height:32px; padding:4px 9px; }
-.prod-heading.taf-view-heading.taf-compact-heading { display:grid; grid-template-columns:minmax(0,1fr) auto; gap:12px; padding-block:0; }
-.prod-filters { flex-wrap:nowrap; justify-content:flex-end; gap:8px; padding-block:8px; }
-.prod-filters :deep(.taf-search) { width:clamp(130px,20vw,330px); }
-.prod-tabs { display:flex; gap:clamp(10px,1.6vw,24px); align-self:stretch; overflow-x:auto; scrollbar-width:thin; }
-.prod-tabs button { display:inline-flex; align-items:center; gap:7px; flex:none; min-height:44px; padding:5px 2px; border-bottom:3px solid transparent; background:transparent; color:var(--ink-soft); font-size:13px; font-weight:650; white-space:nowrap; }
-.prod-tabs button[aria-selected="true"] { border-bottom-color:var(--primary); color:var(--primary); }
-.prod-tabs button:focus-visible { outline-offset:-3px; }
-.prod-tabs span { min-width:19px; padding:1px 5px; border-radius:6px; background:var(--surface-soft); font-size:11px; text-align:center; }
-.prod-tabs button[aria-selected="true"] span { background:var(--primary-soft); }
-.prod-filters select,.prod-form :is(input,select,textarea) { min-height:40px; border:1px solid var(--line-strong); border-radius:8px; color:var(--ink); background-color:var(--surface); font-size:13px; }
+.prod-form :is(input,select,textarea) { min-height:40px; border:1px solid var(--line-strong); border-radius:8px; color:var(--ink); background-color:var(--surface); font-size:13px; }
 .prod-table,.prod-message { border:1px solid var(--line); border-radius:var(--radius-lg); background:var(--surface); box-shadow:var(--shadow-card); }
-.prod-table { overflow-x:auto; }
+.prod-table { min-width:780px; }
 .prod-message { padding:20px; display:flex; align-items:center; gap:10px; color:var(--ink-soft); }
-table { border-collapse:collapse; width:100%; min-width:780px; font-size:13px; text-align:left; }
-thead { background:var(--surface-soft); color:var(--ink-soft); white-space:nowrap; }
-tbody tr { border-top:1px solid var(--line); }
+table { border-spacing:0; width:100%; font-size:13px; text-align:left; }
+thead th { position:sticky; top:0; z-index:1; background:var(--surface-soft); color:var(--ink-soft); white-space:nowrap; }
+thead th:first-child { border-start-start-radius:var(--radius-lg); }
+thead th:last-child { border-start-end-radius:var(--radius-lg); }
+tbody tr > * { border-top:1px solid var(--line); }
 tbody tr:hover { background:#f7faff; }
 th,td { padding:11px 13px; }
 td:last-child,th:last-child { text-align:right; }
@@ -537,8 +505,6 @@ small { display:block; margin-top:4px; color:var(--ink-soft); font-size:12px; fo
 .prod-steps i:is([data-status="failed"],[data-status="cancelled"]) { background:#dd6676; }
 .prod-steps i[data-status="paused"] { background:#dfac54; }
 .prod-date { color:var(--ink-soft); }
-.prod-pager,.prod-pager div { display:flex; align-items:center; gap:10px; }
-.prod-pager { padding:8px 13px; justify-content:space-between; border-top:1px solid var(--line); color:var(--ink-soft); font-size:12px; }
 .prod-drawer { --drawer-width:510px; }
 .prod-drawer[open] { display:flex; flex-direction:column; }
 .prod-drawer-meta { display:flex; align-items:center; gap:9px; margin:6px 0 0; }
@@ -570,13 +536,6 @@ small { display:block; margin-top:4px; color:var(--ink-soft); font-size:12px; fo
 .prod-history li { border:1px solid var(--line); border-radius:8px; padding:8px 11px; }
 .prod-history p { margin:3px 0 0; overflow-wrap:anywhere; }
 @media (max-width:760px) {
-  .prod-heading.taf-view-heading.taf-compact-heading { gap:6px; }
-  .prod-filters { gap:4px; }
-  .prod-filters :deep(.taf-search) { width:clamp(72px,23vw,160px); min-height:34px; }
-  .prod-filters select { width:82px; min-height:34px; padding-inline-start:6px; font-size:12px; }
-  .prod-filters .prod-button { width:30px; min-height:34px; padding:0; }
-  .prod-filters .prod-button span { display:none; }
-  .prod-tabs { gap:8px; }
   .prod-body { padding-inline:14px; }
 }
 </style>

@@ -318,6 +318,7 @@ async function update(job: ShotImageJob, action: 'resume' | 'resolve-unknown') {
 
 .media-empty { display: grid; place-content: center; justify-items: center; gap: 7px; min-height: 115px; background: var(--surface); border: 1px dashed var(--line-strong); border-radius: 8px; color: var(--ink-soft); text-align: center; padding: 10px; }
 .media-results { display: grid; gap: 12px; margin-bottom: 14px; }
+.media-card, .media-empty { width: min(100%, 360px); }
 .media-empty { aspect-ratio: 16 / 9; }
 .media-caption { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 6px; margin-top: 5px; }
 .media-caption select { width: auto; padding: 4px 8px; }

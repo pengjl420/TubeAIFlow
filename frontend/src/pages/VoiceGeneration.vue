@@ -2,6 +2,8 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { onBeforeRouteLeave, useRoute } from 'vue-router'
 import { AudioLines, CheckCircle2, ChevronLeft, ChevronRight, Clock3, Copy, Download, FileText, Loader2, MoreVertical, Pause, Pencil, Play, Plus, RefreshCw, RotateCcw, Trash2, X, XCircle } from 'lucide-vue-next'
+import ListPagination from '../components/common/ListPagination.vue'
+import ListStatusTabs from '../components/common/ListStatusTabs.vue'
 import SearchField from '../components/common/SearchField.vue'
 import { isDrawerBackdropClick } from '../utils/dialog'
 import { listVoices, type VoiceProfile } from '../api/voices'
@@ -67,11 +69,14 @@ const audioErrors = ref<Record<string, boolean>>({})
 let playingAudio: HTMLAudioElement | null = null
 const operatingTaskId = ref('')
 const taskSearch = ref('')
-const statusFilter = ref('all')
+const statusLabels = {
+  all: '全部配音', running: '生成中', queued: '排队中', paused: '已暂停', failed: '失败', completed: '已完成',
+}
+const statusFilter = ref<keyof typeof statusLabels>('all')
 const taskPage = ref(1)
 const pageSize = ref(10)
 const segmentPages = ref<Record<string, number>>({})
-const segmentPageSize = 5
+const segmentPageSize = 10
 const lastUpdatedAt = ref<Date | null>(null)
 let pollTimer: number | undefined
 let pageRevision = 0
@@ -158,9 +163,12 @@ const validation = computed(() => {
 })
 const selectedPlan = computed(() => plans.value.find(plan => plan.id === selectedPlanId.value))
 const drawerTask = computed(() => tasks.value.find(task => task.id === taskDrawerId.value))
-const runningCount = computed(() => tasks.value.filter(task => task.status === 'running').length)
-const queuedCount = computed(() => tasks.value.filter(task => task.status === 'queued').length)
-const activeCount = computed(() => runningCount.value + queuedCount.value)
+const statusCounts = computed(() => {
+  const counts = { all: tasks.value.length, running: 0, queued: 0, paused: 0, failed: 0, completed: 0 }
+  for (const task of tasks.value) counts[task.status]++
+  return counts
+})
+const activeCount = computed(() => statusCounts.value.running + statusCounts.value.queued)
 const subtitlesPending = computed(() => tasks.value.some(task => task.subtitle_status === 'pending' || task.subtitle_status === 'cloud_queued'))
 const operationBusy = computed(() => !!operatingTaskId.value || taskConfirming.value)
 const planTask = computed(() => tasks.value.find(task => task.id === selectedPlan.value?.task_id))
@@ -322,7 +330,7 @@ function revealTask(id: string) {
 function focusHistory() {
   void nextTick(() => {
     historyPanel.value?.focus({ preventScroll: true })
-    window.scrollTo({ top: 0 })
+    historyPanel.value?.scrollTo(0, 0)
   })
 }
 
@@ -378,6 +386,9 @@ function toggleTaskMenu(id: string, event: MouseEvent) {
   }
   taskMenuId.value = id
   taskMenuTrigger = event.currentTarget as HTMLButtonElement
+  void nextTick(() => {
+    document.getElementById(`task-menu-${id}`)?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+  })
 }
 
 function dismissTaskMenu(event: Event) {
@@ -595,6 +606,7 @@ function formatDuration(value: number | null | undefined) {
 }
 
 watch([taskSearch, statusFilter, pageSize], () => { taskPage.value = 1 })
+watch([taskSearch, statusFilter, pageSize, taskPage], () => { historyPanel.value?.scrollTo(0, 0) }, { flush: 'post' })
 watch(pagedTasks, value => {
   if (taskMenuId.value && !value.some(task => task.id === taskMenuId.value)) closeTaskMenu()
 })
@@ -672,27 +684,128 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <section class="voice-page">
+  <section class="voice-page taf-list-view">
     <h1 class="taf-visually-hidden">配音生成</h1>
-    <header class="voice-heading taf-view-heading taf-compact-heading">
-      <h2 id="voice-records-title" class="taf-record-heading">生成记录</h2>
-      <div class="taf-toolbar taf-header-toolbar">
-        <button class="voice-button queue-link" type="button" @click="clearFilters(); focusHistory()">
-          <Clock3 :size="17" /> {{ !lastUpdatedAt && loading ? '读取队列…' : `${runningCount} 生成中 · ${queuedCount} 排队中` }}
+    <header class="taf-view-heading taf-compact-heading taf-list-heading">
+      <ListStatusTabs v-model="statusFilter" :labels="statusLabels" :counts="statusCounts" label="配音任务状态" panel-id="voice-results" />
+      <div class="taf-toolbar taf-list-toolbar">
+        <SearchField v-model="taskSearch" label="搜索配音任务" placeholder="搜索标题、文件、音色、逐字稿或任务 ID" />
+        <button v-if="taskSearch || statusFilter !== 'all'" class="taf-list-action" type="button" aria-label="清除筛选" title="清除筛选" @click="clearFilters">
+          <X :size="15" aria-hidden="true" /><span>清除筛选</span>
         </button>
-        <template v-if="tasks.length">
-          <SearchField v-model="taskSearch" label="搜索配音任务"
-            placeholder="搜索标题、文件、音色、逐字稿或任务 ID" />
-          <select v-model="statusFilter" aria-label="配音任务状态筛选">
-            <option value="all">全部状态</option><option value="running">正在生成</option><option value="queued">排队中</option><option value="paused">已暂停</option><option value="failed">失败</option><option value="completed">已完成</option>
-          </select>
-          <button v-if="taskSearch || statusFilter !== 'all'" class="voice-button" type="button" @click="clearFilters">清除筛选</button>
-        </template>
-        <button class="voice-button primary" type="button" aria-haspopup="dialog" @click="openPlanDrawer('new')">
-          <Plus :size="17" /> 新建视频计划
+        <button class="taf-list-action" type="button" aria-label="刷新" title="刷新" :disabled="loading" @click="refreshTasks(true)">
+          <RefreshCw :size="15" aria-hidden="true" /><span>刷新</span>
+        </button>
+        <button class="taf-list-action primary" type="button" aria-label="新建视频计划" title="新建视频计划" aria-haspopup="dialog" @click="openPlanDrawer('new')">
+          <Plus :size="16" aria-hidden="true" /><span>新建视频计划</span>
         </button>
       </div>
     </header>
+
+    <div id="voice-results" ref="historyPanel" class="taf-list-scroll" role="tabpanel" :aria-labelledby="`voice-results-status-${statusFilter}`" tabindex="0">
+      <div v-if="taskError" class="inline-message warning" role="status">
+        <span>{{ lastUpdatedAt ? '刷新失败，正在显示上次获取的记录。' : '暂时无法加载生成记录。' }} {{ taskError }}</span>
+        <button class="voice-button" type="button" :disabled="loading" @click="refreshTasks(true)">
+          <RefreshCw :class="{ spin: loading }" :size="15" /> {{ loading ? '重试中' : '重试' }}
+        </button>
+      </div>
+      <div v-if="!tasks.length && !taskError" class="empty" role="status">{{ loading ? '正在加载生成记录…' : '提交配音后，可在这里查看进度和下载结果。' }}</div>
+      <div v-else-if="tasks.length && !pagedTasks.length" class="empty" role="status">没有符合筛选条件的配音任务。</div>
+      <div v-else class="task-list">
+        <article v-for="task in pagedTasks" :key="task.id" class="task-card" :class="{ selected: taskDrawerId === task.id }">
+          <header class="task-heading">
+            <div class="task-title">
+              <h3>{{ task.display_name }}</h3>
+              <p>{{ task.voice_profile_name }} · {{ voiceTagText(task.tts_engine, task.language) }} · {{ taskSegmentCount(task) }} 段<template v-if="task.execution === 'cloud'"> · 云 GPU</template></p>
+            </div>
+            <span class="taf-status" :data-status="task.status">
+              <Loader2 v-if="task.status === 'running'" class="spin" :size="15" /><Clock3 v-else-if="task.status === 'queued'" :size="15" /><Pause v-else-if="task.status === 'paused'" :size="15" /><CheckCircle2 v-else-if="task.status === 'completed'" :size="15" /><XCircle v-else :size="15" />
+              {{ statusText(task) }}
+            </span>
+          </header>
+
+          <div v-if="task.status === 'running'" class="voice-generation-progress">
+            <div>
+              <span>{{ task.completed_segments == null ? '正在准备配音' : task.completed_segments === taskSegmentCount(task) ? '正在检查并合并音频' : '分段配音进度' }}</span>
+              <strong v-if="task.completed_segments != null">{{ task.completed_segments }} / {{ taskSegmentCount(task) }} 段</strong>
+            </div>
+            <progress :value="task.completed_segments ?? undefined" :max="taskSegmentCount(task) || 1"
+              :aria-label="task.completed_segments == null ? '正在准备配音' : '已生成配音分段'" />
+          </div>
+
+          <div v-else-if="task.status === 'queued' || task.status === 'paused'" class="task-waiting">
+            <Clock3 v-if="task.status === 'queued'" :size="18" /><Pause v-else :size="18" />
+            {{ task.status === 'queued' ? '任务已加入生成队列' : '任务已暂停，可从卡片恢复' }}
+            <span v-if="task.completed_segments">已生成 {{ task.completed_segments }} / {{ taskSegmentCount(task) }} 段</span>
+          </div>
+
+          <details v-if="task.error_message" class="disclosure task-error">
+            <summary>{{ task.status === 'failed' ? '查看失败原因' : '查看任务提示' }}</summary>
+            <p>{{ task.error_message }}</p>
+            <button class="voice-button compact" type="button" @click="copyText(`任务 ID: ${task.id}\n${task.error_message}`, '错误内容已复制')"><Copy :size="14" /> 复制诊断信息</button>
+          </details>
+
+          <div v-if="task.cloud_message" class="task-waiting" role="status">
+            {{ task.cloud_message }}
+            <button v-if="task.cloud_state === 'submission_unknown'" class="voice-button compact" type="button"
+              :disabled="operationBusy" @click="reconcileCloud(task)">核对云端批次</button>
+          </div>
+
+          <div v-if="task.status === 'completed' && task.audio_url" class="full-audio">
+            <div class="full-audio-info">
+              <strong>完整音频 · {{ formatDuration(task.duration) }}</strong>
+              <small>{{ task.output_filename }}</small>
+            </div>
+            <audio controls preload="none" :aria-label="`试听 ${task.output_filename}`" :src="voiceGenerationAudioUrl(task)"
+              @play="audioStarted" @error="audioErrors[task.id] = true" @loadedmetadata="delete audioErrors[task.id]" />
+            <a class="voice-button compact" :href="voiceGenerationAudioUrl(task, true)"><Download :size="15" /> 下载 WAV</a>
+            <small v-if="audioErrors[task.id]" class="invalid audio-error">无法播放完整音频，请检查文件是否仍在配音目录。</small>
+            <div class="subtitle-actions">
+              <a v-if="task.subtitle_url" class="voice-button compact" :href="voiceGenerationSubtitleUrl(task)"><Download :size="15" /> 下载 SRT</a>
+              <span v-else-if="task.subtitle_status === 'pending' || task.subtitle_status === 'cloud_queued'" class="subtitle-status" role="status"><Loader2 class="spin" :size="15" /> 正在生成口播字幕…</span>
+              <span v-else-if="task.subtitle_status !== 'failed'" class="subtitle-status">无口播字幕</span>
+            </div>
+          </div>
+
+          <details v-if="task.subtitle_status === 'failed' && !task.subtitle_url" class="disclosure task-error">
+            <summary>口播字幕生成失败</summary>
+            <p>{{ task.subtitle_error }}</p>
+            <button class="voice-button compact" type="button" :disabled="!!operatingTaskId" @click="retrySubtitles(task)">重试字幕</button>
+          </details>
+
+          <footer class="task-footer">
+            <div class="task-controls">
+              <div class="task-actions">
+                <button v-if="(task.status === 'completed' || (task.execution === 'cloud' && task.completed_segments)) && taskSegments(task).length"
+                  class="voice-button compact" type="button" aria-haspopup="dialog" @click="openTaskDrawer(task, 'segments')">
+                  <AudioLines :size="15" /> 分段音频
+                </button>
+                <button class="voice-button compact" type="button" aria-haspopup="dialog" @click="openTaskDrawer(task, 'details')">
+                  <FileText :size="15" /> 任务详情与逐字稿
+                </button>
+                <button v-if="task.status === 'queued' || task.status === 'running'" class="voice-button compact" type="button" :disabled="operationBusy" @click="pauseTask(task)"><Pause :size="14" /> {{ operatingTaskId === task.id ? '正在处理…' : '暂停' }}</button>
+                <button v-if="task.status === 'paused' || task.status === 'failed'" class="voice-button compact" type="button" :disabled="operationBusy" @click="resumeTask(task)"><RotateCcw :size="14" /> {{ operatingTaskId === task.id ? '正在处理…' : task.status === 'failed' ? '重试' : '继续' }}</button>
+              </div>
+              <div class="task-menu" @keydown.esc.stop="closeTaskMenu(true)">
+                <button class="voice-button compact square" type="button" :aria-label="`更多操作：${task.display_name}`"
+                  :aria-expanded="taskMenuId === task.id" :aria-controls="taskMenuId === task.id ? `task-menu-${task.id}` : undefined"
+                  @click="toggleTaskMenu(task.id, $event)"><MoreVertical :size="17" /></button>
+                <div v-if="taskMenuId === task.id" :id="`task-menu-${task.id}`" class="task-menu-items">
+                  <button class="voice-button" type="button" aria-haspopup="dialog" @click="openRename(task)"><Pencil :size="15" /> 重命名</button>
+                  <button class="voice-button" type="button" @click="closeTaskMenu(true); copyText(task.id, '任务 ID 已复制')"><Copy :size="15" /> 复制任务 ID</button>
+                  <button class="voice-button" type="button" @click="closeTaskMenu(true); copyText(task.text, '逐字稿已复制')"><Copy :size="15" /> 复制逐字稿</button>
+                  <button v-if="task.status !== 'running'" class="voice-button danger" type="button" :disabled="operationBusy"
+                    @click="closeTaskMenu(true); deleteTask(task)"><Trash2 :size="15" /> 删除</button>
+                </div>
+              </div>
+            </div>
+            <time :datetime="task.created_at">创建于 {{ formatDate(task.created_at) }}</time>
+          </footer>
+        </article>
+      </div>
+    </div>
+
+    <ListPagination v-model:page="taskPage" v-model:page-size="pageSize" :pages="totalPages" :total="filteredTasks.length" />
 
     <dialog ref="planDrawer" class="voice-plan-drawer taf-drawer" aria-labelledby="voice-plan-drawer-title"
       @cancel.prevent="closePlanDrawer" @click.self="isDrawerBackdropClick($event) && closePlanDrawer()">
@@ -820,117 +933,6 @@ onBeforeUnmount(() => {
       </div>
     </dialog>
 
-    <section ref="historyPanel" class="history-panel" aria-labelledby="voice-records-title" tabindex="-1">
-      <div v-if="taskError" class="inline-message warning" role="status">
-        <span>{{ lastUpdatedAt ? '刷新失败，正在显示上次获取的记录。' : '暂时无法加载生成记录。' }} {{ taskError }}</span>
-        <button class="voice-button" type="button" :disabled="loading" @click="refreshTasks(true)">
-          <RefreshCw :class="{ spin: loading }" :size="15" /> {{ loading ? '重试中' : '重试' }}
-        </button>
-      </div>
-      <div v-if="!tasks.length && !taskError" class="empty" role="status">{{ loading ? '正在加载生成记录…' : '提交配音后，可在这里查看进度和下载结果。' }}</div>
-      <div v-else-if="tasks.length && !pagedTasks.length" class="empty" role="status">没有符合筛选条件的配音任务。</div>
-      <div v-else class="task-list">
-        <article v-for="task in pagedTasks" :key="task.id" class="task-card" :class="{ selected: taskDrawerId === task.id }">
-          <header class="task-heading">
-            <div class="task-title">
-              <h3>{{ task.display_name }}</h3>
-              <p>{{ task.voice_profile_name }} · {{ voiceTagText(task.tts_engine, task.language) }} · {{ taskSegmentCount(task) }} 段<template v-if="task.execution === 'cloud'"> · 云 GPU</template></p>
-            </div>
-            <span class="taf-status" :data-status="task.status">
-              <Loader2 v-if="task.status === 'running'" class="spin" :size="15" /><Clock3 v-else-if="task.status === 'queued'" :size="15" /><Pause v-else-if="task.status === 'paused'" :size="15" /><CheckCircle2 v-else-if="task.status === 'completed'" :size="15" /><XCircle v-else :size="15" />
-              {{ statusText(task) }}
-            </span>
-          </header>
-
-          <div v-if="task.status === 'running'" class="voice-generation-progress">
-            <div>
-              <span>{{ task.completed_segments == null ? '正在准备配音' : task.completed_segments === taskSegmentCount(task) ? '正在检查并合并音频' : '分段配音进度' }}</span>
-              <strong v-if="task.completed_segments != null">{{ task.completed_segments }} / {{ taskSegmentCount(task) }} 段</strong>
-            </div>
-            <progress :value="task.completed_segments ?? undefined" :max="taskSegmentCount(task) || 1"
-              :aria-label="task.completed_segments == null ? '正在准备配音' : '已生成配音分段'" />
-          </div>
-
-          <div v-else-if="task.status === 'queued' || task.status === 'paused'" class="task-waiting">
-            <Clock3 v-if="task.status === 'queued'" :size="18" /><Pause v-else :size="18" />
-            {{ task.status === 'queued' ? '任务已加入生成队列' : '任务已暂停，可从卡片恢复' }}
-            <span v-if="task.completed_segments">已生成 {{ task.completed_segments }} / {{ taskSegmentCount(task) }} 段</span>
-          </div>
-
-          <details v-if="task.error_message" class="disclosure task-error">
-            <summary>{{ task.status === 'failed' ? '查看失败原因' : '查看任务提示' }}</summary>
-            <p>{{ task.error_message }}</p>
-            <button class="voice-button compact" type="button" @click="copyText(`任务 ID: ${task.id}\n${task.error_message}`, '错误内容已复制')"><Copy :size="14" /> 复制诊断信息</button>
-          </details>
-
-          <div v-if="task.cloud_message" class="task-waiting" role="status">
-            {{ task.cloud_message }}
-            <button v-if="task.cloud_state === 'submission_unknown'" class="voice-button compact" type="button"
-              :disabled="operationBusy" @click="reconcileCloud(task)">核对云端批次</button>
-          </div>
-
-          <div v-if="task.status === 'completed' && task.audio_url" class="full-audio">
-            <div class="full-audio-info">
-              <strong>完整音频 · {{ formatDuration(task.duration) }}</strong>
-              <small>{{ task.output_filename }}</small>
-            </div>
-            <audio controls preload="none" :aria-label="`试听 ${task.output_filename}`" :src="voiceGenerationAudioUrl(task)"
-              @play="audioStarted" @error="audioErrors[task.id] = true" @loadedmetadata="delete audioErrors[task.id]" />
-            <a class="voice-button compact" :href="voiceGenerationAudioUrl(task, true)"><Download :size="15" /> 下载 WAV</a>
-            <small v-if="audioErrors[task.id]" class="invalid audio-error">无法播放完整音频，请检查文件是否仍在配音目录。</small>
-            <div class="subtitle-actions">
-              <a v-if="task.subtitle_url" class="voice-button compact" :href="voiceGenerationSubtitleUrl(task)"><Download :size="15" /> 下载 SRT</a>
-              <span v-else-if="task.subtitle_status === 'pending' || task.subtitle_status === 'cloud_queued'" class="subtitle-status" role="status"><Loader2 class="spin" :size="15" /> 正在生成口播字幕…</span>
-              <span v-else-if="task.subtitle_status !== 'failed'" class="subtitle-status">无口播字幕</span>
-            </div>
-          </div>
-
-          <details v-if="task.subtitle_status === 'failed' && !task.subtitle_url" class="disclosure task-error">
-            <summary>口播字幕生成失败</summary>
-            <p>{{ task.subtitle_error }}</p>
-            <button class="voice-button compact" type="button" :disabled="!!operatingTaskId" @click="retrySubtitles(task)">重试字幕</button>
-          </details>
-
-          <footer class="task-footer">
-            <div class="task-controls">
-              <div class="task-actions">
-                <button v-if="(task.status === 'completed' || (task.execution === 'cloud' && task.completed_segments)) && taskSegments(task).length"
-                  class="voice-button compact" type="button" aria-haspopup="dialog" @click="openTaskDrawer(task, 'segments')">
-                  <AudioLines :size="15" /> 分段音频
-                </button>
-                <button class="voice-button compact" type="button" aria-haspopup="dialog" @click="openTaskDrawer(task, 'details')">
-                  <FileText :size="15" /> 任务详情与逐字稿
-                </button>
-                <button v-if="task.status === 'queued' || task.status === 'running'" class="voice-button compact" type="button" :disabled="operationBusy" @click="pauseTask(task)"><Pause :size="14" /> {{ operatingTaskId === task.id ? '正在处理…' : '暂停' }}</button>
-                <button v-if="task.status === 'paused' || task.status === 'failed'" class="voice-button compact" type="button" :disabled="operationBusy" @click="resumeTask(task)"><RotateCcw :size="14" /> {{ operatingTaskId === task.id ? '正在处理…' : task.status === 'failed' ? '重试' : '继续' }}</button>
-              </div>
-              <div class="task-menu" @keydown.esc.stop="closeTaskMenu(true)">
-                <button class="voice-button compact square" type="button" :aria-label="`更多操作：${task.display_name}`"
-                  :aria-expanded="taskMenuId === task.id" :aria-controls="taskMenuId === task.id ? `task-menu-${task.id}` : undefined"
-                  @click="toggleTaskMenu(task.id, $event)"><MoreVertical :size="17" /></button>
-                <div v-if="taskMenuId === task.id" :id="`task-menu-${task.id}`" class="task-menu-items">
-                  <button class="voice-button" type="button" aria-haspopup="dialog" @click="openRename(task)"><Pencil :size="15" /> 重命名</button>
-                  <button class="voice-button" type="button" @click="closeTaskMenu(true); copyText(task.id, '任务 ID 已复制')"><Copy :size="15" /> 复制任务 ID</button>
-                  <button class="voice-button" type="button" @click="closeTaskMenu(true); copyText(task.text, '逐字稿已复制')"><Copy :size="15" /> 复制逐字稿</button>
-                  <button v-if="task.status !== 'running'" class="voice-button danger" type="button" :disabled="operationBusy"
-                    @click="closeTaskMenu(true); deleteTask(task)"><Trash2 :size="15" /> 删除</button>
-                </div>
-              </div>
-            </div>
-            <time :datetime="task.created_at">创建于 {{ formatDate(task.created_at) }}</time>
-          </footer>
-        </article>
-      </div>
-      <footer v-if="filteredTasks.length" class="history-footer">
-        <span>{{ filteredTasks.length }} 个匹配任务</span>
-        <label>每页 <select v-model="pageSize" aria-label="每页配音任务数"><option :value="10">10</option><option :value="20">20</option><option :value="50">50</option></select></label>
-        <div class="pager">
-          <button class="voice-button square" type="button" :disabled="taskPage <= 1" aria-label="上一页任务" @click="taskPage--"><ChevronLeft :size="16" /></button>
-          <strong>{{ taskPage }} / {{ totalPages }}</strong>
-          <button class="voice-button square" type="button" :disabled="taskPage >= totalPages" aria-label="下一页任务" @click="taskPage++"><ChevronRight :size="16" /></button>
-        </div>
-      </footer>
-    </section>
     <dialog ref="taskDrawer" class="voice-plan-drawer task-drawer taf-drawer" aria-labelledby="voice-task-drawer-title"
       @cancel.prevent="closeTaskDrawer()" @click.self="isDrawerBackdropClick($event) && closeTaskDrawer()">
       <template v-if="drawerTask">
@@ -1027,7 +1029,6 @@ onBeforeUnmount(() => {
   container-type: inline-size;
   min-width: 0;
 }
-.queue-link.voice-button { background: #eaf2ff; border-color: #cfddf5; color: #164eae; }
 .voice-plan-drawer { --drawer-width: 700px; --drawer-padding: clamp(14px, 2vw, 26px); }
 .voice-plan-drawer[open] { animation: plan-drawer-slide .18s ease-out; display: flex; flex-direction: column; }
 .task-rename-dialog {
@@ -1072,7 +1073,7 @@ onBeforeUnmount(() => {
 .plan-field > span, .field-heading label { font-size: 13px; font-weight: 700; }
 .field-heading, .editor-footer { align-items: center; display: flex; flex-wrap: wrap; gap: 6px 12px; justify-content: space-between; }
 .field-heading a { color: var(--voice-accent); font-size: 12px; }
-.voice-page :is(input, select, textarea) {
+.voice-page dialog :is(input, select, textarea) {
   background: #fff;
   border: 1px solid #cfdbe9;
   border-radius: 8px;
@@ -1084,9 +1085,9 @@ onBeforeUnmount(() => {
   padding: 8px 10px;
 }
 .plan-field :is(input, select, textarea) { width: 100%; }
-.voice-page input::placeholder, .voice-page textarea::placeholder { color: #65778f; }
-.voice-page textarea { line-height: 1.65; min-height: 180px; resize: vertical; }
-.voice-page :is(button, a, input, select, textarea, summary, audio, h2):focus-visible { outline: 2px solid var(--voice-accent); outline-offset: 3px; }
+.voice-page dialog :is(input, textarea)::placeholder { color: #65778f; }
+.voice-page dialog textarea { line-height: 1.65; min-height: 180px; resize: vertical; }
+.voice-page :is(dialog, .task-card) :is(button, a, input, select, textarea, summary, audio, h2):focus-visible { outline: 2px solid var(--voice-accent); outline-offset: 3px; }
 .voice-page [aria-invalid="true"] { border-color: #b72c42; }
 .voice-page small { color: var(--voice-muted); font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }
 .voice-page .invalid { color: #a61f38; }
@@ -1142,16 +1143,6 @@ onBeforeUnmount(() => {
 .inline-message { align-items: center; border: 1px solid #f0d4a8; border-radius: 8px; display: flex; font-size: 13px; gap: 8px; justify-content: space-between; margin-block: 8px; overflow-wrap: anywhere; padding: 9px 12px; }
 .warning { background: #fff8ed; color: #79501c; }
 
-.history-panel { min-width: 0; }
-.history-panel:focus-visible { outline: 2px solid var(--voice-accent); outline-offset: 3px; }
-.history-footer {
-  align-items: center;
-  display: flex;
-  flex-wrap: wrap;
-  gap: 10px;
-  justify-content: space-between;
-}
-.voice-heading .taf-header-toolbar select { width: auto; }
 .empty { background: #f5f8fc; border-radius: 10px; color: var(--voice-muted); font-size: 14px; padding: 30px 14px; text-align: center; }
 .task-list { display: grid; gap: 16px; grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .task-card {
@@ -1206,9 +1197,6 @@ onBeforeUnmount(() => {
 .task-drawer-footer { border-top: 1px solid var(--voice-border); color: var(--voice-muted); display: flex; flex-wrap: wrap; font-size: 13px; gap: 6px 14px; padding: 14px var(--drawer-padding); }
 .pager { justify-content: flex-end; }
 .pager strong { color: var(--voice-muted); font-size: 12px; min-width: 44px; text-align: center; }
-.history-footer { color: var(--voice-muted); font-size: 13px; justify-content: flex-end; margin-top: 14px; }
-.history-footer > span { margin-right: auto; }
-.history-footer select { margin-left: 4px; min-height: 36px; }
 
 .disclosure { min-width: 0; }
 .disclosure summary { color: #2c4260; cursor: pointer; font-size: 13px; font-weight: 650; min-height: 32px; padding: 6px 2px; }

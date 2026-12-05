@@ -14,10 +14,10 @@ defineProps<{ books: ShotBook[]; hasBooks: boolean; loading: boolean; hasError: 
   </section>
 
   <section v-if="hasBooks" class="panel book-library" aria-labelledby="book-library-title">
-    <p v-if="refreshFailed" class="refresh-notice" role="status">生成状态暂时无法更新，正在自动重试。</p>
     <div v-if="books.length" class="book-columns" aria-hidden="true">
       <span>文档名称</span><span>字幕来源</span><span>画幅</span><span>生成状态</span><span>操作</span>
     </div>
+    <p v-if="refreshFailed" class="refresh-notice" role="status">生成状态暂时无法更新，正在自动重试。</p>
     <ul v-if="books.length" class="book-list">
       <li v-for="item in books" :key="item.id">
         <RouterLink class="book-row" :to="{ path: '/shot-books', query: { book: item.id } }">
@@ -46,13 +46,13 @@ defineProps<{ books: ShotBook[]; hasBooks: boolean; loading: boolean; hasError: 
 <style scoped>
 small { color: var(--ink-soft); }
 .panel { min-width: 0; background: var(--surface); border: 1px solid var(--line); border-radius: 12px; }
-.book-library { container-type: inline-size; }
+.book-library { container-type: inline-size; padding: 0; }
 .empty { padding: 10px 18px; color: var(--ink-soft); }
 a:focus-visible { outline: 2px solid var(--primary); outline-offset: -2px; }
 .book-list { list-style: none; padding: 0; margin: 0; }
 .book-list li { border-top: 1px solid var(--line); }
 .book-row, .book-columns { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 1fr) minmax(44px, .5fr) minmax(84px, .7fr) 96px; align-items: center; gap: 14px; padding: 13px 18px; }
-.book-columns { font-size: 13px; font-weight: 600; background: var(--surface-soft); color: var(--ink-soft); }
+.book-columns { position: sticky; top: 0; z-index: 1; border-radius: 11px 11px 0 0; font-size: 13px; font-weight: 600; background: var(--surface-soft); color: var(--ink-soft); }
 .book-row { color: var(--ink); text-decoration: none; }
 .book-list li:last-child .book-row { border-radius: 0 0 12px 12px; }
 .book-row:hover { background: var(--primary-soft); }
@@ -67,7 +67,7 @@ a:focus-visible { outline: 2px solid var(--primary); outline-offset: -2px; }
 .status-badge.active { color: var(--primary); background: var(--primary-soft); }
 .status-badge.success { color: #17684f; background: #e8f5ee; }
 .status-badge.warning { color: #89500a; background: #fff2db; }
-.refresh-notice { margin: 0; padding: 0 18px 10px; color: var(--ink-soft); font-size: 13px; }
+.refresh-notice { margin: 0; padding: 10px 18px; color: var(--ink-soft); font-size: 13px; }
 .book-action { color: var(--primary); font-size: 13px; font-weight: 650; white-space: nowrap; }
 @container (max-width: 620px) {
   .book-columns { display: none; }

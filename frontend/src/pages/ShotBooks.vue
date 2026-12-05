@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { ArrowDownToLine, ChevronLeft, ChevronRight, Clapperboard, Images, ListChecks, MoreHorizontal, Plus, Upload, Workflow, X } from 'lucide-vue-next'
+import ListPagination from '../components/common/ListPagination.vue'
 import SearchField from '../components/common/SearchField.vue'
 import { isDrawerBackdropClick } from '../utils/dialog'
 import { onBeforeRouteLeave, onBeforeRouteUpdate, useRoute, useRouter } from 'vue-router'
@@ -40,6 +41,18 @@ const matchingBooks = computed(() => {
   return books.value.filter(item => [item.project_title, item.workbook_name, item.source_name]
     .some(value => value.toLowerCase().includes(term)))
 })
+const bookPage = ref(1)
+const bookPageSize = ref(10)
+const libraryViewport = ref<HTMLElement>()
+const bookPages = computed(() => Math.max(1, Math.ceil(matchingBooks.value.length / bookPageSize.value)))
+const pagedBooks = computed(() => {
+  const start = (bookPage.value - 1) * bookPageSize.value
+  return matchingBooks.value.slice(start, start + bookPageSize.value)
+})
+watch([bookSearchTerm, bookPageSize], () => { bookPage.value = 1 })
+watch(bookPages, count => { bookPage.value = Math.min(bookPage.value, count) })
+watch([bookSearchTerm, bookPageSize, bookPage], () => { libraryViewport.value?.scrollTo(0, 0) }, { flush: 'post' })
+
 const renameDialog = ref<HTMLDialogElement>()
 const renameInput = ref<HTMLInputElement>()
 const renameTitle = ref('')
@@ -51,8 +64,7 @@ const canRename = computed(() => {
 })
 const importOpen = ref(false)
 const pageHeading = ref<HTMLElement>()
-const workspaceHeading = ref<HTMLElement>()
-const workspaceHeadingHeight = ref(0)
+const shotViewport = ref<HTMLElement>()
 const bookId = computed(() => typeof route.query.book === 'string' ? route.query.book : '')
 const assets = ref<AssetWithDependencies[]>([])
 const assetId = ref('')
@@ -100,7 +112,7 @@ const deleting = ref(false)
 const deleteFeedback = ref('')
 const feedback = ref('')
 const error = ref('')
-const pageSize = 8
+const pageSize = 10
 const shotIndex = computed(() => filtered.value.findIndex(shot => shot.shot_id === selected.value))
 const issueCounts = computed(() => {
   const counts = new Map<string, number>()
@@ -198,7 +210,7 @@ watch([bookId, batchMode], () => {
 })
 const useLinkedNarration = ref(false)
 const batchPage = ref(1)
-const batchPageSize = 5
+const batchPageSize = 10
 const batchPageCount = computed(() => Math.max(1, Math.ceil((batchDetails.value?.items.length || 0) / batchPageSize)))
 const batchPageItems = computed(() => batchDetails.value?.items.slice((batchPage.value - 1) * batchPageSize, batchPage.value * batchPageSize) || [])
 const mergeStatus = computed(() => {
@@ -268,15 +280,6 @@ const matchingIssueGroups = computed(() => {
     .filter(group => group.items.length)
 })
 const shotIssues = computed(() => book.value?.issues.filter(issue => issue.object_id === selected.value) || [])
-
-watch(workspaceHeading, (heading, _, onCleanup) => {
-  if (!heading) return
-  const measure = () => { workspaceHeadingHeight.value = heading.offsetHeight }
-  measure()
-  const observer = new ResizeObserver(measure)
-  observer.observe(heading)
-  onCleanup(() => observer.disconnect())
-}, { flush: 'post' })
 
 watch([query, source, issueFilter], () => { page.value = 1 }, { flush: 'sync' })
 watch(() => route.query.import, value => { importOpen.value = value === '1' && !bookId.value }, { immediate: true })
@@ -433,11 +436,6 @@ async function setView(next: typeof view.value) {
     refreshBatchConfig(),
     overviewId && overviewId !== batchId.value ? selectBatch(overviewId) : refreshBatches(),
   ]) : undefined
-  await nextTick()
-  const panel = document.getElementById(`workspace-panel-${next}`)
-  if (panel && panel.getBoundingClientRect().top < workspaceHeadingHeight.value) {
-    panel.scrollIntoView({ block: 'start', behavior: 'instant' })
-  }
   await refresh
 }
 
@@ -576,10 +574,13 @@ async function openShot(id: string, discard = false) {
 
 function revealShotHeading() {
   const heading = shotHeading.value
-  const bounds = heading?.getBoundingClientRect()
-  if (bounds && (bounds.top < workspaceHeadingHeight.value || bounds.bottom > window.innerHeight - 64)) {
-    heading?.focus({ preventScroll: true })
-    heading?.scrollIntoView({ block: 'start' })
+  const viewport = shotViewport.value
+  if (!heading || !viewport) return
+  const bounds = heading.getBoundingClientRect()
+  const viewportBounds = viewport.getBoundingClientRect()
+  if (bounds.top < viewportBounds.top || bounds.bottom > viewportBounds.bottom) {
+    heading.focus({ preventScroll: true })
+    viewport.scrollTop += bounds.top - viewportBounds.top
   }
 }
 
@@ -589,8 +590,8 @@ async function openIssue(id: string) {
 }
 
 function returnToShotList() {
-  shotListHeading.value?.focus()
-  shotListHeading.value?.scrollIntoView({ block: 'start' })
+  shotListHeading.value?.focus({ preventScroll: true })
+  shotViewport.value?.scrollTo(0, 0)
 }
 
 async function save() {
@@ -720,9 +721,9 @@ async function remove(shotId?: string) {
 </script>
 
 <template>
-  <div class="shot-workspace" :style="{ '--workspace-heading-height': `${workspaceHeadingHeight}px` }">
+  <div class="shot-workspace taf-list-view">
     <h1 v-if="!bookId" class="taf-visually-hidden">分镜管理</h1>
-    <header ref="workspaceHeading" class="heading page-heading taf-view-heading"
+    <header class="heading page-heading taf-view-heading"
       :class="bookId ? 'book-workspace-heading' : 'taf-compact-heading'">
       <div v-if="bookId" class="book-heading">
         <div class="book-heading-text">
@@ -741,9 +742,6 @@ async function remove(shotId?: string) {
       </div>
       <div v-else class="library-heading">
         <h2 id="book-library-title" ref="pageHeading" class="taf-record-heading" tabindex="-1">分镜文档</h2>
-        <small v-if="books.length" role="status">
-          {{ bookSearchTerm ? `匹配 ${matchingBooks.length} / ${books.length} 份文档` : `共 ${books.length} 份文档` }}
-        </small>
       </div>
       <div v-if="!bookId" class="library-actions taf-toolbar taf-header-toolbar">
         <SearchField v-if="books.length" v-model="bookQuery"
@@ -772,12 +770,16 @@ async function remove(shotId?: string) {
         </button>
       </div>
     </header>
-    <p v-if="loading" class="notice" role="status">正在读取分镜…</p>
-    <p v-if="deleting || deleteFeedback" class="notice" role="status">{{ deleting ? '正在删除…' : deleteFeedback }}</p>
-    <p v-if="error" role="alert" class="shot-error">{{ error }}</p>
-    <button v-if="error && !book && !loading" @click="refresh">重新读取</button>
-    <ShotBookLibrary v-if="!bookId" :books="matchingBooks" :has-books="books.length > 0" :loading="loading" :has-error="!!error"
-      :refresh-failed="listRefreshFailed" />
+    <div ref="libraryViewport" :class="{ 'taf-list-scroll': !bookId }" :tabindex="bookId ? undefined : 0"
+      :role="bookId ? undefined : 'region'" :aria-labelledby="bookId ? undefined : 'book-library-title'">
+      <p v-if="loading" class="notice" role="status">正在读取分镜…</p>
+      <p v-if="deleting || deleteFeedback" class="notice" role="status">{{ deleting ? '正在删除…' : deleteFeedback }}</p>
+      <p v-if="error" role="alert" class="shot-error">{{ error }}</p>
+      <button v-if="error && !book && !loading" @click="refresh">重新读取</button>
+      <ShotBookLibrary v-if="!bookId" :books="pagedBooks" :has-books="books.length > 0" :loading="loading" :has-error="!!error"
+        :refresh-failed="listRefreshFailed" />
+    </div>
+    <ListPagination v-if="!bookId" v-model:page="bookPage" v-model:page-size="bookPageSize" :pages="bookPages" :total="matchingBooks.length" />
     <ShotBookImportDrawer v-if="importOpen && !bookId" @close="closeImport" @imported="openImportedBook" />
     <dialog ref="renameDialog" class="rename-dialog" aria-labelledby="rename-book-title" @cancel.prevent="closeRename">
       <form @submit.prevent="saveBookName">
@@ -795,7 +797,7 @@ async function remove(shotId?: string) {
       </form>
     </dialog>
 
-    <section v-if="book && view === 'assets'" id="workspace-panel-assets" role="tabpanel" tabindex="0" aria-labelledby="workspace-tab-assets">
+    <section v-if="book && view === 'assets'" id="workspace-panel-assets" class="taf-list-scroll" role="tabpanel" tabindex="0" aria-labelledby="workspace-tab-assets">
       <header class="section-heading">
         <h2>参考资产</h2>
         <p>{{ availableCount }} / {{ assets.length }} 个资产已准备参考图</p>
@@ -866,7 +868,7 @@ async function remove(shotId?: string) {
       </div>
     </section>
 
-    <section v-if="book && view === 'issues'" id="workspace-panel-issues" role="tabpanel" tabindex="0" aria-labelledby="workspace-tab-issues">
+    <section v-if="book && view === 'issues'" id="workspace-panel-issues" class="taf-list-scroll" role="tabpanel" tabindex="0" aria-labelledby="workspace-tab-issues">
       <header class="section-heading">
         <h2>审核提醒</h2><p>按对象查阅工作簿中的提醒，直接定位关联镜头。</p>
       </header>
@@ -897,7 +899,7 @@ async function remove(shotId?: string) {
       </div>
     </section>
 
-    <section v-if="book && batchMode" id="workspace-panel-batch" role="tabpanel" tabindex="0" aria-labelledby="workspace-tab-batch">
+    <section v-if="book && batchMode" id="workspace-panel-batch" class="taf-list-scroll" role="tabpanel" tabindex="0" aria-labelledby="workspace-tab-batch">
       <header class="section-heading heading">
         <div><h2>批量生成</h2><p>跟踪逐镜生成进度，查看并下载合并成片。</p></div>
         <button class="shot-primary" type="button" aria-haspopup="dialog" :disabled="batchBusy || deleting" @click="openBatchDrawer"><Plus :size="16" /> 创建批次</button>
@@ -1081,7 +1083,7 @@ async function remove(shotId?: string) {
       </dialog>
     </section>
 
-    <div v-if="book" v-show="view === 'shots'" id="workspace-panel-shots" role="tabpanel" tabindex="0" aria-labelledby="workspace-tab-shots" class="workspace-grid">
+    <div v-if="book" v-show="view === 'shots'" id="workspace-panel-shots" ref="shotViewport" role="tabpanel" tabindex="0" aria-labelledby="workspace-tab-shots" class="workspace-grid taf-list-scroll">
       <section class="panel shot-list" aria-labelledby="shot-list-title">
         <div class="heading"><h2 id="shot-list-title" ref="shotListHeading" tabindex="-1">镜头列表</h2><small>{{ filtered.length }} / {{ book.shots.length }} 镜</small></div>
         <div class="filters taf-toolbar">
@@ -1211,6 +1213,7 @@ async function remove(shotId?: string) {
 .production-association { display:grid; gap:4px; }
 .production-association :is(p,small) { margin:0; overflow-wrap:anywhere; }
 .shot-workspace { --storyboard-preview-width: 224px; max-width: 1560px; margin: 0 auto; color: var(--ink); font-size: 14px; container-type: inline-size; }
+.shot-workspace.taf-list-view { width: 100%; }
 .heading, .links, .book-meta, .save-bar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .heading { justify-content: space-between; }
 .page-heading { margin-bottom: 18px; }
@@ -1253,7 +1256,6 @@ button:disabled { opacity: .52; cursor: default; }
 .workspace-nav button:focus-visible { outline-offset: -2px; }
 .subnav button[aria-pressed=true] { background: var(--primary-soft); border-color: #bdd1ff; color: #1747a7; }
 .workspace-nav small { color: inherit; padding: 1px 5px; background: var(--surface-soft); border-radius: 6px; }
-[role=tabpanel], #shot-list-title, .shot-detail-header h2 { scroll-margin-top: calc(var(--workspace-heading-height) + 12px); }
 [role=tabpanel]:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
 .workspace-grid { display: grid; grid-template-columns: minmax(220px, 290px) minmax(0, 1fr); gap: 14px; align-items: start; }
 .shot-list { display: flex; flex-direction: column; gap: 12px; padding: 14px; }
@@ -1262,8 +1264,8 @@ button:disabled { opacity: .52; cursor: default; }
 select, input:not([type=checkbox]), textarea { color: inherit; border: 1px solid var(--line-strong); border-radius: 8px; background: var(--surface); padding: 8px 10px; width: 100%; min-width: 0; font: inherit; }
 :where(button, a, select, input, textarea, summary):focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
 .check { display: inline-flex; gap: 5px; align-items: center; font-size: 12px; }
-.shot-rows { display: grid; overflow: auto; max-height: min(59vh, 620px); padding: 2px; }
-.shot-row { line-height: 1.3; width: 100%; display: grid; justify-content: stretch; gap: 2px; text-align: left; padding: 6px 9px; border-color: transparent; border-bottom-color: var(--line); }
+.shot-rows { display: flex; flex-direction: column; overflow: auto; padding: 2px; }
+.shot-row { flex: none; line-height: 1.3; width: 100%; display: grid; justify-content: stretch; gap: 2px; text-align: left; padding: 6px 9px; border-color: transparent; border-bottom-color: var(--line); }
 .shot-row.selected { box-shadow: inset 3px 0 var(--primary); border-color: #bdd1ff; background: var(--primary-soft); }
 .shot-description { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 1; overflow: hidden; overflow-wrap: anywhere; color: #39465a; font-size: 13px; }
 .badge { border-radius: 5px; padding: 2px 5px; background: var(--surface-soft); color: var(--ink-soft); }
@@ -1369,11 +1371,28 @@ progress.complete { accent-color: #218162; }
   .shot-detail-grid { grid-template-columns: minmax(0, 1.08fr) minmax(0, 1fr); }
   .shot-detail-grid > :last-child { border-left: 1px solid var(--line); padding-left: 16px; }
 }
-@container (min-width: 691px) { .shot-list { position: sticky; top: calc(var(--workspace-heading-height) + 12px); } }
+@container (min-width: 691px) {
+  .workspace-grid {
+    grid-template-rows: minmax(0, 1fr);
+    align-items: stretch;
+    overflow: clip;
+    scrollbar-gutter: auto;
+  }
+  .shot-list, .details-panel { min-height: 0; min-width: 0; }
+  .details-panel { display: flex; flex-direction: column; }
+  .shot-list > :not(.shot-rows), .details-panel > :not(.shot-detail-grid) { flex-shrink: 0; }
+  .shot-rows, .shot-detail-grid {
+    min-height: 0;
+    overflow: auto;
+    overscroll-behavior: contain;
+    scrollbar-gutter: stable;
+  }
+  .shot-detail-grid { margin: -3px; padding: 3px; }
+  .save-bar { position: static; }
+}
 @container (max-width: 690px) {
   .workspace-grid, .asset-content { grid-template-columns: minmax(0, 1fr); }
   .shot-rows { max-height: 230px; }
-  .save-bar { bottom: var(--mobile-nav-height, 0px); }
   .review-list li { grid-template-columns: minmax(0, 1fr); gap: 5px; }
   .review-list button { justify-self: start; }
   .back-to-list { display: inline-flex; }

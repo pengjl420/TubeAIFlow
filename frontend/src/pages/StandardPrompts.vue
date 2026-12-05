@@ -388,7 +388,7 @@ const tabId = (id: string | null) => `standard-prompt-tab-${id ?? 'all'}`
     </div>
 
     <div v-else id="standard-prompt-workspace" class="prompt-workspace" role="tabpanel" :aria-labelledby="tabId(activeCategory)">
-      <section class="prompt-panel" aria-labelledby="prompt-list-title">
+      <section class="prompt-panel prompt-list-panel" aria-labelledby="prompt-list-title">
         <header class="panel-heading taf-toolbar">
           <h2 id="prompt-list-title">提示词列表</h2><span class="muted" role="status">{{ matchingPrompts.length }} 条</span>
           <SearchField v-if="visiblePrompts.length" v-model="query" label="搜索提示词" placeholder="搜索名称或内容" />
@@ -492,7 +492,8 @@ const tabId = (id: string | null) => `standard-prompt-tab-${id ?? 'all'}`
 .panel-heading, .category-heading { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
 .panel-heading { min-height: 58px; padding: 12px 17px; border-bottom: 1px solid var(--line); }
 .prompt-panel h2, .category-heading h2 { margin: 0; font-size: 17px; }
-.prompt-list { display: grid; gap: 5px; padding: 9px; }
+.prompt-list-panel { display: grid; grid-template-rows: auto minmax(0, 1fr); height: clamp(240px, calc(100dvh - 120px), 720px); }
+.prompt-list { display: grid; align-content: start; gap: 5px; padding: 9px; overflow-y: auto; }
 .prompt-item { display: flex; align-items: center; gap: 4px; min-width: 0; }
 .prompt-order-actions { display: grid; gap: 2px; }
 .prompt-order-actions .prompt-button { min-height: 24px; width: 26px; padding: 0; }
@@ -531,6 +532,7 @@ const tabId = (id: string | null) => `standard-prompt-tab-${id ?? 'all'}`
 }
 @media (max-width: 720px) {
   .prompt-workspace { grid-template-columns: minmax(0, 1fr); }
+  .prompt-list-panel { height: clamp(220px, 48dvh, 400px); }
   .prompt-editor { padding-inline: 13px; }
 }
 @media (max-width: 420px) {

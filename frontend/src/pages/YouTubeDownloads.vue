@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { Download, FolderOpen, Plus, RefreshCw, X } from 'lucide-vue-next'
+import ListPagination from '../components/common/ListPagination.vue'
+import ListStatusTabs from '../components/common/ListStatusTabs.vue'
 import SearchField from '../components/common/SearchField.vue'
 import {
   changeDownload, createDownloads, getDownloadTools, listDownloads, openDownloadFolder,
@@ -12,9 +14,12 @@ import { formatDateTime, formatDuration } from '../utils/time'
 
 const tasks = ref<DownloadTask[]>([])
 const query = ref('')
-const statusFilter = ref<DownloadStatus | ''>('')
+type StatusFilter = 'all' | DownloadStatus
+const statusFilter = ref<StatusFilter>('all')
+const hasFilters = computed(() => !!query.value || statusFilter.value !== 'all')
 const page = ref(1)
-const pageSize = 10
+const pageSize = ref(10)
+const listViewport = ref<HTMLElement>()
 const downloadDrawer = ref<HTMLDialogElement>()
 const recordsHeading = ref<HTMLHeadingElement>()
 const urlText = ref('')
@@ -42,6 +47,15 @@ const statuses: Record<DownloadStatus, string> = {
   queued: '排队中', running: '下载中', cancelling: '正在取消', cancelled: '已取消',
   completed: '已完成', failed: '失败', interrupted: '已中断',
 }
+const statusLabels: Record<StatusFilter, string> = { all: '全部下载', ...statuses }
+const statusCounts = computed(() => {
+  const counts: Record<StatusFilter, number> = {
+    all: tasks.value.length, queued: 0, running: 0, cancelling: 0, cancelled: 0,
+    completed: 0, failed: 0, interrupted: 0,
+  }
+  for (const task of tasks.value) counts[task.status]++
+  return counts
+})
 const stages: Record<DownloadStage, string> = {
   preparing: '正在读取视频信息', downloading: '正在下载音视频轨道',
   merging: '正在合并音视频', verifying: '正在验证视频文件',
@@ -54,17 +68,18 @@ const matchingTasks = computed(() => {
     ? link.searchParams.get('v') || link.pathname.split('/').filter(Boolean).pop()
     : null
   return tasks.value.filter(task =>
-    (!statusFilter.value || task.status === statusFilter.value)
+    (statusFilter.value === 'all' || task.status === statusFilter.value)
     && (!term || task.title?.toLocaleLowerCase().includes(term)
       || task.video_id.toLocaleLowerCase().includes(term) || task.video_id === videoId))
 })
-const totalPages = computed(() => Math.max(1, Math.ceil(matchingTasks.value.length / pageSize)))
+const totalPages = computed(() => Math.max(1, Math.ceil(matchingTasks.value.length / pageSize.value)))
 const pagedTasks = computed(() => {
-  const start = (page.value - 1) * pageSize
-  return matchingTasks.value.slice(start, start + pageSize)
+  const start = (page.value - 1) * pageSize.value
+  return matchingTasks.value.slice(start, start + pageSize.value)
 })
 
-watch([query, statusFilter], () => { page.value = 1 })
+watch([query, statusFilter, pageSize], () => { page.value = 1 })
+watch([query, statusFilter, pageSize, page], () => { listViewport.value?.scrollTo(0, 0) }, { flush: 'post' })
 watch(totalPages, count => { page.value = Math.min(page.value, count) })
 
 function openDownloadDrawer() {
@@ -78,7 +93,7 @@ function closeDownloadDrawer() {
 
 function clearFilters() {
   query.value = ''
-  statusFilter.value = ''
+  statusFilter.value = 'all'
   page.value = 1
 }
 
@@ -142,7 +157,7 @@ async function submit() {
     showToast({ title: `已添加 ${created.length} 条下载任务`, tone: 'success' })
     await nextTick()
     recordsHeading.value?.focus({ preventScroll: true })
-    window.scrollTo({ top: 0 })
+    listViewport.value?.scrollTo(0, 0)
   } catch (error) {
     submitError.value = message(error)
   } finally {
@@ -176,7 +191,7 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <section class="download-page">
+  <section class="download-page taf-list-view">
     <h1 class="taf-visually-hidden">YouTube 下载</h1>
 
     <dialog ref="downloadDrawer" class="taf-drawer download-drawer" aria-labelledby="download-drawer-title"
@@ -224,89 +239,89 @@ onUnmounted(() => {
       </form>
     </dialog>
 
-    <section class="task-list" aria-labelledby="downloads-title">
-      <header class="taf-view-heading taf-compact-heading">
-        <h2 id="downloads-title" ref="recordsHeading" class="taf-record-heading" tabindex="-1">下载记录</h2>
-        <div class="taf-toolbar taf-header-toolbar">
-          <template v-if="tasks.length">
-            <SearchField v-model="query" label="搜索下载记录" placeholder="搜索视频标题、链接或 ID" />
-            <select v-model="statusFilter" aria-label="下载状态筛选">
-              <option value="">全部状态</option>
-              <option v-for="(label, status) in statuses" :key="status" :value="status">{{ label }}</option>
-            </select>
-          </template>
-          <button class="download-button" type="button" :disabled="loading || refreshing" @click="refreshManually">
-            <RefreshCw :size="15" aria-hidden="true" />
-            {{ refreshing ? '刷新中…' : '刷新' }}
+    <section class="task-list taf-list-view" aria-labelledby="downloads-title">
+      <header class="taf-view-heading taf-compact-heading taf-list-heading download-list-heading">
+        <h2 id="downloads-title" ref="recordsHeading" class="taf-visually-hidden" tabindex="-1">下载记录</h2>
+        <ListStatusTabs v-model="statusFilter" :labels="statusLabels" :counts="statusCounts"
+          label="下载状态" panel-id="download-results" />
+        <div class="taf-toolbar taf-list-toolbar">
+          <SearchField v-model="query" label="搜索下载记录" placeholder="搜索视频标题、链接或 ID" />
+          <button v-if="hasFilters" class="taf-list-action" type="button" aria-label="清除筛选" title="清除筛选" @click="clearFilters">
+            <X :size="15" aria-hidden="true" /><span>清除筛选</span>
           </button>
-          <button class="download-button primary" type="button" aria-haspopup="dialog" :disabled="submitting" @click="openDownloadDrawer">
-            <Plus :size="16" aria-hidden="true" /> 输入视频链接
+          <button class="taf-list-action" type="button" :aria-label="refreshing ? '刷新中…' : '刷新'"
+            title="刷新" :disabled="loading || refreshing" @click="refreshManually">
+            <RefreshCw :size="15" aria-hidden="true" />
+            <span>{{ refreshing ? '刷新中…' : '刷新' }}</span>
+          </button>
+          <button class="taf-list-action primary" type="button" aria-label="输入视频链接" title="输入视频链接"
+            aria-haspopup="dialog" :disabled="submitting" @click="openDownloadDrawer">
+            <Plus :size="16" aria-hidden="true" /><span>输入视频链接</span>
           </button>
         </div>
       </header>
-      <p v-if="listError" class="taf-card list-message error" role="alert">{{ listError }}</p>
-      <p v-else-if="loading" class="taf-card list-message" role="status">正在读取下载记录…</p>
-      <p v-else-if="!tasks.length" class="taf-card list-message">暂无下载记录。</p>
-
-      <div v-if="tasks.length && !matchingTasks.length" class="taf-state">
-        <p role="status">没有匹配的下载记录。</p>
-        <button type="button" class="download-button" @click="clearFilters">清除筛选</button>
+      <div id="download-results" ref="listViewport" class="taf-list-scroll download-results" tabindex="0"
+        role="tabpanel" :aria-labelledby="`download-results-status-${statusFilter}`">
+        <div class="taf-card download-table">
+          <table aria-labelledby="downloads-title" :aria-busy="loading || refreshing">
+            <thead>
+              <tr>
+                <th scope="col">视频</th>
+                <th scope="col">状态</th>
+                <th scope="col">创建时间</th>
+                <th scope="col">开始下载时间</th>
+                <th scope="col">下载完成时间</th>
+                <th scope="col">下载用时</th>
+                <th scope="col">操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-if="listError">
+                <td colspan="7"><p class="list-message error" role="alert">{{ listError }}</p></td>
+              </tr>
+              <tr v-if="tasks.length && !matchingTasks.length">
+                <td colspan="7">
+                  <p class="list-message" role="status">没有匹配的下载记录。</p>
+                </td>
+              </tr>
+              <tr v-for="task in pagedTasks" :key="task.id" :class="{ 'active-download': task.status === 'running' }">
+                <th scope="row" class="video">
+                  <strong>{{ task.title || task.video_id }}</strong>
+                  <small>最高 {{ task.quality }}p<span v-if="task.width && task.height"> · {{ task.width }} × {{ task.height }} · MP4</span></small>
+                  <small v-if="task.output_path" class="output-path" :title="task.output_path">{{ task.output_path }}</small>
+                </th>
+                <td class="status">
+                  <span class="taf-status" :data-status="task.status">{{ statuses[task.status] }}</span>
+                  <small v-if="task.status === 'running' && task.stage">{{ stages[task.stage] }}</small>
+                  <div v-if="task.status === 'running'" class="download-progress">
+                    <progress :value="task.progress ?? undefined" max="100" aria-label="当前下载阶段进度" />
+                    <small v-if="task.progress !== null">{{ task.progress }}%</small>
+                  </div>
+                  <small v-if="task.error" class="error">{{ task.error }}</small>
+                  <small v-else-if="task.status === 'interrupted'">应用关闭时下载未完成，可以重试。</small>
+                  <small v-if="taskError?.id === task.id" class="error" role="alert">{{ taskError.message }}</small>
+                </td>
+                <td class="timestamp">{{ formatDateTime(task.created_at) }}</td>
+                <td class="timestamp">{{ formatDateTime(task.started_at) }}</td>
+                <td class="timestamp">{{ formatDateTime(task.completed_at) }}</td>
+                <td class="timestamp">{{ formatDuration(task.elapsed_seconds) }}</td>
+                <td class="actions">
+                  <button v-if="task.status === 'queued' || task.status === 'running'" class="download-button row-button" type="button"
+                    :disabled="!!busyTask" @click="operate(task, 'cancel')">取消</button>
+                  <button v-if="['failed', 'cancelled', 'interrupted'].includes(task.status)" class="download-button row-button" type="button"
+                    :disabled="!!busyTask || !toolsReady" @click="operate(task, 'retry')">重试</button>
+                  <button v-if="task.status === 'completed'" class="download-button row-button" type="button"
+                    :disabled="!!busyTask" @click="operate(task, 'open-folder')">
+                    <FolderOpen :size="14" aria-hidden="true" />
+                    打开文件夹
+                  </button>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
       </div>
-      <div v-if="matchingTasks.length" class="taf-card table-scroll" tabindex="0" role="region" aria-labelledby="downloads-title">
-        <table aria-labelledby="downloads-title">
-          <thead>
-            <tr>
-              <th scope="col">视频</th>
-              <th scope="col">状态</th>
-              <th scope="col">创建时间</th>
-              <th scope="col">开始下载时间</th>
-              <th scope="col">下载完成时间</th>
-              <th scope="col">下载用时</th>
-              <th scope="col">操作</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr v-for="task in pagedTasks" :key="task.id" :class="{ 'active-download': task.status === 'running' }">
-              <th scope="row" class="video">
-                <strong>{{ task.title || task.video_id }}</strong>
-                <small>最高 {{ task.quality }}p<span v-if="task.width && task.height"> · {{ task.width }} × {{ task.height }} · MP4</span></small>
-                <small v-if="task.output_path" class="output-path" :title="task.output_path">{{ task.output_path }}</small>
-              </th>
-              <td class="status">
-                <span class="taf-status" :data-status="task.status">{{ statuses[task.status] }}</span>
-                <small v-if="task.status === 'running' && task.stage">{{ stages[task.stage] }}</small>
-                <div v-if="task.status === 'running'" class="download-progress">
-                  <progress :value="task.progress ?? undefined" max="100" aria-label="当前下载阶段进度" />
-                  <small v-if="task.progress !== null">{{ task.progress }}%</small>
-                </div>
-                <small v-if="task.error" class="error">{{ task.error }}</small>
-                <small v-else-if="task.status === 'interrupted'">应用关闭时下载未完成，可以重试。</small>
-                <small v-if="taskError?.id === task.id" class="error" role="alert">{{ taskError.message }}</small>
-              </td>
-              <td class="timestamp">{{ formatDateTime(task.created_at) }}</td>
-              <td class="timestamp">{{ formatDateTime(task.started_at) }}</td>
-              <td class="timestamp">{{ formatDateTime(task.completed_at) }}</td>
-              <td class="timestamp">{{ formatDuration(task.elapsed_seconds) }}</td>
-              <td class="actions">
-                <button v-if="task.status === 'queued' || task.status === 'running'" class="download-button row-button" type="button"
-                  :disabled="!!busyTask" @click="operate(task, 'cancel')">取消</button>
-                <button v-if="['failed', 'cancelled', 'interrupted'].includes(task.status)" class="download-button row-button" type="button"
-                  :disabled="!!busyTask || !toolsReady" @click="operate(task, 'retry')">重试</button>
-                <button v-if="task.status === 'completed'" class="download-button row-button" type="button"
-                  :disabled="!!busyTask" @click="operate(task, 'open-folder')">
-                  <FolderOpen :size="14" aria-hidden="true" />
-                  打开文件夹
-                </button>
-              </td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
-      <nav v-if="totalPages > 1" class="download-pagination" aria-label="下载记录分页">
-        <button class="download-button" type="button" :disabled="page <= 1" @click="page--">上一页</button>
-        <span role="status">第 {{ page }} / {{ totalPages }} 页</span>
-        <button class="download-button" type="button" :disabled="page >= totalPages" @click="page++">下一页</button>
-      </nav>
+      <ListPagination v-model:page="page" v-model:page-size="pageSize" :pages="totalPages" :total="matchingTasks.length" />
     </section>
   </section>
 </template>
@@ -365,9 +380,9 @@ onUnmounted(() => {
   white-space: nowrap;
 }
 .download-page .download-button:hover:not(:disabled) { background: var(--surface-soft); border-color: var(--primary); }
-.download-page .primary { min-width: 118px; background: var(--primary); border-color: var(--primary); color: white; }
-.download-page .primary:hover:not(:disabled) { background: var(--primary-hover); border-color: var(--primary-hover); }
-.download-page .download-button:disabled { opacity: .55; cursor: not-allowed; }
+.download-page .download-button.primary { min-width: 118px; background: var(--primary); border-color: var(--primary); color: white; }
+.download-page .download-button.primary:hover:not(:disabled) { background: var(--primary-hover); border-color: var(--primary-hover); }
+.download-page :is(.download-button, .taf-list-action):disabled { opacity: .55; cursor: not-allowed; }
 .download-page .icon-button { width: 38px; padding: 0; }
 .download-page .row-button { min-height: 32px; padding: 4px 9px; }
 .tool-notice, .form-message { padding: 8px 12px; border-radius: 8px; background: var(--surface-soft); }
@@ -375,25 +390,28 @@ onUnmounted(() => {
 .tool-notice a { margin-inline-start: 8px; text-decoration: underline; }
 .form-message.error { background: #fff3f3; }
 .task-list { min-width: 0; }
-.task-list > :not(header) + :not(header) { margin-top: 12px; }
 .download-form p, .list-message { margin: 0; }
-.taf-header-toolbar select { width: auto; }
-.list-message { padding: 20px; color: var(--muted); }
-.table-scroll { overflow-x: auto; }
-.download-pagination {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: flex-end;
-  gap: 12px;
-  color: var(--muted);
-  font-size: 13px;
+.download-list-heading :deep(.taf-list-tabs) { gap: clamp(8px, .8vw, 16px); }
+.download-list-heading .taf-list-toolbar > :deep(.taf-search) { width: clamp(130px, 17vw, 330px); }
+@media (max-width: 1535px) {
+  .download-list-heading.taf-list-heading.taf-view-heading.taf-compact-heading { grid-template-columns: minmax(0, 1fr); gap: 0; }
+  .download-list-heading .taf-list-toolbar > :deep(.taf-search) { width: clamp(125px, 36vw, 330px); }
 }
-table { width: 100%; min-width: 900px; border-collapse: collapse; font-size: 13px; }
+.list-message { color: var(--muted); }
+.download-table { min-width: 900px; }
+table { width: 100%; border-spacing: 0; font-size: 13px; }
 th, td { text-align: start; padding: 12px; vertical-align: top; }
-thead { background: var(--surface-soft); color: var(--muted); }
+thead th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--surface-soft);
+  color: var(--muted);
+}
+thead th:first-child { border-start-start-radius: 12px; }
+thead th:last-child { border-start-end-radius: 12px; }
 thead th, .actions, .timestamp { white-space: nowrap; }
-tbody tr { border-top: 1px solid var(--line); }
+tbody tr > * { border-top: 1px solid var(--line); }
 .active-download { background: #f7faff; }
 .video { width: 30%; min-width: 175px; max-width: 320px; overflow-wrap: anywhere; }
 .video strong { font-weight: 650; }

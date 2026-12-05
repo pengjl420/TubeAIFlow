@@ -2,8 +2,6 @@
 import { onBeforeRouteLeave } from 'vue-router'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
-  ChevronLeft,
-  ChevronRight,
   Copy,
   Download,
   Ellipsis,
@@ -29,6 +27,7 @@ import {
   type VoiceTtsEngine,
 } from '../../api/voices'
 import AudioPlayer from '../../components/common/AudioPlayer.vue'
+import ListPagination from '../../components/common/ListPagination.vue'
 import SearchField from '../../components/common/SearchField.vue'
 import { confirmAction, feedbackState, showToast, usePageFeedback } from '../../services/feedback'
 import { formatDuration } from '../../utils/time'
@@ -68,7 +67,8 @@ const quickFilter = ref<'all' | 'missing' | 'ready' | 'recent'>('all')
 const page = ref(1)
 const pageSize = ref(10)
 const hasFilters = computed(() => Boolean(search.value.trim() || engineFilter.value || languageFilter.value || quickFilter.value !== 'all'))
-watch(search, () => { page.value = 1 })
+const listViewport = ref<HTMLElement>()
+watch([search, pageSize], () => { page.value = 1 })
 const openActionsId = ref('')
 const activePreviewId = ref('')
 const activePreview = computed(() => voices.value.find(voice => voice.id === activePreviewId.value))
@@ -96,6 +96,9 @@ const filteredVoices = computed(() => {
   })
 })
 const totalPages = computed(() => Math.max(1, Math.ceil(filteredVoices.value.length / pageSize.value)))
+watch([search, engineFilter, languageFilter, quickFilter, pageSize, page], () => {
+  listViewport.value?.scrollTo(0, 0)
+}, { flush: 'post' })
 watch(totalPages, (total) => { page.value = Math.min(page.value, total) })
 const pagedVoices = computed(() => {
   const start = (page.value - 1) * pageSize.value
@@ -191,6 +194,14 @@ function dismissPreview() {
 
 function reportPlaybackError() {
   showToast({ title: '无法试听参考音频', description: '请检查参考音频文件后重试。', tone: 'danger' })
+}
+
+function toggleRowActions(id: string, event: MouseEvent) {
+  const trigger = event.currentTarget as HTMLButtonElement
+  openActionsId.value = openActionsId.value === id ? '' : id
+  void nextTick(() => {
+    trigger.parentElement?.querySelector('.voice-more-panel')?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+  })
 }
 
 function closeActionsOnBlur(event: FocusEvent) {
@@ -450,7 +461,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <section class="voice-center" :class="{ 'has-player': activePreview }">
+  <section class="voice-center taf-list-view">
     <h1 class="taf-visually-hidden">音色中心</h1>
     <header class="taf-view-heading taf-compact-heading">
       <div v-if="voices.length" class="voice-quick-filters" role="group" aria-label="快捷筛选">
@@ -475,47 +486,44 @@ onBeforeUnmount(() => {
       </div>
     </header>
 
-    <div v-if="loadError" class="taf-state">
-      <p role="alert">{{ loadError }}</p><button type="button" :disabled="loading" @click="load">重新加载</button>
-    </div>
-    <div v-if="loading || voices.length || !loadError" class="voice-table-card">
-      <div v-if="pagedVoices.length" class="voice-table-head">
-        <span>音色 / 原始文件</span><span>引擎 / 语言</span><span>参考文本</span><span>配音计划</span><span>试听</span><span>最近更新</span><span>操作</span>
+    <div ref="listViewport" class="taf-list-scroll" tabindex="0" role="region" aria-label="音色列表">
+      <div v-if="loadError" class="taf-state">
+        <p role="alert">{{ loadError }}</p><button type="button" :disabled="loading" @click="load">重新加载</button>
       </div>
-      <div v-if="loading && !voices.length" class="voice-table-empty" role="status"><RefreshCw class="spin" :size="22" /> 正在加载音色…</div>
-      <div v-else-if="!pagedVoices.length" class="voice-table-empty"><Mic2 :size="25" /><strong>{{ voices.length ? '没有匹配的音色' : '尚未创建音色' }}</strong><button v-if="voices.length" type="button" @click="resetFilters">清除筛选</button><button v-else type="button" @click="openCreate">新建第一个音色</button></div>
-      <article v-for="(voice, index) in pagedVoices" v-else :key="voice.id" class="voice-table-row" :class="{ 'is-playing': voice.id === activePreviewId && listPlaying }">
-        <button class="voice-name" type="button" :aria-label="`编辑音色 ${voice.name}`" @click="editVoice(voice, $event)">
-          <i :class="`avatar-${index % 5}`"><Mic2 :size="16" /></i>
-          <span><strong :title="voice.name">{{ voice.name }}</strong><small :title="voice.original_filename">{{ voice.original_filename }}</small></span>
-        </button>
-        <span><strong>{{ engineLabel(voice.tts_engine) }}</strong><small class="voice-language">{{ languageLabel(voice.language || 'zh-CN') }}</small></span>
-        <span><b class="voice-badge" :class="voice.reference_audio_text.trim() ? 'green' : 'orange'">{{ voice.reference_audio_text.trim() ? '已填写' : '未填写' }}</b></span>
-        <span class="voice-usage"><span class="voice-usage-label">配音计划数</span>{{ voice.usage_count || 0 }}</span>
-        <span class="table-audio">
-          <audio :key="audioUrl(voice)" :src="audioUrl(voice)" preload="metadata" @loadedmetadata="durations[audioUrl(voice)] = ($event.target as HTMLAudioElement).duration"></audio>
-          <button :id="`voice-preview-${voice.id}`" class="row-play" type="button" :aria-label="`${voice.id === activePreviewId && listPlaying ? '暂停' : '试听'} ${voice.name}`" @click="togglePreview(voice)">
-            <Pause v-if="voice.id === activePreviewId && listPlaying" :size="15" fill="currentColor" /><Play v-else :size="15" fill="currentColor" />
+      <div v-if="loading || voices.length || !loadError" class="voice-table-card">
+        <div v-if="pagedVoices.length" class="voice-table-head">
+          <span>音色 / 原始文件</span><span>引擎 / 语言</span><span>参考文本</span><span>配音计划</span><span>试听</span><span>最近更新</span><span>操作</span>
+        </div>
+        <div v-if="loading && !voices.length" class="voice-table-empty" role="status"><RefreshCw class="spin" :size="22" /> 正在加载音色…</div>
+        <div v-else-if="!pagedVoices.length" class="voice-table-empty"><Mic2 :size="25" /><strong>{{ voices.length ? '没有匹配的音色' : '尚未创建音色' }}</strong><button v-if="voices.length" type="button" @click="resetFilters">清除筛选</button><button v-else type="button" @click="openCreate">新建第一个音色</button></div>
+        <article v-for="(voice, index) in pagedVoices" v-else :key="voice.id" class="voice-table-row" :class="{ 'is-playing': voice.id === activePreviewId && listPlaying }">
+          <button class="voice-name" type="button" :aria-label="`编辑音色 ${voice.name}`" @click="editVoice(voice, $event)">
+            <i :class="`avatar-${index % 5}`"><Mic2 :size="16" /></i>
+            <span><strong :title="voice.name">{{ voice.name }}</strong><small :title="voice.original_filename">{{ voice.original_filename }}</small></span>
           </button>
-          <span class="voice-duration">{{ formatDuration(durations[audioUrl(voice)], '—') }}</span>
-        </span>
-        <span class="voice-date" :title="new Date(voice.updated_at).toLocaleString('zh-CN')"><span class="voice-usage-label">最近更新</span>{{ formatDate(voice.updated_at) }}</span>
-        <div class="voice-row-actions">
-          <button type="button" @click="editVoice(voice, $event)">编辑</button>
-          <div class="voice-more" @focusout="closeActionsOnBlur" @keydown.esc="closeActionsFromKeyboard">
-            <button type="button" :aria-label="`更多操作 ${voice.name}`" :aria-expanded="openActionsId === voice.id" @click="openActionsId = openActionsId === voice.id ? '' : voice.id"><Ellipsis :size="17" /></button>
-            <div v-if="openActionsId === voice.id" class="voice-more-panel" role="group" aria-label="音色操作">
-              <button type="button" @click="runRowAction(voice, $event, 'duplicate')"><Copy :size="14" /> 复制音色</button>
-              <button class="danger" type="button" @click="runRowAction(voice, $event, 'delete')"><Trash2 :size="14" /> 删除音色</button>
+          <span><strong>{{ engineLabel(voice.tts_engine) }}</strong><small class="voice-language">{{ languageLabel(voice.language || 'zh-CN') }}</small></span>
+          <span><b class="voice-badge" :class="voice.reference_audio_text.trim() ? 'green' : 'orange'">{{ voice.reference_audio_text.trim() ? '已填写' : '未填写' }}</b></span>
+          <span class="voice-usage"><span class="voice-usage-label">配音计划数</span>{{ voice.usage_count || 0 }}</span>
+          <span class="table-audio">
+            <audio :key="audioUrl(voice)" :src="audioUrl(voice)" preload="metadata" @loadedmetadata="durations[audioUrl(voice)] = ($event.target as HTMLAudioElement).duration"></audio>
+            <button :id="`voice-preview-${voice.id}`" class="row-play" type="button" :aria-label="`${voice.id === activePreviewId && listPlaying ? '暂停' : '试听'} ${voice.name}`" @click="togglePreview(voice)">
+              <Pause v-if="voice.id === activePreviewId && listPlaying" :size="15" fill="currentColor" /><Play v-else :size="15" fill="currentColor" />
+            </button>
+            <span class="voice-duration">{{ formatDuration(durations[audioUrl(voice)], '—') }}</span>
+          </span>
+          <span class="voice-date" :title="new Date(voice.updated_at).toLocaleString('zh-CN')"><span class="voice-usage-label">最近更新</span>{{ formatDate(voice.updated_at) }}</span>
+          <div class="voice-row-actions">
+            <button type="button" @click="editVoice(voice, $event)">编辑</button>
+            <div class="voice-more" @focusout="closeActionsOnBlur" @keydown.esc="closeActionsFromKeyboard">
+              <button type="button" :aria-label="`更多操作 ${voice.name}`" :aria-expanded="openActionsId === voice.id" @click="toggleRowActions(voice.id, $event)"><Ellipsis :size="17" /></button>
+              <div v-if="openActionsId === voice.id" class="voice-more-panel" role="group" aria-label="音色操作">
+                <button type="button" @click="runRowAction(voice, $event, 'duplicate')"><Copy :size="14" /> 复制音色</button>
+                <button class="danger" type="button" @click="runRowAction(voice, $event, 'delete')"><Trash2 :size="14" /> 删除音色</button>
+              </div>
             </div>
           </div>
-        </div>
-      </article>
-      <footer v-if="filteredVoices.length" class="voice-pagination">
-        <span role="status">{{ hasFilters ? `匹配 ${filteredVoices.length} / ${voices.length} 条` : `共 ${voices.length} 条` }}</span>
-        <div><button type="button" :disabled="page <= 1" aria-label="上一页" @click="page--"><ChevronLeft :size="15" /></button><span class="active">{{ page }}</span><span>/ {{ totalPages }}</span><button type="button" :disabled="page >= totalPages" aria-label="下一页" @click="page++"><ChevronRight :size="15" /></button></div>
-        <select v-model="pageSize" aria-label="每页音色数" @change="page = 1"><option :value="10">10 条/页</option><option :value="20">20 条/页</option><option :value="50">50 条/页</option></select>
-      </footer>
+        </article>
+      </div>
     </div>
     <div v-if="activePreview" class="voice-preview-bar" role="region" aria-label="参考音频播放器">
       <div class="voice-preview-label voice-name">
@@ -525,6 +533,7 @@ onBeforeUnmount(() => {
       <AudioPlayer ref="listPlayer" :key="audioUrl(activePreview)" v-model:muted="listMuted" :src="audioUrl(activePreview)" volume-control @playing-change="listPlaying = $event" @playback-error="reportPlaybackError" />
       <button class="icon-button preview-close" type="button" aria-label="关闭试听" @click="dismissPreview"><X :size="17" /></button>
     </div>
+    <ListPagination v-model:page="page" v-model:page-size="pageSize" :pages="totalPages" :total="filteredVoices.length" />
   </section>
   <Teleport to="body">
     <Transition name="drawer">
@@ -610,7 +619,7 @@ onBeforeUnmount(() => {
   container-type: inline-size;
   min-width: 0;
 }
-.voice-filters, .voice-toolbar-actions, .voice-pagination, .drawer-actions {
+.voice-filters, .voice-toolbar-actions, .drawer-actions {
   align-items: center;
   display: flex;
   flex-wrap: wrap;
@@ -628,7 +637,6 @@ onBeforeUnmount(() => {
   min-height: 40px;
   padding: 8px 14px;
 }
-.voice-center.has-player { padding-bottom: 92px; }
 .voice-quick-filters {
   display: flex;
   flex-wrap: wrap;
@@ -668,7 +676,7 @@ onBeforeUnmount(() => {
 }
 .voice-toolbar-actions { gap: 6px; }
 .clear-filters, .voice-refresh, .icon-button, .voice-row-actions button,
-.reference-card button:not(.audio-player-toggle), .reference-card a, .voice-pagination button,
+.reference-card button:not(.audio-player-toggle), .reference-card a,
 .drawer-actions button, .voice-drawer > header button {
   align-items: center;
   background: #fff;
@@ -694,7 +702,7 @@ onBeforeUnmount(() => {
   grid-template-columns: minmax(0, 2.5fr) minmax(90px, 1.05fr) minmax(76px, 1fr) 72px minmax(88px, .85fr) 92px 88px;
   padding: 10px 18px;
 }
-.voice-table-head { background: #f7f9fc; border-radius: 11px 11px 0 0; color: var(--ink-soft); font-weight: 650; }
+.voice-table-head { position: sticky; top: 0; z-index: 1; background: #f7f9fc; border-radius: 11px 11px 0 0; color: var(--ink-soft); font-weight: 650; }
 .voice-table-row { border-top: 1px solid #edf0f5; }
 .voice-center .voice-table-row { font-size: 14px; min-height: 70px; }
 .voice-table-row:hover { background: #f7faff; }
@@ -759,7 +767,7 @@ onBeforeUnmount(() => {
   z-index: 2;
 }
 .voice-more-panel button { border: 0; justify-content: flex-start; white-space: nowrap; }
-.voice-table-row:has(+ .voice-pagination) .voice-more-panel { bottom: calc(100% + 6px); top: auto; }
+.voice-table-row:last-child .voice-more-panel { bottom: calc(100% + 6px); top: auto; }
 .table-audio { align-items: center; display: flex; gap: 7px; }
 .table-audio audio { display: none; }
 .row-play, .reference-card :deep(.audio-player-toggle) {
@@ -783,14 +791,11 @@ onBeforeUnmount(() => {
   background: #fff;
   border: 1px solid #d8e3fa;
   border-radius: 12px;
-  bottom: calc(var(--mobile-nav-height, 0px) + 18px);
   box-shadow: 0 6px 24px #243e6220;
   display: flex;
   gap: 12px;
   padding: 11px 14px;
-  position: fixed;
-  width: 100cqw;
-  z-index: 20;
+  margin-top: 8px;
 }
 .voice-preview-label { flex: 0 1 260px; min-width: 0; }
 .voice-preview-bar :deep(.audio-player) {
@@ -825,9 +830,6 @@ onBeforeUnmount(() => {
   justify-content: center;
 }
 .voice-table-empty button { background: none; color: var(--primary); }
-.voice-pagination { border-top: 1px solid #edf0f5; padding: 10px 18px; }
-.voice-pagination > span { margin-right: auto; }
-.voice-pagination > div { align-items: center; display: flex; gap: 6px; }
 .voice-overlay {
   background: #19294455;
   inset: 0 auto 0 0;
@@ -835,7 +837,6 @@ onBeforeUnmount(() => {
   width: 100vw;
   z-index: 105;
 }
-:global(html:has(.voice-center)) { scrollbar-gutter: stable; }
 :global(body:has(.voice-overlay)) { overflow: hidden; }
 .voice-drawer {
   background: #fff;

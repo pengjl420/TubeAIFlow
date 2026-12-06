@@ -24,7 +24,8 @@ const filters: Record<'all' | ProductionStatus, string> = {
 const labels: Record<string, string> = {
   ...filters, completed: '已完成', queued: '排队中', paused: '已暂停', failed: '失败', cancelled: '已终止',
   images: '生成图片中', videos: '生成视频中', merge_pending: '等待合并', merging: '合并中',
-  merge_failed: '合并失败', succeeded: '已合并', linked: '更新关联', created: '创建记录', unpublished: '撤回发布标记',
+  merge_failed: '合并失败', succeeded: '已合并', linked: '更新关联', created: '创建记录',
+  published: '已发布', unpublished: '删除链接', youtube_link_updated: '更新链接',
   release_date_updated: '修改发布日期',
 }
 const nextActions: Record<Stage, string> = {
@@ -54,7 +55,7 @@ const heading = ref<HTMLElement>()
 const drawerError = ref('')
 const drawerLoading = ref(false)
 const saving = ref(false)
-const mode = ref<'detail' | 'progress' | 'links' | 'publish' | 'history'>('detail')
+const mode = ref<'detail' | 'progress' | 'links' | 'history'>('detail')
 const releaseDateDraft = ref<string | null>(null)
 const releaseDateBase = computed(() => releaseDateDraft.value || releaseDateFromToday(0, releaseCalendar.value))
 const previousReleaseDate = computed(() => shiftReleaseDate(releaseDateBase.value, -1))
@@ -96,13 +97,16 @@ const filtered = computed(() => {
 })
 const pages = computed(() => Math.max(1, Math.ceil(filtered.value.length / pageSize.value)))
 const paged = computed(() => filtered.value.slice((page.value - 1) * pageSize.value, page.value * pageSize.value))
-const editable = computed(() => stages.filter(stage => detail.value?.stages[stage].source === 'manual'))
+const editable = computed(() => stages.filter(stage =>
+  stage !== 'edit' && stage !== 'upload' && detail.value?.stages[stage].source === 'manual',
+))
 const drawerTitle = computed(() => ({
   detail: detail.value?.title || '视频详情', links: detailId.value ? '编辑关联' : '新建视频记录',
-  progress: '调整进度', publish: '填写 YouTube 视频链接', history: '变更记录',
+  progress: '调整进度', history: '变更记录',
 })[mode.value])
 
 watch(() => detail.value?.release_date, value => { releaseDateDraft.value = value ?? null })
+watch(() => detail.value?.youtube_url, value => { youtube.value = value ?? '' })
 watch([query, filter, stageFilter, releaseDateFilter, pageSize], () => {
   page.value = 1
 })
@@ -196,9 +200,12 @@ async function refreshDetail(background = false) {
   if (!background) drawerLoading.value = true
   try {
     const result = await getProduction(detailId.value)
-    if (revision === detailRevision) { detail.value = result; drawerError.value = '' }
+    if (revision === detailRevision) {
+      detail.value = result
+      if (!background) drawerError.value = ''
+    }
   } catch (err) {
-    if (revision === detailRevision) drawerError.value = (err as Error).message
+    if (revision === detailRevision && !background) drawerError.value = (err as Error).message
   } finally {
     if (revision === detailRevision) drawerLoading.value = false
   }
@@ -208,13 +215,15 @@ function setMode(next: typeof mode.value) {
   drawerError.value = ''
   void nextTick(() => heading.value?.focus())
 }
-function open(row: Production, view: 'detail' | 'publish' = 'detail') {
+async function open(row: Production, focusYoutube = false) {
   detail.value = undefined
   detailId.value = row.id
   youtube.value = row.youtube_url || ''
-  setMode(view)
+  setMode('detail')
   drawer.value?.showModal()
-  void refreshDetail()
+  await refreshDetail()
+  await nextTick()
+  if (focusYoutube) drawer.value?.querySelector<HTMLInputElement>('#production-youtube-url')?.focus()
 }
 function openLinks(row?: Production) {
   links.value = {
@@ -264,7 +273,7 @@ function fillProgress() {
 }
 function openProgress() {
   const active = detail.value?.active_stage
-  progressStage.value = (active && editable.value.includes(active) ? active : editable.value[0]) || 'edit'
+  progressStage.value = (active && editable.value.includes(active) ? active : editable.value[0]) || 'excel'
   fillProgress()
   setMode('progress')
 }
@@ -304,6 +313,19 @@ function saveProgress() {
     finished_at: progressStatus.value === 'completed' && progressEnd.value ? new Date(progressEnd.value).toISOString() : undefined,
     note: progressNote.value,
   }))
+}
+async function completeExport() {
+  await save(() => saveProductionProgress(detailId.value, {
+    stage: 'edit', status: 'completed', note: detail.value?.stages.edit.detail || '',
+  }))
+  drawer.value?.querySelector<HTMLInputElement>('#production-youtube-url')?.focus()
+}
+function saveYoutubeLink() {
+  void save(() => publishProduction(detailId.value, youtube.value))
+}
+async function deleteYoutubeLink() {
+  await save(() => undoProductionPublication(detailId.value))
+  drawer.value?.querySelector<HTMLButtonElement>('#production-complete-export')?.focus()
 }
 onMounted(() => {
   void refresh()
@@ -367,7 +389,7 @@ onUnmounted(() => { window.clearInterval(timer); detailRevision++ })
               <td class="prod-status-cell"><span class="taf-status" :data-status="tone(row.status === 'attention' ? row.stages[row.active_stage].status : row.status)">{{ row.status === 'attention' ? '需处理' : stageText(row, row.active_stage) }}</span>
                 <small>{{ rowHint(row) }}</small></td>
               <td><div class="prod-jumps">
-                <button v-if="row.active_stage === 'upload' && !row.youtube_url" class="prod-link" @click="open(row, 'publish')">填写链接</button>
+                <button v-if="row.active_stage === 'upload' && !row.youtube_url" class="prod-link" @click="open(row, true)">填写链接</button>
                 <RouterLink v-if="row.batch_available" :to="bookLink(row, true)">查看批次 <ArrowUpRight :size="13" /></RouterLink>
                 <RouterLink v-else-if="row.book_available" :to="bookLink(row)">查看分镜 <ArrowUpRight :size="13" /></RouterLink>
                 <RouterLink v-if="row.voice_available && !row.youtube_url" :to="voiceLink(row)">查看配音 <ArrowUpRight :size="13" /></RouterLink>
@@ -426,7 +448,7 @@ onUnmounted(() => { window.clearInterval(timer); detailRevision++ })
               <article :class="{ current: detail.active_stage === stage && !detail.youtube_url }">
                 <header><strong>{{ stageNames[stage] }}</strong><span class="taf-status" :data-status="tone(detail.stages[stage].status)">{{ stageText(detail, stage) }}</span></header>
                 <p v-if="detail.stages[stage].error" class="stage-error">{{ detail.stages[stage].error }}</p>
-                <p>{{ stageHint(detail, stage) }}</p>
+                <p v-if="stage !== 'upload' || detail.active_stage !== 'upload' || detail.youtube_url">{{ stageHint(detail, stage) }}</p>
                 <template v-if="stage === 'batch' && detail.batch_progress?.total">
                   <small>图片 {{ detail.batch_progress.images }} / {{ detail.batch_progress.total }} · 视频 {{ detail.batch_progress.videos }} / {{ detail.batch_progress.total }}</small>
                   <progress :value="detail.stages.batch.detail === 'images' ? detail.batch_progress.images : detail.batch_progress.videos" :max="detail.batch_progress.total" aria-label="当前批次镜头进度" />
@@ -438,6 +460,19 @@ onUnmounted(() => { window.clearInterval(timer); detailRevision++ })
                   <a v-if="stage === 'upload' && detail.youtube_url" :href="detail.youtube_url" target="_blank" rel="noopener noreferrer">打开视频 <ArrowUpRight :size="13" /></a>
                   <small>{{ detail.stages[stage].source === 'auto' ? '自动同步' : '手动' }}</small>
                 </div>
+                <button v-if="stage === 'edit' && detail.active_stage === 'edit'" id="production-complete-export" class="prod-button primary prod-stage-action"
+                  type="button" :disabled="saving" @click="completeExport">标记剪映导出完成</button>
+                <form v-if="stage === 'upload' && detail.active_stage === 'upload'" class="prod-form prod-stage-action" @submit.prevent="saveYoutubeLink">
+                  <label>YouTube 视频链接
+                    <input id="production-youtube-url" v-model.trim="youtube" type="url" required maxlength="2048"
+                      :disabled="saving" placeholder="https://www.youtube.com/watch?v=…" />
+                  </label>
+                  <div class="prod-jumps">
+                    <button class="prod-button primary" type="submit" :disabled="saving || !youtube || youtube === detail.youtube_url">保存链接</button>
+                    <button v-if="detail.youtube_url" class="prod-button" type="button" :disabled="saving"
+                      @click="deleteYoutubeLink">删除链接</button>
+                  </div>
+                </form>
               </article>
             </li>
           </ol>
@@ -481,16 +516,11 @@ onUnmounted(() => { window.clearInterval(timer); detailRevision++ })
         <form v-if="mode === 'progress' && detail" id="production-progress" class="prod-form" @submit.prevent="saveProgress">
           <p class="prod-notice">{{ stageNames[progressStage] }} · {{ stageText(detail, progressStage) }}</p>
           <label>处理环节<select v-model="progressStage"><option v-for="stage in editable" :key="stage" :value="stage">{{ stageNames[stage] }}</option></select></label>
-          <label>更新状态<select v-model="progressStatus"><option value="waiting">待接手</option><option value="running">进行中</option><option v-if="progressStage !== 'upload'" value="completed">已完成</option></select></label>
+          <label>更新状态<select v-model="progressStatus"><option value="waiting">待接手</option><option value="running">进行中</option><option value="completed">已完成</option></select></label>
           <label v-if="progressStatus !== 'waiting'">实际开始时间<input v-model="progressStart" type="datetime-local" /></label>
           <label v-if="progressStatus === 'completed'">实际完成时间<input v-model="progressEnd" type="datetime-local" /></label>
           <label>备注（选填）<textarea v-model="progressNote" rows="3" maxlength="1000" /></label>
           <small>此次调整会保存在变更记录中。时间可留空，也可事后补录。</small>
-        </form>
-        <form v-if="mode === 'publish' && detail" id="production-publish" class="prod-form" @submit.prevent="save(() => publishProduction(detailId, youtube))">
-          <p class="prod-notice">保存视频链接后，这支视频将标记为已发布。</p>
-          <label>YouTube 视频链接<input v-model="youtube" type="url" required maxlength="2048" placeholder="https://www.youtube.com/watch?v=…" /></label>
-          <small>支持 YouTube 视频页、短链接和 Shorts 链接。</small>
         </form>
         <ol v-if="mode === 'history' && detail" class="prod-history">
           <li v-for="event in detail.events" :key="event.id">
@@ -502,16 +532,14 @@ onUnmounted(() => { window.clearInterval(timer); detailRevision++ })
       </div>
       <footer class="prod-footer">
         <template v-if="mode === 'detail' && detail">
-          <button class="prod-button" @click="openLinks(detail)"><Link2 :size="15" /> 编辑关联</button>
-          <button v-if="detail.published_at" class="prod-button" :disabled="saving" @click="save(() => undoProductionPublication(detailId))">撤回发布标记</button>
-          <button v-if="!detail.published_at && editable.length" class="prod-button" :class="{ primary: detail.active_stage !== 'upload' }" @click="openProgress">调整进度</button>
-          <button v-if="detail.active_stage === 'upload' || detail.youtube_url" class="prod-button primary" @click="youtube = detail.youtube_url || ''; setMode('publish')">{{ detail.youtube_url ? '修改链接' : '填写链接' }}</button>
+          <button class="prod-button" :disabled="saving" @click="openLinks(detail)"><Link2 :size="15" /> 编辑关联</button>
+          <button v-if="!detail.youtube_url && editable.length && !['edit', 'upload'].includes(detail.active_stage)"
+            class="prod-button" :disabled="saving" @click="openProgress">调整进度</button>
         </template>
         <template v-else>
           <button class="prod-button" :disabled="saving" @click="detail ? setMode('detail') : drawer?.close()">{{ detail ? '返回详情' : '取消' }}</button>
           <button v-if="mode === 'links'" class="prod-button primary" type="submit" form="production-links" :disabled="saving">保存记录</button>
           <button v-if="mode === 'progress'" class="prod-button primary" type="submit" form="production-progress" :disabled="saving">保存进度</button>
-          <button v-if="mode === 'publish'" class="prod-button primary" type="submit" form="production-publish" :disabled="saving || !youtube.trim()">保存链接并标记已发布</button>
         </template>
       </footer>
     </dialog>
@@ -574,6 +602,7 @@ small { display:block; margin-top:4px; color:var(--ink-soft); font-size:12px; fo
 .prod-timeline article p { margin:4px 0; color:var(--ink-soft); font-size:12px; overflow-wrap:anywhere; }
 .prod-timeline article .stage-error { color:#a61f38; }
 .prod-timeline progress { width:100%; height:7px; margin:6px 0; accent-color:var(--primary); }
+.prod-stage-action { margin-top:10px; }
 .prod-footer { display:flex; justify-content:flex-end; flex-wrap:wrap; gap:8px; padding:12px 22px; border-top:1px solid var(--line); }
 .prod-form { display:grid; gap:14px; }
 .prod-form label { display:grid; gap:5px; font-size:13px; font-weight:650; }

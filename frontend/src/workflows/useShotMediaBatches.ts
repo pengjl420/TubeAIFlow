@@ -19,6 +19,10 @@ export function batchStatus(batch: Pick<MediaBatch, 'status' | 'paused'> & Parti
   return batch.paused ? '已暂停' : batchLabels[batch.status] || batch.status
 }
 
+export function canPauseBatch(batch: Pick<MediaBatch, 'status'>) {
+  return ['queued', 'images', 'videos', 'merge_pending'].includes(batch.status)
+}
+
 export function useShotMediaBatches({ book, batchMode, dirty, assetBusy, deleting }: {
   book: Ref<BookDetails | undefined>
   batchMode: Ref<boolean>
@@ -65,7 +69,6 @@ export function useShotMediaBatches({ book, batchMode, dirty, assetBusy, deletin
     .sort((a, b) => (a.queue_position ?? Infinity) - (b.queue_position ?? Infinity)))
   const overviewBatch = computed(() => activeBatch.value || queuedBatches.value.find(item => !item.paused) ||
     queuedBatches.value[0] || batchHistory.value[0])
-  const canPauseBatch = computed(() => ['queued', 'images', 'videos', 'merge_pending'].includes(batchDetails.value?.status || ''))
   const batchCount = computed(() => batchScope.value === 'all' ? book.value?.shots.length || 0 : batchShots.value.length)
   const batchCompleted = computed(() => (batchDetails.value?.items || []).reduce((counts, item) => ({
     images: counts.images + Number(item.image?.status === 'succeeded'),
@@ -190,13 +193,12 @@ export function useShotMediaBatches({ book, batchMode, dirty, assetBusy, deletin
     }
   }
 
-  async function changeBatch(action: 'pause' | 'resume' | 'merge') {
-    if (!book.value || !batchDetails.value || batchBusy.value || deleting.value) return
+  async function changeBatch(action: 'pause' | 'resume' | 'merge', id = batchDetails.value?.id) {
+    if (!book.value || !id || batchBusy.value || deleting.value) return
     batchBusy.value = true
     batchResult.value = ''
     try {
       const bookId = book.value.book.id
-      const id = batchDetails.value.id
       const useLatest = useLatestVideos.value
       const input = action === 'merge' ? {
         use_latest_videos: useLatest,
@@ -227,7 +229,7 @@ export function useShotMediaBatches({ book, batchMode, dirty, assetBusy, deletin
     batchQuery, batchMatches, allBatchMatchesSelected, toggleBatchMatches, batchBusy,
     batchConnection, batchConfigLoading, batchConfigError, batchScope, batchShots,
     useLatestVideos, batchHistory, batchId,
-    batchDetails, batchRefreshError, batchResult, activeBatch, canPauseBatch,
+    batchDetails, batchRefreshError, batchResult, activeBatch,
     batchHistoryError, overviewBatch, queuedBatches,
     batchCount, batchCompleted, batchLabels,
     batchStatus, batchBlock, batchHasLoaded, refreshBatchConfig, refreshBatches,

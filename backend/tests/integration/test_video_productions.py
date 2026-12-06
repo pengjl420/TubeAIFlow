@@ -155,6 +155,37 @@ def test_lifecycle(tmp_path, monkeypatch):
         )["data"]
         assert published["status"] == "published"
         assert published["youtube_url"] == "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
-        assert productions.undo_publication(record_id, session)["data"]["active_stage"] == "upload"
+        updated = productions.publish(
+            record_id, productions.PublishInput(url="https://www.youtube.com/shorts/aqz-KE-bpKQ"), session,
+        )["data"]
+        assert updated["status"] == "published"
+        assert updated["published_at"] == published["published_at"]
+        assert updated["events"][0].action == "youtube_link_updated"
+
+        reverted = productions.undo_publication(record_id, session)["data"]
+        assert reverted["active_stage"] == "edit"
+        assert reverted["status"] == "waiting"
+        assert reverted["youtube_url"] is None
+        assert reverted["published_at"] is None
+        assert reverted["stages"]["batch"] == published["stages"]["batch"]
+        for stage in ("edit", "upload"):
+            assert reverted["stages"][stage]["status"] == "waiting"
+            assert reverted["stages"][stage]["finished_at"] is None
+
+        entry = productions.update_progress(
+            record_id, productions.ProgressInput(stage="edit", status="completed"), session,
+        )["data"]
+        assert entry["active_stage"] == "upload"
+
+        historical = productions.create_production(productions.ProductionInput(title="Historical video"), session)["data"]
+        historical_id = historical["id"]
+        productions.publish(historical_id, productions.PublishInput(url=published["youtube_url"]), session)
+        reopened = productions.undo_publication(historical_id, session)["data"]
+        assert reopened["active_stage"] == "edit"
+        assert reopened["stages"]["voice"] == historical["stages"]["voice"]
+        entry = productions.update_progress(
+            historical_id, productions.ProgressInput(stage="edit", status="completed"), session,
+        )["data"]
+        assert entry["active_stage"] == "upload"
     engine.dispose()
 

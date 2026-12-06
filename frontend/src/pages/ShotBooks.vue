@@ -2,6 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { ArrowDownToLine, ChevronLeft, ChevronRight, Clapperboard, Images, ListChecks, ListOrdered, MoreHorizontal, Plus, Upload, Workflow, X } from 'lucide-vue-next'
 import ListPagination from '../components/common/ListPagination.vue'
+import ListStatusTabs from '../components/common/ListStatusTabs.vue'
 import ReleaseDateFilter from '../components/common/ReleaseDateFilter.vue'
 import SearchField from '../components/common/SearchField.vue'
 import { isDrawerBackdropClick } from '../utils/dialog'
@@ -11,7 +12,7 @@ import ShotBookLibrary from '../components/common/ShotBookLibrary.vue'
 import ShotBookImportDrawer from '../components/common/ShotBookImportDrawer.vue'
 import ShotBatchQueueDialog from '../components/common/ShotBatchQueueDialog.vue'
 import ShotCloudTest from '../components/common/ShotCloudTest.vue'
-import { useShotMediaBatches } from '../workflows/useShotMediaBatches'
+import { canPauseBatch, useShotMediaBatches } from '../workflows/useShotMediaBatches'
 import { ApiError } from '../api/client'
 import { confirmAction, showToast } from '../services/feedback'
 import {
@@ -34,6 +35,41 @@ const promptFields = fields.filter(field => field.key !== 'review_note')
 const route = useRoute()
 const router = useRouter()
 const books = ref<ShotBook[]>([])
+const bookStatusLabels = {
+  all: '全部', running: '生成中', queued: '排队中', paused: '已暂停',
+  failed: '失败', completed: '已完成', stopped: '已停止', noBatch: '暂无批次',
+}
+type BookStatusFilter = keyof typeof bookStatusLabels
+type BookStatus = Exclude<BookStatusFilter, 'all'>
+const batchStatusFilters: Partial<Record<string, BookStatus>> = {
+  images: 'running', videos: 'running', merge_pending: 'running', merging: 'running',
+  queued: 'queued', failed: 'failed', merge_failed: 'failed', succeeded: 'completed',
+  batch_skipped: 'stopped', cancelled: 'stopped',
+}
+const bookStatusFilter = ref<BookStatusFilter>('all')
+const bookStatuses = computed(() => books.value.map(item => {
+  const statuses = new Set<BookStatus>()
+  const batch = item.batch_status
+  if (batch && (batch.status !== 'queued' || !item.queued_batches?.length)) {
+    const status = batch.paused ? 'paused' : batchStatusFilters[batch.status]
+    if (status) statuses.add(status)
+  }
+  for (const queued of item.queued_batches ?? []) {
+    statuses.add(queued.paused ? 'paused' : 'queued')
+  }
+  if (!batch && !statuses.size) statuses.add('noBatch')
+  return { item, statuses }
+}))
+const bookStatusCounts = computed(() => {
+  const counts = {
+    all: books.value.length, running: 0, queued: 0, paused: 0,
+    failed: 0, completed: 0, stopped: 0, noBatch: 0,
+  }
+  for (const { statuses } of bookStatuses.value) {
+    for (const status of statuses) counts[status]++
+  }
+  return counts
+})
 const listRefreshFailed = ref(false)
 const book = ref<BookDetails>()
 const bookQuery = ref('')
@@ -44,9 +80,12 @@ const compareBooks = compareByReleaseDate<ShotBook>(item =>
   !item.batch_status?.paused && item.batch_status?.status === 'succeeded')
 const matchingBooks = computed(() => {
   const term = bookSearchTerm.value
-  return books.value.filter(item => matchesReleaseDate(releaseDateFilter.value, item.release_date)
+  const status = bookStatusFilter.value
+  return bookStatuses.value.filter(({ item, statuses }) => (status === 'all' || statuses.has(status))
+    && matchesReleaseDate(releaseDateFilter.value, item.release_date)
     && (!term || [item.project_title, item.workbook_name, item.source_name]
       .some(value => value.toLowerCase().includes(term))))
+    .map(({ item }) => item)
     .sort(compareBooks)
 })
 const bookPage = ref(1)
@@ -57,12 +96,13 @@ const pagedBooks = computed(() => {
   const start = (bookPage.value - 1) * bookPageSize.value
   return matchingBooks.value.slice(start, start + bookPageSize.value)
 })
-watch([bookSearchTerm, releaseDateFilter, bookPageSize], () => { bookPage.value = 1 })
+watch([bookSearchTerm, bookStatusFilter, releaseDateFilter, bookPageSize], () => { bookPage.value = 1 })
 watch(bookPages, count => { bookPage.value = Math.min(bookPage.value, count) })
-watch([bookSearchTerm, releaseDateFilter, bookPageSize, bookPage], () => { libraryViewport.value?.scrollTo(0, 0) }, { flush: 'post' })
+watch([bookSearchTerm, bookStatusFilter, releaseDateFilter, bookPageSize, bookPage], () => { libraryViewport.value?.scrollTo(0, 0) }, { flush: 'post' })
 
 function clearBookFilters() {
   bookQuery.value = ''
+  bookStatusFilter.value = 'all'
   releaseDateFilter.value = ''
 }
 
@@ -171,7 +211,7 @@ const {
   batchQuery, batchMatches, allBatchMatchesSelected, toggleBatchMatches, batchBusy,
   batchConnection, batchConfigLoading, batchConfigError, batchScope, batchShots,
   useLatestVideos, batchHistory, batchId,
-  batchDetails, batchRefreshError, batchResult, activeBatch, canPauseBatch,
+  batchDetails, batchRefreshError, batchResult, activeBatch,
   batchHistoryError, overviewBatch, queuedBatches,
   batchCount, batchCompleted, batchLabels,
   batchStatus, batchBlock, batchHasLoaded, refreshBatchConfig, refreshBatches,
@@ -230,6 +270,8 @@ watch([bookId, batchMode], () => {
 })
 const useLinkedNarration = ref(false)
 const batchPage = ref(1)
+const batchPageInput = ref('1')
+const batchTable = ref<HTMLElement>()
 const batchPageSize = 10
 const batchPageCount = computed(() => Math.max(1, Math.ceil((batchDetails.value?.items.length || 0) / batchPageSize)))
 const batchPageItems = computed(() => batchDetails.value?.items.slice((batchPage.value - 1) * batchPageSize, batchPage.value * batchPageSize) || [])
@@ -245,6 +287,20 @@ watch(() => route.query.batch, async id => {
 })
 watch(batchId, () => { batchPage.value = 1 })
 watch(batchPageCount, count => { batchPage.value = Math.min(batchPage.value, count) })
+watch([batchId, batchPage, batchPageCount], () => {
+  batchPageInput.value = String(batchPage.value)
+}, { flush: 'post' })
+watch([batchId, batchPage], () => {
+  if (batchTable.value) batchTable.value.scrollTop = 0
+}, { flush: 'post' })
+
+function jumpToBatchPage() {
+  const input = batchPageInput.value.trim()
+  if (/^[0-9]+$/.test(input) && Number.isSafeInteger(Number(input))) {
+    batchPage.value = Math.max(1, Math.min(Number(input), batchPageCount.value))
+  }
+  batchPageInput.value = String(batchPage.value)
+}
 
 async function selectBatch(id: string) {
   if (batchId.value === id) return
@@ -761,22 +817,19 @@ async function remove(shotId?: string) {
           </RouterLink>
           <h1 ref="pageHeading" tabindex="-1">{{ book?.book.project_title || '分镜文档' }}</h1>
           <p v-if="book" class="book-meta">
-            <span>{{ book.book.workbook_name }}</span>
-            <span v-if="book.book.source_name">{{ book.book.source_name }}</span>
             <span v-if="book.book.aspect_ratio">{{ book.book.aspect_ratio }}</span>
             <span v-if="book.voice_title">关联配音 · {{ book.voice_title }}</span>
             <span>{{ book.shots.length }} 镜</span>
           </p>
         </div>
       </div>
-      <div v-else class="library-heading">
-        <h2 id="book-library-title" ref="pageHeading" class="taf-record-heading" tabindex="-1">分镜文档</h2>
-      </div>
+      <ListStatusTabs v-else v-model="bookStatusFilter" :labels="bookStatusLabels" :counts="bookStatusCounts"
+        label="分镜生成状态" panel-id="shot-book-results" />
       <div v-if="!bookId" class="taf-toolbar taf-list-toolbar">
         <SearchField v-if="books.length" v-model="bookQuery"
           label="搜索分镜文档" placeholder="搜索标题、文件名或来源" />
         <ReleaseDateFilter v-if="books.length" v-model="releaseDateFilter" :records="books" />
-        <button v-if="bookQuery || releaseDateFilter" type="button" class="taf-list-action"
+        <button v-if="bookQuery || bookStatusFilter !== 'all' || releaseDateFilter" type="button" class="taf-list-action"
           aria-label="清除筛选" title="清除筛选" @click="clearBookFilters">
           <X :size="15" aria-hidden="true" /><span>清除筛选</span>
         </button>
@@ -792,7 +845,14 @@ async function remove(shotId?: string) {
       <button v-if="book" type="button" aria-haspopup="dialog" :disabled="deleting" @click="openRename">重命名</button>
       <details v-if="book" :key="book.book.id" class="document-actions">
         <summary class="action-trigger" aria-label="文档操作" title="文档操作"><MoreHorizontal :size="19" /></summary>
-        <button type="button" class="shot-danger" :disabled="deleteBlocked" @click="remove()">删除分镜文档</button>
+        <div class="document-menu">
+          <strong>文档信息</strong>
+          <dl>
+            <div><dt>Excel</dt><dd>{{ book.book.workbook_name }}</dd></div>
+            <div v-if="book.book.source_name"><dt>字幕来源</dt><dd>{{ book.book.source_name }}</dd></div>
+          </dl>
+          <button type="button" class="shot-danger" :disabled="deleteBlocked" @click="remove()">删除分镜文档</button>
+        </div>
       </details>
       <div v-if="book" class="workspace-toolbar">
         <div role="tablist" aria-label="分镜工作区" class="workspace-nav">
@@ -802,7 +862,7 @@ async function remove(shotId?: string) {
             @click="setView(tab.id)" @keydown="focusWorkspaceTab($event, index)">
             <component :is="tab.icon" :size="16" aria-hidden="true" /> {{ tab.label }}
             <small v-if="tab.id === 'assets'">{{ availableCount }}/{{ assets.length }}</small>
-            <small v-else-if="tab.id === 'batch'" class="batch-overview" role="status" :class="{
+            <small v-else-if="tab.id === 'batch' && !batchMode" class="batch-overview" role="status" :class="{
               'status-success': !batchHistoryError && overviewBatch?.status === 'succeeded',
               'status-warning': batchHistoryError || overviewBatch?.paused || !!overviewBatch?.error,
             }">{{ batchOverviewLabel }}</small>
@@ -815,8 +875,10 @@ async function remove(shotId?: string) {
         </button>
       </div>
     </header>
-    <div ref="libraryViewport" :class="{ 'taf-list-scroll': !bookId }" :tabindex="bookId ? undefined : 0"
-      :role="bookId ? undefined : 'region'" :aria-labelledby="bookId ? undefined : 'book-library-title'">
+    <div ref="libraryViewport" :id="bookId ? undefined : 'shot-book-results'"
+      :class="{ 'taf-list-scroll': !bookId }" :tabindex="bookId ? undefined : 0"
+      :role="bookId ? undefined : 'tabpanel'" :aria-labelledby="bookId ? undefined : `shot-book-results-status-${bookStatusFilter}`">
+      <h2 v-if="!bookId" id="book-library-title" class="taf-visually-hidden">分镜文档</h2>
       <p v-if="loading" class="notice" role="status">正在读取分镜…</p>
       <p v-if="deleting || deleteFeedback" class="notice" role="status">{{ deleting ? '正在删除…' : deleteFeedback }}</p>
       <p v-if="error" role="alert" class="shot-error">{{ error }}</p>
@@ -939,7 +1001,7 @@ async function remove(shotId?: string) {
       </div>
     </section>
 
-    <section v-if="book && batchMode" id="workspace-panel-batch" class="taf-list-scroll" role="tabpanel" tabindex="0" aria-labelledby="workspace-tab-batch">
+    <section v-if="book && batchMode" id="workspace-panel-batch" class="taf-list-scroll batch-panel" role="tabpanel" tabindex="0" aria-labelledby="workspace-tab-batch">
       <p v-if="!batchDrawerOpen && (batchResult || batchRefreshError)" role="alert" class="batch-result">
         {{ batchResult || batchRefreshError }}
         <button v-if="batchRefreshError" type="button" @click="refreshBatches">重试</button>
@@ -950,11 +1012,14 @@ async function remove(shotId?: string) {
           <p v-if="!batchHasLoaded && !batchRefreshError" role="status">正在读取批次…</p>
           <p v-else-if="!batchHistory.length && !batchRefreshError" class="empty">暂无批量生成记录</p>
           <ul v-else class="batch-history">
-            <li v-for="run in batchHistory" :key="run.id">
+            <li v-for="run in batchHistory" :key="run.id" :class="{ selected: batchId === run.id }">
               <button type="button" :aria-pressed="batchId === run.id" :disabled="batchBusy" @click="selectBatch(run.id)">
                 <strong>{{ new Date(run.created_at * 1000).toLocaleString('zh-CN') }}</strong>
                 <span class="badge" :class="{ 'status-success': run.status === 'succeeded', 'status-warning': run.paused || !!run.error }">{{ batchStatus(run) }}</span>
               </button>
+              <button v-if="canPauseBatch(run)" type="button" class="batch-queue-action" :disabled="batchBusy || deleting"
+                :aria-label="`${run.paused ? '继续' : '暂停'}批次 ${new Date(run.created_at * 1000).toLocaleString('zh-CN')}`"
+                @click="changeBatch(run.paused ? 'resume' : 'pause', run.id)">{{ run.paused ? '继续' : '暂停' }}</button>
             </li>
           </ul>
         </aside>
@@ -963,34 +1028,27 @@ async function remove(shotId?: string) {
             {{ batchId ? '正在读取批次详情…' : '创建批次后，可在这里查看进度与成片。' }}
           </p>
           <template v-if="batchDetails">
-            <div class="heading batch-monitor-heading">
-              <div>
-                <h3>{{ new Date(batchDetails.created_at * 1000).toLocaleString('zh-CN') }}</h3>
-                <small>{{ batchDetails.items.length }} 镜 · <span role="status">{{ batchStatus(batchDetails) }}</span></small>
-                <span v-if="productionLink?.batch_id === batchDetails.id" class="badge status-success">已关联视频制作 · {{ productionLink.title }}</span>
+            <div class="batch-progress" role="group" aria-label="批次阶段进度">
+              <div :class="{ current: !batchDetails.paused && batchDetails.status === 'images' }">
+                <div class="batch-stage-summary"><span><strong>图片</strong>
+                  <small v-if="batchDetails.image_elapsed_ms != null" title="累计已记录的 ComfyUI 执行时间，包含参考图">{{ batchTime(batchDetails.image_elapsed_ms) }}</small>
+                </span><span>{{ batchCompleted.images }} / {{ batchDetails.items.length }}</span></div>
+                <progress aria-label="图片生成进度" :value="batchCompleted.images" :max="batchDetails.items.length || 1" :class="{ complete: batchCompleted.images === batchDetails.items.length }" />
               </div>
-            </div>
-            <div class="batch-timings">
-              <span title="累计已记录的 ComfyUI 执行时间，包含参考图">图片生成（云端） {{ batchTime(batchDetails.image_elapsed_ms) }}</span>
-              <span title="累计已记录的 ComfyUI 执行时间">视频生成（云端） {{ batchTime(batchDetails.video_elapsed_ms) }}</span>
-              <span>视频合并（本地） {{ batchTime(batchDetails.merge_elapsed_ms) }}</span>
-            </div>
-            <div class="batch-progress">
-              <label><span><strong>图片</strong> {{ batchCompleted.images }} / {{ batchDetails.items.length }}</span>
-                <progress :value="batchCompleted.images" :max="batchDetails.items.length || 1" :class="{ complete: batchCompleted.images === batchDetails.items.length }" />
-              </label>
-              <label><span><strong>视频</strong> {{ batchCompleted.videos }} / {{ batchDetails.items.length }}</span>
-                <progress :value="batchCompleted.videos" :max="batchDetails.items.length || 1" :class="{ complete: batchCompleted.videos === batchDetails.items.length }" />
-              </label>
-              <div class="merge-progress"><span><strong>合并</strong> {{ mergeStatus }}</span>
+              <div :class="{ current: !batchDetails.paused && batchDetails.status === 'videos' }">
+                <div class="batch-stage-summary"><span><strong>视频</strong>
+                  <small v-if="batchDetails.video_elapsed_ms != null" title="累计已记录的 ComfyUI 执行时间">{{ batchTime(batchDetails.video_elapsed_ms) }}</small>
+                </span><span>{{ batchCompleted.videos }} / {{ batchDetails.items.length }}</span></div>
+                <progress aria-label="视频生成进度" :value="batchCompleted.videos" :max="batchDetails.items.length || 1" :class="{ complete: batchCompleted.videos === batchDetails.items.length }" />
+              </div>
+              <div :class="{ current: batchDetails.status === 'merging' }">
+                <div class="batch-stage-summary"><span><strong>合并</strong>
+                  <small v-if="batchDetails.merge_elapsed_ms != null" title="本地视频合并用时">{{ batchTime(batchDetails.merge_elapsed_ms) }}</small>
+                </span><span>{{ mergeStatus }}</span></div>
                 <progress aria-label="合并进度" :value="batchDetails.status === 'merging' ? undefined : Number(batchDetails.status === 'succeeded')" :class="{ complete: batchDetails.status === 'succeeded' }" max="1" />
               </div>
             </div>
-            <button v-if="canPauseBatch" type="button" :disabled="batchBusy || deleting"
-              @click="changeBatch(batchDetails.paused ? 'resume' : 'pause')">
-              {{ batchDetails.status === 'queued' ? (batchDetails.paused ? '恢复排队' : '暂停排队') : (batchDetails.paused ? '继续生成' : '暂停生成') }}
-            </button>
-            <button v-if="batchDetails.status === 'failed' || (canPauseBatch && !batchDetails.paused && batchDetails.has_recoverable_jobs)"
+            <button v-if="batchDetails.status === 'failed' || (canPauseBatch(batchDetails) && !batchDetails.paused && batchDetails.has_recoverable_jobs)"
               type="button" :disabled="batchBusy || deleting" @click="changeBatch('resume')">
               {{ batchDetails.status === 'failed' ? '重试并继续' : '恢复查询和下载' }}
             </button>
@@ -1016,10 +1074,13 @@ async function remove(shotId?: string) {
                 </button>
               </details>
             </div>
-            <h3 class="batch-table-title">逐镜明细</h3>
-            <div class="batch-table">
+            <div class="heading batch-table-heading">
+              <h3 id="batch-table-title" class="batch-table-title">逐镜明细 <small>{{ batchDetails.items.length }} 镜</small></h3>
+              <span v-if="productionLink?.batch_id === batchDetails.id" class="badge status-success">已关联视频制作 · {{ productionLink.title }}</span>
+            </div>
+            <div ref="batchTable" class="batch-table" role="region" aria-labelledby="batch-table-title" tabindex="0">
               <table>
-                <thead><tr><th scope="col">镜头</th><th scope="col">图片状态</th><th scope="col">用时</th><th scope="col">视频状态</th><th scope="col">用时</th></tr></thead>
+                <thead><tr><th scope="col">镜头</th><th scope="col">图片状态</th><th scope="col">图片用时</th><th scope="col">视频状态</th><th scope="col">视频用时</th></tr></thead>
                 <tbody>
                   <tr v-for="item in batchPageItems" :key="item.shot_id">
                     <td>
@@ -1037,13 +1098,15 @@ async function remove(shotId?: string) {
                 </tbody>
               </table>
             </div>
-            <footer v-if="batchDetails.items.length" class="heading pagination">
-              <small>显示 {{ (batchPage - 1) * batchPageSize + 1 }}–{{ Math.min(batchPage * batchPageSize, batchDetails.items.length) }} / 共 {{ batchDetails.items.length }} 镜</small>
-              <div class="links">
+            <nav v-if="batchPageCount > 1" class="heading pagination" aria-label="逐镜明细分页">
+              <small>显示第 {{ (batchPage - 1) * batchPageSize + 1 }}–{{ Math.min(batchPage * batchPageSize, batchDetails.items.length) }} 镜</small>
+              <form class="links" @submit.prevent="jumpToBatchPage">
                 <button type="button" aria-label="批次明细上一页" :disabled="batchPage <= 1" @click="batchPage--"><ChevronLeft :size="16" /></button>
+                <label>第 <input v-model="batchPageInput" type="text" inputmode="numeric" aria-label="跳转到指定页" /> / {{ batchPageCount }} 页</label>
+                <button type="submit">跳转</button>
                 <button type="button" aria-label="批次明细下一页" :disabled="batchPage >= batchPageCount" @click="batchPage++"><ChevronRight :size="16" /></button>
-              </div>
-            </footer>
+              </form>
+            </nav>
           </template>
         </article>
       </div>
@@ -1256,7 +1319,6 @@ async function remove(shotId?: string) {
 .book-heading { display: flex; align-items: flex-start; gap: 10px; flex: 1 1 260px; min-width: 0; }
 .book-workspace-heading > .book-heading { flex-basis: 170px; }
 .book-heading-text { min-width: 0; overflow-wrap: anywhere; }
-.library-heading { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 12px; }
 .page-heading h1 { margin: 0 0 5px; font-size: 28px; }
 h2 { margin: 0; font-size: 18px; }
 h3 { font-size: 14px; }
@@ -1281,10 +1343,13 @@ button:disabled { opacity: .52; cursor: default; }
 .rename-dialog form { display: grid; gap: 12px; }
 .rename-dialog h2 { margin: 0 0 4px; font-size: 20px; }
 .rename-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 4px; }
-.batch-timings { display: flex; flex-wrap: wrap; gap: 6px 16px; color: var(--ink-soft); font-size: 13px; font-variant-numeric: tabular-nums; }
 .document-actions .action-trigger { display: grid; place-items: center; width: 36px; height: 36px; border: 1px solid var(--line); border-radius: 8px; color: var(--ink-soft); list-style: none; }
 .document-actions[open] .action-trigger, .document-actions .action-trigger:hover { background: var(--surface-soft); }
-.document-actions button { position: absolute; right: 0; top: 100%; z-index: 3; white-space: nowrap; box-shadow: var(--shadow-card); }
+.document-menu { position: absolute; right: 0; top: calc(100% + 4px); z-index: 3; width: min(320px, 66vw); padding: 12px; background: var(--surface); border: 1px solid var(--line); border-radius: 8px; box-shadow: var(--shadow-card); }
+.document-menu dl { margin: 8px 0 12px; font-size: 13px; }
+.document-menu dl > div + div { margin-top: 6px; }
+.document-menu dt { color: var(--ink-soft); }
+.document-menu dd { margin: 0; overflow-wrap: anywhere; }
 .workspace-toolbar { display: flex; flex: 0 0 100%; align-items: center; gap: 8px; min-width: 0; }
 .workspace-toolbar > button { flex: none; white-space: nowrap; }
 .workspace-nav { display: flex; flex: 1; gap: 4px; min-width: 0; overflow-x: auto; scrollbar-width: thin; }
@@ -1332,12 +1397,12 @@ select:not(.taf-release-filter), input:not([type=checkbox]), textarea { color: i
 .asset-filters { display: grid; grid-template-columns: minmax(0, 1fr) minmax(116px, .55fr); align-items: center; gap: 8px; }
 .asset-rows, .batch-history { list-style: none; padding: 0; margin: 12px 0 0; max-height: min(64vh, 620px); overflow: auto; }
 .asset-row { width: 100%; display: flex; justify-content: start; gap: 10px; text-align: left; border-color: transparent; border-bottom-color: var(--line); padding: 9px 7px; }
-.asset-row[aria-pressed=true], .batch-history button[aria-pressed=true] { background: var(--primary-soft); color: var(--primary); border-color: #bdd1ff; }
+.asset-row[aria-pressed=true] { background: var(--primary-soft); color: var(--primary); border-color: #bdd1ff; }
 .asset-thumb { display: grid; place-items: center; flex: 0 0 52px; height: 52px; border-radius: 7px; background: var(--surface-soft); color: var(--ink-soft); overflow: hidden; }
 .asset-thumb img { width: 100%; height: 100%; object-fit: cover; }
 .asset-row-text { display: grid; flex: 1; gap: 2px; min-width: 0; overflow-wrap: anywhere; }
 .asset-row-meta { display: flex; align-items: center; justify-content: space-between; gap: 3px 6px; flex-wrap: wrap; }
-.asset-detail h3, .batch-monitor-heading h3 { margin: 0 0 3px; font-size: 20px; overflow-wrap: anywhere; }
+.asset-detail h3 { margin: 0 0 3px; font-size: 20px; overflow-wrap: anywhere; }
 .asset-content { display: grid; grid-template-columns: minmax(0, 1.45fr) minmax(0, 1fr); align-items: start; gap: 16px; margin-top: 14px; }
 .asset-info { overflow-wrap: anywhere; }
 .asset-info p { margin: 6px 0 10px; color: var(--ink-soft); white-space: pre-wrap; }
@@ -1357,28 +1422,48 @@ select:not(.taf-release-filter), input:not([type=checkbox]), textarea { color: i
 .review-list li { display: grid; grid-template-columns: minmax(100px, .24fr) minmax(0, 1fr) auto; align-items: start; gap: 12px; padding: 13px; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
 .review-list span { white-space: pre-wrap; }
 .batch-library h3, .batch-table-title { margin: 0; font-size: 16px; }
-.batch-history button { display: grid; justify-items: start; justify-content: stretch; text-align: left; width: 100%; gap: 6px; padding: 10px; }
+.batch-panel { display: flex; flex-direction: column; scrollbar-gutter: auto; }
+.batch-panel > .batch-result { flex: none; margin: 0 0 8px; }
+.batch-layout { flex: 1 0 0; align-items: stretch; grid-template-rows: auto minmax(auto, 1fr); }
+.batch-library { display: flex; flex-direction: column; min-height: 0; max-height: 156px; }
+.batch-library > .heading { flex: none; }
+.batch-history { min-height: 0; max-height: none; margin-top: 8px; }
+.batch-history li { display: flex; align-items: end; border: 1px solid var(--line); border-radius: 8px; }
+.batch-history li.selected { background: var(--primary-soft); color: var(--primary); border-color: #bdd1ff; }
+.batch-history li > button:first-child { display: grid; flex: 1; min-width: 0; justify-items: start; justify-content: stretch; text-align: left; gap: 4px; padding: 7px 9px; border-color: transparent; background: transparent; overflow-wrap: anywhere; }
+.batch-history li > button:first-child:hover:not(:disabled) { background: var(--surface-soft); }
+.batch-queue-action { flex: none; min-height: 28px; margin: 0 6px 6px 0; padding: 3px 8px; font-size: 12px; }
 .batch-history li + li { margin-top: 5px; }
-.batch-progress { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; margin: 14px 0; }
-.batch-progress > * { display: grid; gap: 8px; padding: 10px; background: var(--surface-soft); border: 1px solid var(--line); border-radius: 8px; min-width: 0; }
-.batch-progress span { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 3px 8px; font-size: 13px; }
+.batch-monitor { display: flex; flex-direction: column; gap: 8px; padding: 14px; }
+.batch-monitor > :not(.batch-table) { flex: none; }
+.batch-monitor > button { align-self: flex-start; }
+.batch-monitor > p { margin: 0; overflow-wrap: anywhere; }
+.batch-progress { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; }
+.batch-progress > div { display: grid; align-content: space-between; gap: 5px; padding: 7px 9px; background: var(--surface-soft); border: 1px solid var(--line); border-radius: 8px; min-width: 0; }
+.batch-progress > .current { background: var(--primary-soft); border-color: #bdd1ff; }
+.batch-stage-summary, .batch-stage-summary > span:first-child { display: flex; align-items: baseline; flex-wrap: wrap; gap: 2px 6px; font-variant-numeric: tabular-nums; }
+.batch-stage-summary { justify-content: space-between; font-size: 13px; }
+.batch-stage-summary > span:last-child { white-space: nowrap; }
 progress { width: 100%; height: 8px; accent-color: var(--primary); }
 progress.complete { accent-color: #218162; }
-.batch-delivery { margin: 14px 0; padding: 13px; background: var(--primary-soft); border: 1px solid #d6e4ff; border-radius: 8px; }
+.batch-delivery { padding: 8px 10px; background: var(--primary-soft); border: 1px solid #d6e4ff; border-radius: 8px; }
 .delivery-heading small { display: block; margin-top: 4px; }
 .merge-options { margin-top: 8px; }
 .merge-options summary { width: fit-content; color: var(--primary); }
 .merge-options label { display: block; margin: 9px 0; }
 .merge-options input[type=file] { display: block; margin-top: 4px; }
-.batch-table-title { margin-top: 16px; }
-.batch-table { overflow: auto; margin-top: 8px; border: 1px solid var(--line); border-radius: 8px; }
-.batch-table table { width: 100%; min-width: 470px; border-collapse: collapse; text-align: left; }
-.batch-table th, .batch-table td { border-bottom: 1px solid var(--line); padding: 9px; vertical-align: top; }
+.batch-table-title small { margin-inline-start: 4px; font-weight: 400; }
+.batch-table-heading > .badge { overflow-wrap: anywhere; }
+.batch-table { flex: 1 1 0; min-height: 112px; overflow: auto; overscroll-behavior: contain; border: 1px solid var(--line); border-radius: 8px; }
+.batch-table table { width: 100%; min-width: 470px; border-spacing: 0; text-align: left; }
+.batch-table th, .batch-table td { border-bottom: 1px solid var(--line); padding: 6px 9px; vertical-align: top; }
 .batch-table tr:last-child td { border-bottom: 0; }
-.batch-table th { background: var(--surface-soft); }
+.batch-table th { position: sticky; top: 0; z-index: 1; background: var(--surface-soft); }
 .batch-table small { display: block; overflow-wrap: anywhere; }
 .batch-table td button { color: var(--primary); border-color: transparent; padding: 0; min-height: 24px; }
-.batch-monitor .pagination { margin-top: 8px; }
+.batch-monitor .pagination, .batch-monitor .pagination .links { gap: 4px 8px; }
+.batch-monitor .pagination button { min-height: 30px; padding: 3px 8px; }
+.batch-monitor .pagination input { box-sizing: border-box; width: 44px; min-height: 30px; padding: 3px; border: 1px solid var(--line); border-radius: 6px; background: var(--surface); color: inherit; text-align: center; }
 .batch-drawer[open] { display: flex; flex-direction: column; }
 .drawer-footer { flex: none; padding: 16px 22px; }
 .drawer-header p { margin: 4px 0 0; color: var(--ink-soft); }
@@ -1395,7 +1480,8 @@ progress.complete { accent-color: #218162; }
 .batch-options strong { flex-shrink: 0; }
 @container (min-width: 810px) {
   .asset-layout { grid-template-columns: minmax(270px, 1fr) minmax(0, 1.95fr); }
-  .batch-layout { grid-template-columns: minmax(225px, .33fr) minmax(0, 1fr); }
+  .batch-layout { grid-template-columns: minmax(225px, .33fr) minmax(0, 1fr); grid-template-rows: minmax(auto, 1fr); }
+  .batch-library { align-self: start; max-height: 100%; }
 }
 .notice, .shot-error, .batch-result { padding: 10px 12px; border-radius: 8px; overflow-wrap: anywhere; white-space: pre-wrap; }
 .notice { background: var(--primary-soft); }

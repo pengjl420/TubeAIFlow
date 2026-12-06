@@ -92,8 +92,10 @@ def _project(record, voice, book, batch, batch_start=None) -> dict:
         stages["voice"] = _stage("completed", detail="imported_history")
     if record.youtube_url:
         stages["upload"].update(status="completed", finished_at=record.published_at)
+    # Reopened publications resume at export even when older records lack upstream progress.
+    candidates = STAGES[3:] if manual.get("publication_reopened") else STAGES
     active = "upload" if record.youtube_url else next(
-        (key for key in STAGES if stages[key]["status"] != "completed"), "upload",
+        (key for key in candidates if stages[key]["status"] != "completed"), "upload",
     )
     state = stages[active]["status"]
     overall = (
@@ -252,7 +254,7 @@ def update_progress(production_id: str, payload: ProgressInput, session: Session
     session.connection().exec_driver_sql("BEGIN IMMEDIATE")
     record = _get(session, production_id)
     if record.youtube_url:
-        raise HTTPException(409, "请先撤回发布标记，再调整制作进度")
+        raise HTTPException(409, "请先删除 YouTube 视频链接，再调整制作进度")
     linked = {"voice": record.voice_task_id, "excel": record.book_id, "batch": record.batch_id}
     if linked.get(payload.stage):
         raise HTTPException(409, "该环节由关联记录同步")
@@ -290,9 +292,10 @@ def publish(production_id: str, payload: PublishInput, session: Session = Depend
     record = _get(session, production_id)
     url = f"https://www.youtube.com/watch?v={video_id}"
     if url != record.youtube_url:
+        action = "youtube_link_updated" if record.youtube_url else "published"
         record.youtube_url = url
         record.published_at = record.published_at or utc_now_iso()
-        _event(session, record, "upload", "published", url)
+        _event(session, record, "upload", action, url)
         session.commit()
     return {"success": True, "data": _entry(session, production_id)}
 
@@ -303,6 +306,11 @@ def undo_publication(production_id: str, session: Session = Depends(get_session)
     record = _get(session, production_id)
     if record.youtube_url:
         _event(session, record, "upload", "unpublished", record.youtube_url)
+        manual = json.loads(record.manual_json)
+        for stage in ("edit", "upload"):
+            manual.pop(stage, None)
+        manual["publication_reopened"] = True
+        record.manual_json = json.dumps(manual, ensure_ascii=False)
         record.youtube_url = None
         record.published_at = None
         session.commit()

@@ -6,9 +6,11 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, StringConstraints
-from sqlmodel import Session
+from sqlmodel import Session, select
 
+from app.api.video_productions import ReleaseDateInput, set_production_release_date
 from app.database import get_session
+from app.models.video_production import VideoProduction
 from app.models.voice_generation import VoiceGenerationTask
 from app.services.narration import forced_subtitles, voice_generation_queue
 from app.services import cloud_gpu
@@ -52,6 +54,19 @@ def rename_task(task_id: str, payload: TaskRename, session: Session = Depends(ge
     session.connection().exec_driver_sql("BEGIN IMMEDIATE")
     task = _get_task_or_404(session, task_id)
     task.display_name = payload.display_name
+    session.commit()
+    return {"success": True, "data": voice_generation_queue.serialize_task(session, task)}
+
+
+@router.patch("/tasks/{task_id}/release-date")
+def update_task_release_date(task_id: str, payload: ReleaseDateInput, session: Session = Depends(get_session)) -> dict:
+    session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+    task = _get_task_or_404(session, task_id)
+    production = session.exec(select(VideoProduction).where(VideoProduction.voice_task_id == task.id)).one_or_none()
+    if production is None:
+        task.release_date = payload.release_date
+    else:
+        set_production_release_date(session, production, payload.release_date)
     session.commit()
     return {"success": True, "data": voice_generation_queue.serialize_task(session, task)}
 

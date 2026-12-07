@@ -13,7 +13,7 @@ from app.config import DATABASE_PATH
 from app.infrastructure.video_production_triggers import install_video_production_triggers
 
 
-LATEST_SCHEMA_VERSION = 63
+LATEST_SCHEMA_VERSION = 64
 
 
 DATABASE_PATH.parent.mkdir(parents=True, exist_ok=True)
@@ -802,6 +802,7 @@ def _apply_migrations(*, target_version: int = LATEST_SCHEMA_VERSION, backup: bo
     migrations[61] = []
     migrations[62] = []
     migrations[63] = []
+    migrations[64] = []
     with engine.begin() as connection:
         # Explicit BEGIN keeps DDL and the version marker in the same transaction.
         connection.exec_driver_sql("BEGIN IMMEDIATE")
@@ -951,6 +952,10 @@ def _apply_migrations(*, target_version: int = LATEST_SCHEMA_VERSION, backup: bo
                     CREATE INDEX IF NOT EXISTS ix_shot_media_batch_queue
                     ON shot_media_batches (status, queue_sequence, created_at, id)
                 """)
+            if version == 64:
+                columns = {column["name"] for column in inspect(connection).get_columns("shot_books")}
+                if "release_date" not in columns:
+                    connection.exec_driver_sql("ALTER TABLE shot_books ADD COLUMN release_date VARCHAR")
             connection.exec_driver_sql(
                 "INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)",
                 (version, utc_now_iso()),

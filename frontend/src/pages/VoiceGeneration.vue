@@ -4,6 +4,7 @@ import { onBeforeRouteLeave, useRoute } from 'vue-router'
 import { AudioLines, CheckCircle2, ChevronLeft, ChevronRight, Clock3, Copy, Download, FileText, Loader2, MoreVertical, Pause, Pencil, Play, Plus, RefreshCw, RotateCcw, Trash2, X, XCircle } from 'lucide-vue-next'
 import ListPagination from '../components/common/ListPagination.vue'
 import ListStatusTabs from '../components/common/ListStatusTabs.vue'
+import ReleaseDateDialog from '../components/common/ReleaseDateDialog.vue'
 import ReleaseDateFilter from '../components/common/ReleaseDateFilter.vue'
 import ReleaseDateInput from '../components/common/ReleaseDateInput.vue'
 import SearchField from '../components/common/SearchField.vue'
@@ -20,6 +21,7 @@ import {
   renameVoiceGenerationTask,
   resumeVoiceGenerationTask,
   retryVoiceGenerationSubtitles,
+  saveVoiceReleaseDate,
   voiceGenerationAudioUrl,
   voiceGenerationSegmentAudioUrl,
   voiceGenerationSubtitleUrl,
@@ -30,6 +32,7 @@ import { ApiError } from '../api/client'
 import { confirmAction, dismissToast, showToast, type ToastOptions } from '../services/feedback'
 
 const route = useRoute()
+const releaseDateDialog = ref<InstanceType<typeof ReleaseDateDialog>>()
 const trackProduction = ref(true)
 const releaseDate = ref<string | null>(null)
 const newReleaseDateDefault = ref(releaseDateFromToday(2))
@@ -530,6 +533,11 @@ function replaceTask(task: VoiceGenerationTask) {
   tasks.value = tasks.value.map(item => item.id === task.id ? task : item)
 }
 
+async function saveTaskDate(id: string, date: string | null) {
+  replaceTask(await saveVoiceReleaseDate(id, date))
+  void refreshAfterMutation()
+}
+
 function openRename(task: VoiceGenerationTask) {
   closeTaskMenu(true)
   renameTaskId.value = task.id
@@ -750,8 +758,10 @@ onBeforeUnmount(() => {
               <p>{{ task.voice_profile_name }} · {{ voiceTagText(task.tts_engine, task.language) }} · {{ taskSegmentCount(task) }} 段<template v-if="task.execution === 'cloud'"> · 云 GPU</template></p>
             </div>
             <div class="task-badges">
-              <span v-if="task.release_date" class="taf-release-tag"
-                :data-tone="productionReleaseTone(task.release_date, releaseCalendar)">{{ task.release_date }}</span>
+              <button type="button" class="taf-release-tag taf-release-edit" title="设置发布日期"
+                :aria-label="`${task.display_name}的发布日期${task.release_date ? ` ${task.release_date}` : '未设置'}，点击编辑`"
+                :data-tone="task.release_date ? productionReleaseTone(task.release_date, releaseCalendar) : undefined"
+                @click="releaseDateDialog?.open(task.id, task.display_name, task.release_date)">{{ task.release_date || '设置日期' }}</button>
               <span class="taf-status" :data-status="task.status">
                 <Loader2 v-if="task.status === 'running'" class="spin" :size="15" /><Clock3 v-else-if="task.status === 'queued'" :size="15" /><Pause v-else-if="task.status === 'paused'" :size="15" /><CheckCircle2 v-else-if="task.status === 'completed'" :size="15" /><XCircle v-else :size="15" />
                 {{ statusText(task) }}
@@ -1042,6 +1052,7 @@ onBeforeUnmount(() => {
         </footer>
       </template>
     </dialog>
+    <ReleaseDateDialog ref="releaseDateDialog" :save="saveTaskDate" />
     <dialog ref="renameDialog" class="task-rename-dialog" aria-labelledby="task-rename-title" @cancel.prevent="closeRename">
       <form @submit.prevent="saveTaskName">
         <h2 id="task-rename-title">重命名配音任务</h2>

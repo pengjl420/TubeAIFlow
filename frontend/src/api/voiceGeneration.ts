@@ -59,6 +59,12 @@ export async function pauseVoiceGenerationTask(taskId: string) {
   return unwrap<VoiceGenerationTask>(await apiClient.post(`/tools/voice-generation/tasks/${taskId}/pause`))
 }
 
+export async function saveVoiceReleaseDate(taskId: string, releaseDate: string | null) {
+  return unwrap<VoiceGenerationTask>(await apiClient.patch(
+    `/tools/voice-generation/tasks/${encodeURIComponent(taskId)}/release-date`, { release_date: releaseDate },
+  ))
+}
+
 export async function renameVoiceGenerationTask(taskId: string, displayName: string) {
   return unwrap<VoiceGenerationTask>(
     await apiClient.patch(`/tools/voice-generation/tasks/${taskId}`, { display_name: displayName }),

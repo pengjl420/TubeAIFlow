@@ -4,7 +4,7 @@ from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, StringConstraints
-from sqlalchemy import func
+from sqlalchemy import delete, func
 from sqlalchemy.orm import load_only
 from sqlmodel import Session, select
 
@@ -107,6 +107,7 @@ def _project(record, voice, book, batch, batch_start=None) -> dict:
     return {
         **record.model_dump(exclude={"manual_json"}),
         "stages": stages, "active_stage": active, "status": overall, "waiting_since": waiting_since,
+        "voice_duration": voice.duration if voice else None,
         "voice_available": voice is not None, "book_available": book is not None, "batch_available": batch is not None,
     }
 
@@ -116,7 +117,8 @@ def _query():
         select(VideoProduction, VoiceGenerationTask, ShotBook, ShotMediaBatch)
         .select_from(VideoProduction)
         .options(load_only(VoiceGenerationTask.status, VoiceGenerationTask.started_at,
-                           VoiceGenerationTask.finished_at, VoiceGenerationTask.error_message),
+                           VoiceGenerationTask.finished_at, VoiceGenerationTask.error_message,
+                           VoiceGenerationTask.duration),
                  load_only(ShotBook.created_at),
                  load_only(ShotMediaBatch.status, ShotMediaBatch.paused, ShotMediaBatch.finished_at,
                            ShotMediaBatch.error))
@@ -166,6 +168,12 @@ def _event(session: Session, record: VideoProduction, stage: str, action: str, n
     session.add(VideoProductionEvent(production_id=record.id, stage=stage, action=action, source="manual", note=note))
 
 
+def set_production_release_date(session: Session, record: VideoProduction, value: str | None) -> None:
+    if record.release_date != value:
+        record.release_date = value
+        _event(session, record, "", "release_date_updated", value or "已清除发布日期")
+
+
 def _set_links(session: Session, record: VideoProduction, payload: ProductionInput) -> None:
     voice = session.get(VoiceGenerationTask, payload.voice_task_id) if payload.voice_task_id else None
     book = session.get(ShotBook, payload.book_id) if payload.book_id else None
@@ -193,6 +201,8 @@ def _set_links(session: Session, record: VideoProduction, payload: ProductionInp
         linked_voice = voice or session.get(VoiceGenerationTask, voice_id)
         if linked_voice:
             record.release_date = linked_voice.release_date
+    if record.release_date is None and book and book.id != record.book_id and not voice_id:
+        record.release_date = book.release_date
     record.voice_task_id = voice_id
     record.book_id = payload.book_id
     record.batch_id = payload.batch_id
@@ -242,9 +252,7 @@ def update_links(production_id: str, payload: ProductionInput, session: Session 
 def update_release_date(production_id: str, payload: ReleaseDateInput, session: Session = Depends(get_session)) -> dict:
     session.connection().exec_driver_sql("BEGIN IMMEDIATE")
     record = _get(session, production_id)
-    if record.release_date != payload.release_date:
-        record.release_date = payload.release_date
-        _event(session, record, "", "release_date_updated", payload.release_date or "已清除发布日期")
+    set_production_release_date(session, record, payload.release_date)
     session.commit()
     return {"success": True, "data": _entry(session, production_id)}
 
@@ -298,6 +306,16 @@ def publish(production_id: str, payload: PublishInput, session: Session = Depend
         _event(session, record, "upload", action, url)
         session.commit()
     return {"success": True, "data": _entry(session, production_id)}
+
+
+@router.delete("/{production_id}")
+def delete_production(production_id: str, session: Session = Depends(get_session)) -> dict:
+    session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+    record = _get(session, production_id)
+    session.execute(delete(VideoProductionEvent).where(VideoProductionEvent.production_id == production_id))
+    session.delete(record)
+    session.commit()
+    return {"success": True, "data": None}
 
 
 @router.delete("/{production_id}/publication")

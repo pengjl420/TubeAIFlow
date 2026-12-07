@@ -7,6 +7,7 @@ import ReleaseDateFilter from '../components/common/ReleaseDateFilter.vue'
 import SearchField from '../components/common/SearchField.vue'
 import { isDrawerBackdropClick } from '../utils/dialog'
 import { compareByReleaseDate, matchesReleaseDate } from '../utils/releaseDate'
+import { formatDuration } from '../utils/time'
 import { onBeforeRouteLeave, onBeforeRouteUpdate, useRoute, useRouter } from 'vue-router'
 import ShotBookLibrary from '../components/common/ShotBookLibrary.vue'
 import ShotBookImportDrawer from '../components/common/ShotBookImportDrawer.vue'
@@ -17,7 +18,7 @@ import { ApiError } from '../api/client'
 import { confirmAction, showToast } from '../services/feedback'
 import {
   deleteBook, deleteShot, getBook, getBookProduction, getShot, listBookAssets, listBooks,
-  mediaBatchVideoUrl, referenceImageUrl, renameBook,
+  mediaBatchVideoUrl, referenceImageUrl, renameBook, saveBookReleaseDate,
   saveShot, selectGeneratedReference, setReferenceRequirement, uploadReference, type AssetWithDependencies, type BookAsset,
   type BookDetails, type ProductionAssociation, type Reference, type ShotBook,
   type ShotDetails, type ShotFields,
@@ -416,6 +417,12 @@ async function refreshLibraryStatus() {
   }
 }
 
+async function saveLibraryReleaseDate(id: string, date: string | null) {
+  const updated = await saveBookReleaseDate(id, date)
+  books.value = books.value.map(item => item.id === id ? { ...item, ...updated } : item)
+  void refreshLibraryStatus()
+}
+
 watch(bookId, (id, previous, onCleanup) => {
   queueDialogOpen.value = false
   if (id) return
@@ -718,7 +725,7 @@ async function saveBookName() {
   renameError.value = ''
   try {
     const updated = await renameBook(id, renameTitle.value.trim())
-    books.value = books.value.map(item => item.id === id ? updated : item)
+    books.value = books.value.map(item => item.id === id ? { ...item, project_title: updated.project_title } : item)
     if (book.value?.book.id === id) book.value.book = updated
     await nextTick()
     renameDialog.value?.close()
@@ -819,6 +826,7 @@ async function remove(shotId?: string) {
           <p v-if="book" class="book-meta">
             <span v-if="book.book.aspect_ratio">{{ book.book.aspect_ratio }}</span>
             <span v-if="book.voice_title">关联配音 · {{ book.voice_title }}</span>
+            <span>配音时长 · {{ formatDuration(book.voice_duration, '—') }}</span>
             <span>{{ book.shots.length }} 镜</span>
           </p>
         </div>
@@ -884,7 +892,7 @@ async function remove(shotId?: string) {
       <p v-if="error" role="alert" class="shot-error">{{ error }}</p>
       <button v-if="error && !book && !loading" @click="refresh">重新读取</button>
       <ShotBookLibrary v-if="!bookId" :books="pagedBooks" :has-books="books.length > 0" :loading="loading" :has-error="!!error"
-        :refresh-failed="listRefreshFailed" :release-calendar="releaseCalendar" />
+        :refresh-failed="listRefreshFailed" :release-calendar="releaseCalendar" :save-release-date="saveLibraryReleaseDate" />
     </div>
     <ListPagination v-if="!bookId" v-model:page="bookPage" v-model:page-size="bookPageSize" :pages="bookPages" :total="matchingBooks.length" />
     <ShotBookImportDrawer v-if="importOpen && !bookId" @close="closeImport" @imported="openImportedBook" />

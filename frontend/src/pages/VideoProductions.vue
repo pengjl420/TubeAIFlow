@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { ArrowUpRight, Check, ChevronLeft, ChevronRight, Link2, Plus, RefreshCw, X } from 'lucide-vue-next'
-import { getProduction, listProductions, publishProduction, saveProductionLinks, saveProductionProgress, saveProductionReleaseDate, undoProductionPublication } from '../api/videoProductions'
+import { deleteProduction, getProduction, listProductions, publishProduction, saveProductionLinks, saveProductionProgress, saveProductionReleaseDate, undoProductionPublication } from '../api/videoProductions'
 import type { Production, ProductionDetail, ProductionLinks, ProductionStatus, Stage } from '../api/videoProductions'
 import { listBooks, listMediaBatches, listShotBookVoiceTasks } from '../api/shotBooks'
 import ListPagination from '../components/common/ListPagination.vue'
@@ -182,9 +182,24 @@ const bookLink = (row: Production, batch = false) => ({
   path: '/shot-books', query: { book: row.book_id, ...(batch ? { batch: row.batch_id } : {}) },
 })
 
+const deleting = ref(false)
+async function removeRecord(row: Production) {
+  if (deleting.value || !window.confirm(`删除「${row.title}」的制作记录及进度历史？关联任务和本地文件将保留。`)) return
+  deleting.value = true
+  try {
+    await deleteProduction(row.id)
+    records.value = records.value.filter(record => record.id !== row.id)
+    error.value = ''
+  } catch (err) {
+    error.value = (err as Error).message
+  } finally {
+    deleting.value = false
+  }
+}
+
 async function refresh() {
   releaseCalendar.value = new Date()
-  if (loading.value) return
+  if (loading.value || deleting.value) return
   loading.value = true
   try { records.value = await listProductions(); error.value = '' }
   catch (err) {
@@ -369,7 +384,7 @@ onUnmounted(() => { window.clearInterval(timer); detailRevision++ })
       </div>
       <div v-if="filtered.length" class="prod-table">
         <table aria-label="视频制作记录">
-          <thead><tr><th scope="col">视频</th><th scope="col" aria-sort="descending">发布日期 ↓</th><th scope="col">当前环节</th><th scope="col">状态 / 下一步</th><th scope="col">快捷入口</th><th scope="col">最近更新</th><th scope="col">操作</th></tr></thead>
+          <thead><tr><th scope="col">视频</th><th scope="col" aria-sort="descending">发布日期 ↓</th><th scope="col">配音时长</th><th scope="col">当前环节</th><th scope="col">状态 / 下一步</th><th scope="col">快捷入口</th><th scope="col">最近更新</th><th scope="col">操作</th></tr></thead>
           <tbody>
             <tr v-for="row in paged" :key="row.id">
               <th scope="row">
@@ -381,6 +396,7 @@ onUnmounted(() => { window.clearInterval(timer); detailRevision++ })
                   :data-tone="productionReleaseTone(row.release_date, releaseCalendar)">{{ row.release_date }}</span>
                 <span v-else>—</span>
               </td>
+              <td class="prod-duration-cell">{{ formatDuration(row.voice_duration, '—') }}</td>
               <td class="prod-stage-cell"><strong>{{ stageNames[row.active_stage] }}</strong>
                 <div class="prod-steps" aria-hidden="true">
                   <i v-for="stage in stages" :key="stage" :title="stageNames[stage]" :data-status="row.stages[stage].status" />
@@ -396,7 +412,10 @@ onUnmounted(() => { window.clearInterval(timer); detailRevision++ })
                 <a v-if="row.youtube_url" :href="row.youtube_url" target="_blank" rel="noopener noreferrer">打开视频 <ArrowUpRight :size="13" /></a>
               </div></td>
               <td class="prod-date">{{ formatDateTime(row.updated_at) }}</td>
-              <td><button class="prod-button compact" @click="open(row)">详情</button></td>
+              <td><div class="row-actions">
+                <button class="prod-button compact" @click="open(row)">详情</button>
+                <button class="prod-button compact delete-record" :disabled="deleting || loading" @click="removeRecord(row)">删除</button>
+              </div></td>
             </tr>
           </tbody>
         </table>
@@ -553,6 +572,8 @@ onUnmounted(() => { window.clearInterval(timer); detailRevision++ })
 .prod-button.primary { background:var(--primary); border-color:var(--primary); color:#fff; }
 .prod-button.primary:hover:enabled { background:var(--primary-hover); }
 .prod-button.compact { min-height:32px; padding:4px 9px; }
+.row-actions { display:flex; flex-wrap:wrap; justify-content:flex-end; gap:4px; }
+.delete-record { color:#b42335; }
 .prod-form :is(input,select,textarea) { min-height:40px; border:1px solid var(--line-strong); border-radius:8px; color:var(--ink); background-color:var(--surface); font-size:13px; }
 .prod-table,.prod-message { border:1px solid var(--line); border-radius:var(--radius-lg); background:var(--surface); box-shadow:var(--shadow-card); }
 .prod-table { min-width:780px; }
@@ -567,6 +588,7 @@ th,td { padding:11px 13px; }
 td:last-child,th:last-child { text-align:right; }
 tbody th { min-width:160px; width:23%; }
 .prod-release-cell { color:var(--ink-soft); white-space:nowrap; }
+.prod-duration-cell { color:var(--ink-soft); white-space:nowrap; font-variant-numeric:tabular-nums; }
 .prod-stage-cell { min-width:110px; }
 .prod-status-cell { width:26%; }
 small { display:block; margin-top:4px; color:var(--ink-soft); font-size:12px; font-weight:400; overflow-wrap:anywhere; }

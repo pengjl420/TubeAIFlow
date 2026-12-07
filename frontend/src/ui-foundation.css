@@ -402,6 +402,8 @@ main.taf-main:has(> .taf-list-view) {
 .taf-release-tag { flex:none; padding-inline:6px; border-radius:5px; color:var(--ink-soft); background:var(--surface-soft); font-size:12px; font-weight:500; line-height:16px; font-variant-numeric:tabular-nums; white-space:nowrap; }
 .taf-release-tag[data-tone="red"] { color:#931f2c; background:#fde7e9; }
 .taf-release-tag[data-tone="yellow"] { color:#764700; background:#fff2cb; }
+.taf-release-edit { min-height:28px; padding-block:2px; border:1px solid transparent; box-shadow:none; cursor:pointer; }
+.taf-release-edit:hover, .taf-release-edit:focus-visible { border-color:var(--primary); }
 .taf-release-line { display:flex; align-items:center; gap:6px; min-width:0; }
 .taf-release-line:has(.taf-release-tag) > :first-child { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .taf-list-toolbar .taf-list-action { display:inline-flex; align-items:center; justify-content:center; gap:6px; min-height:38px; padding:6px 12px; border:1px solid var(--line-strong); border-radius:8px; background:var(--surface); color:var(--ink); font-size:13px; font-weight:600; white-space:nowrap; }

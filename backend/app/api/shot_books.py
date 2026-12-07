@@ -13,6 +13,7 @@ from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.orm import aliased
 from sqlmodel import Session, select
 
+from app.api.video_productions import ReleaseDateInput, set_production_release_date
 from app.config import get_settings
 from app.database import get_session
 from app.infrastructure import process_runner
@@ -157,7 +158,8 @@ def shot_book_release_dates():
     release_date = case(
         (book_production.id.is_not(None), book_production.release_date),
         (voice_production.id.is_not(None), voice_production.release_date),
-        else_=VoiceGenerationTask.release_date,
+        (VoiceGenerationTask.id.is_not(None), VoiceGenerationTask.release_date),
+        else_=ShotBook.release_date,
     )
     return (
         select(ShotBook.id.label("book_id"), release_date.label("release_date"))
@@ -199,24 +201,27 @@ def list_books(session: Session = Depends(get_session)):
         .scalar_subquery()
     )
     rows = session.exec(
-        select(ShotBook, ShotMediaBatch.status, ShotMediaBatch.paused, dates.c.release_date)
+        select(ShotBook, ShotMediaBatch.status, ShotMediaBatch.paused, dates.c.release_date,
+               VoiceGenerationTask.duration)
         .select_from(ShotBook)
         .outerjoin(ShotMediaBatch, ShotMediaBatch.id == overview_id)
+        .outerjoin(VoiceGenerationTask, VoiceGenerationTask.id == ShotBook.voice_task_id)
         .join(dates, dates.c.book_id == ShotBook.id)
         .order_by(ShotBook.created_at.desc(), ShotBook.id)
     )
     return {"success": True, "data": [
-        {**book.model_dump(), "release_date": tag,
+        {**book.model_dump(), "release_date": tag, "voice_duration": voice_duration,
          "batch_status": {"status": status, "paused": paused} if status else None,
          "queued_batches": queued_by_book.get(book.id, [])}
-        for book, status, paused, tag in rows
+        for book, status, paused, tag, voice_duration in rows
     ]}
 
 
 @router.get("/{book_id}")
 def get_book(book_id: str, session: Session = Depends(get_session)):
     book = _require(session, book_id)
-    voice = (session.exec(_voice_tasks().where(VoiceGenerationTask.id == book.voice_task_id)).first()
+    voice = (session.exec(_voice_tasks().add_columns(VoiceGenerationTask.duration)
+                          .where(VoiceGenerationTask.id == book.voice_task_id)).first()
              if book.voice_task_id else None)
     issues = session.exec(
         select(BookIssue, BookCue.cue_id)
@@ -227,6 +232,7 @@ def get_book(book_id: str, session: Session = Depends(get_session)):
     return {"success": True, "data": {
         "book": book,
         "voice_title": voice.title if voice else None,
+        "voice_duration": voice.duration if voice else None,
         "shots": session.exec(select(BookShot).where(BookShot.book_id == book_id).order_by(BookShot.shot_order)).all(),
         "issues": [{**issue.model_dump(), "is_cue": cue_id is not None} for issue, cue_id in issues],
     }}
@@ -241,6 +247,25 @@ def rename_book(book_id: str, payload: BookRename, session: Session = Depends(ge
     session.commit()
     session.refresh(book)
     return {"success": True, "data": book}
+
+
+@router.patch("/{book_id}/release-date")
+def update_book_release_date(book_id: str, payload: ReleaseDateInput, session: Session = Depends(get_session)):
+    session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+    book = _require(session, book_id)
+    production = session.exec(select(VideoProduction).where(VideoProduction.book_id == book.id)).one_or_none()
+    if production is None and book.voice_task_id:
+        production = session.exec(select(VideoProduction).where(
+            VideoProduction.voice_task_id == book.voice_task_id,
+        )).one_or_none()
+    if production is not None:
+        set_production_release_date(session, production, payload.release_date)
+    else:
+        voice = session.get(VoiceGenerationTask, book.voice_task_id) if book.voice_task_id else None
+        owner = voice if voice is not None else book
+        owner.release_date = payload.release_date
+    session.commit()
+    return {"success": True, "data": {"release_date": payload.release_date}}
 
 
 @router.delete("/{book_id}")

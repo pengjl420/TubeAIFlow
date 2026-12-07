@@ -47,12 +47,14 @@ def test_lifecycle(tmp_path, monkeypatch):
         assert rows[0]["voice_task_id"] == task["id"]
         assert rows[0]["release_date"] == "20261205"
         assert rows[0]["stages"]["voice"]["status"] == "queued"
+        assert rows[0]["voice_duration"] is None
         record_id = rows[0]["id"]
 
         voice = session.get(VoiceGenerationTask, task["id"])
         voice.started_at = utc_now_iso()
         voice.finished_at = utc_now_iso()
         voice.status = "completed"
+        voice.duration = 125.75
         session.commit()
         entry = productions.get_production(record_id, session)["data"]
         assert entry["status"] == "waiting"
@@ -88,7 +90,11 @@ def test_lifecycle(tmp_path, monkeypatch):
         assert entry["stages"]["excel"]["status"] == "completed"
         assert entry["stages"]["excel"]["started_at"]
         assert entry["active_stage"] == "batch"
-        assert shot_books.list_books(session)["data"][0]["release_date"] == "20261205"
+        assert productions.list_productions(session)["data"][0]["voice_duration"] == 125.75
+        listed_book = shot_books.list_books(session)["data"][0]
+        assert listed_book["release_date"] == "20261205"
+        assert listed_book["voice_duration"] == 125.75
+        assert shot_books.get_book(book_id, session)["data"]["voice_duration"] == 125.75
         for value in ("20261206", None):
             result = productions.update_release_date(record_id, productions.ReleaseDateInput(release_date=value), session)
             assert result["data"]["release_date"] == value
@@ -101,6 +107,34 @@ def test_lifecycle(tmp_path, monkeypatch):
         for invalid in ("2026-12-06", "20260229", "20261301"):
             with pytest.raises(ValidationError, match="YYYYMMDD"):
                 productions.ReleaseDateInput(release_date=invalid)
+
+        def date_input(value):
+            return productions.ReleaseDateInput(release_date=value)
+
+        voice_generation.update_task_release_date(task["id"], date_input("20261208"), session)
+        assert shot_books.list_books(session)["data"][0]["release_date"] == "20261208"
+        shot_books.update_book_release_date(book_id, date_input(None), session)
+        assert voice_generation.get_task(task["id"], session)["data"]["release_date"] is None
+        events = productions.get_production(record_id, session)["data"]["events"]
+        assert any(event.action == "release_date_updated" and event.note == "20261208" for event in events)
+
+        for book_id_suffix, voice_task_id in (("independent", None), ("voice-only", standalone["id"])):
+            book_row = ShotBook(**{
+                **book.model_dump(), "id": book_id_suffix, "workbook_sha256": None, "voice_task_id": voice_task_id,
+            })
+            session.add(book_row)
+            session.commit()
+            for value in ("20261209", None):
+                shot_books.update_book_release_date(book_id_suffix, date_input(value), session)
+                with Session(engine) as reader:
+                    dates = {item["id"]: item["release_date"] for item in shot_books.list_books(reader)["data"]}
+                    assert dates[book_id_suffix] == value
+                    if voice_task_id:
+                        assert voice_generation.get_task(voice_task_id, reader)["data"]["release_date"] == value
+        result = voice_generation.update_task_release_date(standalone["id"], date_input("20261210"), session)
+        assert result["data"]["release_date"] == "20261210"
+        dates = {item["id"]: item["release_date"] for item in shot_books.list_books(session)["data"]}
+        assert dates["voice-only"] == "20261210"
 
         connection = ShotImageConnection(port=8188, credential_id="test", video_workflow_json="{}")
         monkeypatch.setattr(shot_media_batches, "generation_connection", lambda *_: connection)
@@ -187,5 +221,11 @@ def test_lifecycle(tmp_path, monkeypatch):
             historical_id, productions.ProgressInput(stage="edit", status="completed"), session,
         )["data"]
         assert entry["active_stage"] == "upload"
+        productions.delete_production(record_id, session)
+        assert session.get(productions.VideoProduction, record_id) is None
+        assert session.exec(productions.select(productions.VideoProductionEvent).where(
+            productions.VideoProductionEvent.production_id == record_id
+        )).all() == []
+        assert session.get(productions.VideoProduction, historical_id) is not None
     engine.dispose()
 

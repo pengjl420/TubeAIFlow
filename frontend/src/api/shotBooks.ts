@@ -13,6 +13,7 @@ export interface ShotBook {
   workbook_name: string
   project_title: string
   release_date?: string | null
+  voice_duration?: number | null
   source_name: string
   aspect_ratio: string
   style_prompt: string
@@ -54,7 +55,13 @@ export interface BookAsset {
 export interface Reference extends BookAsset { usage_note: string; required: boolean }
 export interface AssetWithDependencies extends BookAsset { required_by: string[] }
 
-export interface BookDetails { book: ShotBook; shots: Shot[]; issues: Issue[]; voice_title?: string | null }
+export interface BookDetails {
+  book: ShotBook
+  shots: Shot[]
+  issues: Issue[]
+  voice_title?: string | null
+  voice_duration: number | null
+}
 export interface ShotBookVoiceTask { id: string; title: string; production?: ProductionAssociation }
 export interface ShotDetails { shot: Shot; cues: Cue[]; references: Reference[] }
 export interface ImportPreview {
@@ -89,6 +96,8 @@ export const listBooks = async () => unwrap<ShotBook[]>(await apiClient.get(base
 export const getBook = async (id: string) => unwrap<BookDetails>(await apiClient.get(bookPath(id)))
 export const renameBook = async (id: string, projectTitle: string) =>
   unwrap<ShotBook>(await apiClient.patch(bookPath(id), { project_title: projectTitle }))
+export const saveBookReleaseDate = async (id: string, releaseDate: string | null) =>
+  unwrap<{ release_date: string | null }>(await apiClient.patch(bookPath(id) + '/release-date', { release_date: releaseDate }))
 export const getShot = async (id: string, shot: string) => unwrap<ShotDetails>(await apiClient.get(shotPath(id, shot)))
 interface DeleteResult { unconfirmed_remote: number }
 async function deleteContent(path: string, terminateTasks: boolean) {

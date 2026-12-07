@@ -24,6 +24,7 @@ export interface Production extends ProductionLinks {
   release_date: string | null
   youtube_url: string | null
   voice_available: boolean
+  voice_duration: number | null
   book_available: boolean
   batch_available: boolean
   active_stage: Stage
@@ -37,6 +38,7 @@ export interface ProductionDetail extends Production {
 }
 const base = '/video-productions'
 export const listProductions = async () => unwrap<Production[]>(await apiClient.get(base))
+export const deleteProduction = async (id: string) => { await apiClient.delete(base + '/' + id) }
 export const getProduction = async (id: string) => unwrap<ProductionDetail>(await apiClient.get(base + '/' + id))
 export const saveProductionReleaseDate = async (id: string, releaseDate: string | null) =>
   unwrap<ProductionDetail>(await apiClient.patch(base + '/' + id + '/release-date', { release_date: releaseDate }))

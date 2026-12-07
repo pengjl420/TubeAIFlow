@@ -1,10 +1,17 @@
 <script setup lang="ts">
 import { ChevronRight, FileSpreadsheet } from 'lucide-vue-next'
+import { ref } from 'vue'
 import type { ShotBook } from '../../api/shotBooks'
 import { productionReleaseTone } from '../../utils/releaseDate'
+import { formatDuration } from '../../utils/time'
 import { batchStatus } from '../../workflows/useShotMediaBatches'
+import ReleaseDateDialog from './ReleaseDateDialog.vue'
 
-defineProps<{ books: ShotBook[]; hasBooks: boolean; loading: boolean; hasError: boolean; refreshFailed: boolean; releaseCalendar: Date }>()
+defineProps<{
+  books: ShotBook[]; hasBooks: boolean; loading: boolean; hasError: boolean; refreshFailed: boolean; releaseCalendar: Date
+  saveReleaseDate: (id: string, date: string | null) => Promise<void>
+}>()
+const releaseDateDialog = ref<InstanceType<typeof ReleaseDateDialog>>()
 </script>
 
 <template>
@@ -16,28 +23,29 @@ defineProps<{ books: ShotBook[]; hasBooks: boolean; loading: boolean; hasError: 
 
   <section v-if="hasBooks" class="panel book-library" aria-labelledby="book-library-title">
     <div v-if="books.length" class="book-columns" aria-hidden="true">
-      <span>文档名称</span><span>发布日期 ↓</span><span>字幕来源</span><span>画幅</span><span>生成状态</span><span>操作</span>
+      <span>文档名称</span><span>发布日期 ↓</span><span>配音时长</span><span>字幕来源</span><span>画幅</span><span>生成状态</span><span>操作</span>
     </div>
     <p v-if="refreshFailed" class="refresh-notice" role="status">生成状态暂时无法更新，正在自动重试。</p>
     <ul v-if="books.length" class="book-list">
-      <li v-for="item in books" :key="item.id">
-        <RouterLink class="book-row" :to="{ path: '/shot-books', query: { book: item.id } }">
-          <span class="book-name">
+      <li v-for="item in books" :key="item.id" class="book-row">
+          <RouterLink class="book-name" :to="{ path: '/shot-books', query: { book: item.id } }">
             <span class="book-icon"><FileSpreadsheet :size="20" aria-hidden="true" /></span>
             <span class="book-row-text">
               <strong :title="item.project_title">{{ item.project_title }}</strong>
               <small>{{ item.workbook_name }}</small>
             </span>
-          </span>
-          <span class="book-release" title="发布日期">
-            <span v-if="item.release_date" class="taf-release-tag"
-              :data-tone="productionReleaseTone(item.release_date, releaseCalendar)">{{ item.release_date }}</span>
-            <small v-else>—</small>
-          </span>
+          </RouterLink>
+          <button type="button" class="book-release taf-release-tag taf-release-edit" title="设置发布日期"
+            :aria-label="`${item.project_title}的发布日期${item.release_date ? ` ${item.release_date}` : '未设置'}，点击编辑`"
+            :data-tone="item.release_date ? productionReleaseTone(item.release_date, releaseCalendar) : undefined"
+            @click="releaseDateDialog?.open(item.id, item.project_title, item.release_date)">{{ item.release_date || '设置日期' }}</button>
+          <small class="book-duration" title="配音时长">
+            <span class="mobile-meta-label">配音时长 · </span>{{ formatDuration(item.voice_duration, '—') }}
+          </small>
           <small class="book-source">{{ item.source_name || '—' }}</small>
           <span class="book-ratio"><small>{{ item.aspect_ratio || '—' }}</small></span>
           <span class="book-status">
-            <small class="mobile-status-label">生成状态</small>
+            <small class="mobile-meta-label">生成状态</small>
             <small v-if="!item.queued_batches?.length || item.batch_status?.status !== 'queued'" class="status-badge" :class="{
               success: !item.batch_status?.paused && item.batch_status?.status === 'succeeded',
               warning: item.batch_status?.paused || ['failed', 'merge_failed'].includes(item.batch_status?.status || ''),
@@ -48,12 +56,12 @@ defineProps<{ books: ShotBook[]; hasBooks: boolean; loading: boolean; hasError: 
               {{ batchStatus({ status: 'queued', paused: batch.paused, queue_position: batch.queue_position }) }}
             </small>
           </span>
-          <span class="book-action"><span>打开工作区</span><ChevronRight :size="16" aria-hidden="true" /></span>
-        </RouterLink>
+          <span class="book-action" aria-hidden="true"><span>打开工作区</span><ChevronRight :size="16" /></span>
       </li>
     </ul>
     <p v-else class="empty" role="status">没有匹配的分镜文档。</p>
   </section>
+  <ReleaseDateDialog ref="releaseDateDialog" :save="saveReleaseDate" />
 </template>
 
 <style scoped>
@@ -63,11 +71,14 @@ small { color: var(--ink-soft); }
 .empty { padding: 10px 18px; color: var(--ink-soft); }
 .book-list { list-style: none; padding: 0; margin: 0; }
 .book-list li { border-top: 1px solid var(--line); }
-.book-row, .book-columns { display: grid; grid-template-columns: minmax(0, 2fr) 88px minmax(0, 1fr) minmax(44px, .5fr) minmax(84px, .7fr) 96px; align-items: center; gap: 14px; padding: 13px 18px; }
+.book-row, .book-columns { display: grid; grid-template-columns: minmax(0, 2fr) 88px 64px minmax(0, 1fr) minmax(44px, .5fr) minmax(84px, .7fr) 96px; align-items: center; gap: 14px; padding: 13px 18px; }
 .book-columns { position: sticky; top: 0; z-index: 1; border-radius: 11px 11px 0 0; font-size: 13px; font-weight: 600; background: var(--surface-soft); color: var(--ink-soft); }
-.book-row { color: var(--ink); text-decoration: none; }
-.book-row:focus-visible { outline: 2px solid var(--primary); outline-offset: -2px; }
-.book-list li:last-child .book-row { border-radius: 0 0 12px 12px; }
+.book-row { position: relative; isolation: isolate; }
+.book-name { color: var(--ink); text-decoration: none; }
+.book-name::after { content: ''; position: absolute; inset: 0; border-radius: inherit; }
+.book-name:focus-visible::after { outline: 2px solid var(--primary); outline-offset: -2px; }
+.book-row:last-child, .book-row:last-child .book-name::after { border-radius: 0 0 12px 12px; }
+.book-release { position: relative; z-index: 1; justify-self: start; }
 .book-row:hover { background: var(--primary-soft); }
 .book-name, .book-action { display: flex; align-items: center; gap: 10px; min-width: 0; }
 .book-row-text { display: grid; gap: 4px; min-width: 0; overflow-wrap: anywhere; }
@@ -75,7 +86,8 @@ small { color: var(--ink-soft); }
 .book-source { overflow-wrap: anywhere; }
 .book-ratio small { display: inline-block; padding: 3px 7px; border-radius: 6px; background: var(--surface-soft); }
 .book-status { display: grid; justify-items: start; gap: 6px; }
-.mobile-status-label { display: none; }
+.book-duration { white-space: nowrap; font-variant-numeric: tabular-nums; }
+.mobile-meta-label { display: none; }
 .status-badge { padding: 3px 7px; border-radius: 6px; background: var(--surface-soft); }
 .status-badge.active { color: var(--primary); background: var(--primary-soft); }
 .status-badge.success { color: #17684f; background: #e8f5ee; }
@@ -89,7 +101,8 @@ small { color: var(--ink-soft); }
   .book-source { padding-left: 49px; }
   .book-status { grid-column: 1 / 3; grid-row: 2; padding-left: 49px; }
   .book-release { grid-column: 3; grid-row: 2; justify-self: end; }
-  .mobile-status-label { display: inline; }
+  .book-duration { grid-column: 1 / -1; padding-left: 49px; }
+  .mobile-meta-label { display: inline; }
 }
 @container (max-width: 360px) {
   .book-row { padding-inline: 10px; }

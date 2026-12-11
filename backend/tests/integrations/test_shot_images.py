@@ -1937,3 +1937,160 @@ def test_tunnel_checks_successful_bind_and_only_stops_owned_process(monkeypatch)
     assert launch[1].poll() is None
     manager.stop()
     assert launch[1].poll() == 1
+
+
+def test_reuse_shot_batch_and_single_video_generation(setup, monkeypatch, tmp_path):
+    api, engine = setup
+    video_wf = {
+        "1": {"class_type": "LoadImage", "inputs": {"image": "placeholder.png"}},
+        "2": {"class_type": "CLIPTextEncode", "inputs": {"text": "placeholder"}},
+        "3": {"class_type": "SaveVideo", "inputs": {"video": ["4", 0], "filename_prefix": "video"}},
+        "4": {"class_type": "ImageToVideo", "inputs": {"image": ["1", 0], "positive": ["2", 0]}},
+    }
+    image_wf = {
+        "1": {"class_type": "CLIPTextEncode", "inputs": {"text": "placeholder"}},
+        "2": {"class_type": "SaveImage", "inputs": {"images": ["3", 0]}},
+        "3": {"class_type": "ImageSampler", "inputs": {"positive": ["1", 0]}},
+    }
+    with Session(engine) as session:
+        first = session.get(BookShot, ("book", "s1"))
+        first.motion_prompt = "first camera move"
+        session.add(BookShot(
+            book_id="book", shot_id="s2", shot_order=2, start_ms=1000, end_ms=2000, duration_ms=1000,
+            visual_source="reuse_shot", reuse_shot_id="s1", visual_description="Reuse lighthouse",
+            image_prompt="", motion_prompt="slow tilt down",
+        ))
+        spec = shot_workflows.VideoWorkflow(workflow=json.dumps(video_wf), input_node="1",
+                                            positive_node="2", output_node="3")
+        image = shot_workflows.SavedImageWorkflow(
+            workflow=json.dumps(image_wf), remote_path="image.api.json", positive_node="1", output_node="2",
+        )
+        session.add(ShotImageConnection(port=8189, credential_id="reuse-token",
+                                        video_workflow_json=spec.model_dump_json(),
+                                        image_workflow_json=image.model_dump_json()))
+        session.commit()
+    monkeypatch.setattr(queue.credential_store, "load_secret", lambda _: TOKEN)
+    assert api.put("/api/shot-image-connections/default", json={"port": 8189}).status_code == 200
+
+    # 1. Single-shot image generation on reuse_shot without image_prompt is rejected cleanly.
+    res = api.post("/api/shot-books/book/shots/s2/image-jobs", json={"request_id": str(uuid4())})
+    assert res.status_code == 422
+    assert "复用 s1" in res.json()["error"]
+
+    # 2. Single-shot video on reuse_shot before source image exists returns 409.
+    res = api.post("/api/shot-books/book/shots/s2/image-jobs/video", json={"request_id": str(uuid4())})
+    assert res.status_code == 409
+    assert "s1" in res.json()["error"]
+
+    # 3. Partial batch containing only reuse_shot fails when source has no archived image yet.
+    res = api.post("/api/shot-books/book/media-batches", json={"request_id": str(uuid4()), "shot_ids": ["s2"]})
+    assert res.status_code == 422
+    assert "复用镜头 s2 依赖 s1" in res.json()["error"]
+
+    # 4. Full batch including s1 (generate_image) and s2 (reuse_shot, empty image_prompt) succeeds.
+    res = api.post("/api/shot-books/book/media-batches", json={"request_id": str(uuid4())})
+    assert res.status_code == 202, res.text
+    batch_id = res.json()["data"]["id"]
+    detail = api.get(f"/api/shot-books/book/media-batches/{batch_id}").json()["data"]
+    assert [item["shot_id"] for item in detail["items"]] == ["s1", "s2"]
+    assert detail["items"][1]["reuse_shot_id"] == "s1"
+    assert detail["items"][1]["image"]["status"] == "queued"
+
+    # Run image phase: only s1 should be dispatched for image generation.
+    dispatched = []
+    uploaded_sources = []
+
+    def fake_dispatch(session, job):
+        dispatched.append((job.shot_id, job.media_kind))
+        if job.media_kind == "video":
+            workflow = json.loads(job.workflow_json)
+            queue._upload_video_source(session, None, job, workflow)
+            uploaded_sources.append((job.shot_id, workflow["1"]["inputs"]["image"]))
+        job.status = "downloading"
+        job.started_at = queue.time.time()
+        session.commit()
+
+    def fake_download(session, job):
+        if job.media_kind == "image":
+            png_bytes = b"fake-png-bytes"
+            out_path = queue.image_path(job, "01.png")
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_bytes(png_bytes)
+            job.images_json = json.dumps([{"filename": "01.png", "sha256": hashlib.sha256(png_bytes).hexdigest(),
+                                           "width": 1280, "height": 720}])
+        else:
+            job.images_json = json.dumps([{"filename": "01.mp4", "width": 1280, "height": 720, "duration_ms": 1000}])
+        job.status = "succeeded"
+
+    monkeypatch.setattr(queue, "_dispatch", fake_dispatch)
+    monkeypatch.setattr(queue, "_download", fake_download)
+    monkeypatch.setattr(comfyui, "upload_reference", lambda http, filename, data: filename)
+
+    with Session(engine) as session:
+        assert queue.process_next(session) is True  # starts batch and dispatches s1 image
+        assert queue.process_archive(session) is True  # archives s1 image
+        assert queue.process_next(session) is False  # advances batch to videos
+        assert queue.process_next(session) is True  # dispatches s1 video
+
+    detail = api.get(f"/api/shot-books/book/media-batches/{batch_id}").json()["data"]
+    assert detail["status"] == "videos"
+    assert detail["items"][0]["image"]["status"] == "succeeded"
+    assert detail["items"][1]["image"]["status"] == "reused"
+
+    # Finish s1 video and s2 video.
+    with Session(engine) as session:
+        assert queue.process_archive(session) is True  # archives s1 video
+        assert queue.process_next(session) is True  # dispatches s2 video using s1's image
+        assert queue.process_archive(session) is True  # archives s2 video
+        assert queue.process_next(session) is False  # advances batch to merge_pending
+
+    assert dispatched == [("s1", "image"), ("s1", "video"), ("s2", "video")]
+    assert len(uploaded_sources) == 2
+    assert uploaded_sources[1][0] == "s2"
+
+    # Verify failed batch recovery also works when reuse_shot is present.
+    with Session(engine) as session:
+        batch = session.get(ShotMediaBatch, batch_id)
+        batch.status = "failed"
+        batch.error = "simulated"
+        items = json.loads(batch.items_json)
+        s2_video = session.get(ShotImageJob, items[1]["video_id"])
+        s2_video.status = "failed"
+        session.commit()
+    res = api.post(f"/api/shot-books/book/media-batches/{batch_id}/resume")
+    assert res.status_code == 200, res.text
+    assert res.json()["data"]["status"] == "videos"
+
+    # Mark batch succeeded so we can test single-shot video & reuse-only partial batch.
+    with Session(engine) as session:
+        batch = session.get(ShotMediaBatch, batch_id)
+        batch.status = "succeeded"
+        s2_video = session.get(ShotImageJob, json.loads(batch.items_json)[1]["video_id"])
+        s2_video.status = "succeeded"
+        session.commit()
+
+    # 5. Single-shot video on reuse_shot succeeds now that s1 has an archived image.
+    res = api.post("/api/shot-books/book/shots/s2/image-jobs/video", json={"request_id": str(uuid4())})
+    assert res.status_code == 202, res.text
+    s2_single_video = res.json()["data"]
+    assert s2_single_video["media_kind"] == "video"
+    assert s2_single_video["source_image_job_id"] is not None
+
+    with Session(engine) as session:
+        job = session.get(ShotImageJob, s2_single_video["id"])
+        job.status = "succeeded"
+        session.commit()
+
+    # 6. Partial batch containing only reuse_shot s2 now succeeds by reusing s1's archived image.
+    res = api.post("/api/shot-books/book/media-batches", json={"request_id": str(uuid4()), "shot_ids": ["s2"]})
+    assert res.status_code == 202, res.text
+    reuse_batch_id = res.json()["data"]["id"]
+    detail = api.get(f"/api/shot-books/book/media-batches/{reuse_batch_id}").json()["data"]
+    assert detail["items"][0]["reuse_shot_id"] == "s1"
+    assert detail["items"][0]["image"]["status"] == "reused"
+    with Session(engine) as session:
+        assert queue.process_next(session) is False  # starts batch and advances straight to videos
+        batch = session.get(ShotMediaBatch, reuse_batch_id)
+        assert batch.status == "videos"
+        assert queue.process_next(session) is True  # dispatches s2 video using s1's archived image
+

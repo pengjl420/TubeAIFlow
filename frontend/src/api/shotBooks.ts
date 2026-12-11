@@ -179,7 +179,7 @@ interface BatchStage { status: string; error: string; elapsed_ms: number | null 
 export interface MediaBatchDetails extends MediaBatch {
   image_elapsed_ms: number | null
   video_elapsed_ms: number | null
-  items: { shot_id: string; image: BatchStage | null; video: BatchStage | null }[]
+  items: { shot_id: string; reuse_shot_id?: string; image: BatchStage | null; video: BatchStage | null }[]
   has_recoverable_jobs: boolean
 }
 export const getBookProduction = async (book: string) =>

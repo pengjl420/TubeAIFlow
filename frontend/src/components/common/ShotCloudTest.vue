@@ -8,7 +8,7 @@ import {
 
 const props = defineProps<{
   bookId: string; shotId: string; disabled: boolean; references?: Reference[]; asset?: boolean; visible?: boolean
-  referenceGeneratable?: boolean; hasReferenceImage?: boolean
+  referenceGeneratable?: boolean; hasReferenceImage?: boolean; reuseShotId?: string
 }>()
 const emit = defineEmits<{ 'references-changed': []; 'open-reference': [id: string]; 'use-generated-reference': [jobId: string, filename: string] }>()
 const skipped = ref<string[]>([])
@@ -23,6 +23,7 @@ const usesTextReferences = computed(() => !!savedConnection.value?.image_workflo
 const imageBlock = computed(() => !savedConnection.value?.image_workflow_path)
 const videoConfigured = computed(() => !!savedConnection.value?.video_configured)
 const jobs = ref<ShotImageJob[]>([])
+const sourceJobs = ref<ShotImageJob[]>([])
 const error = ref('')
 const refreshError = ref('')
 const busy = ref(false)
@@ -33,8 +34,10 @@ const labels: Record<string, string> = {
   succeeded: '已归档', failed: '失败', waiting_remote: '等待恢复查询', waiting_download: '等待恢复下载',
   submission_unknown: '提交状态未知', closed: '已人工结束', batch_skipped: '批量已停止',
 }
+const isReuseShot = computed(() => !props.asset && !!props.reuseShotId)
+const imageShotId = computed(() => props.reuseShotId || props.shotId)
 const active = computed(() => jobs.value.some(job => !['succeeded', 'failed', 'closed', 'batch_skipped'].includes(job.status)))
-const currentImage = computed(() => jobs.value.find(job => job.status === 'succeeded' && job.images.length))
+const currentImage = computed(() => (isReuseShot.value ? sourceJobs.value : jobs.value).find(job => job.status === 'succeeded' && job.images.length))
 const currentVideo = computed(() => jobs.value.find(job => job.status === 'succeeded' && job.videos.length))
 const mediaKind = ref<'image' | 'video'>()
 const currentKind = computed(() => mediaKind.value ?? (currentVideo.value && !currentImage.value ? 'video' : 'image'))
@@ -74,9 +77,13 @@ watch(() => props.visible, visible => { if (visible) void refreshConfig() })
 async function refreshJobs() {
   const current = ++refreshSequence
   try {
-    const result = await listShotImageJobs(props.bookId, props.shotId, !!props.asset)
+    const [result, reused] = await Promise.all([
+      listShotImageJobs(props.bookId, props.shotId, !!props.asset),
+      isReuseShot.value && props.reuseShotId ? listShotImageJobs(props.bookId, props.reuseShotId, false) : Promise.resolve([]),
+    ])
     if (disposed || current !== refreshSequence) return
     jobs.value = result
+    sourceJobs.value = reused
     const version = JSON.stringify(result.filter(job => job.media_kind === 'image').map(job =>
       [job.id, job.references.map(item => item.sha256),
       props.asset && job.status === 'succeeded']))
@@ -116,7 +123,7 @@ function openPreview(kind: 'image' | 'video', url: string) {
 }
 
 async function submit(mode: 'sequence' | 'image' | 'video') {
-  if ((props.asset && (!props.referenceGeneratable || mode !== 'image')) || !canSubmit.value || (mode !== 'video' && (used.value.length > 5 || imageBlock.value)) ||
+  if ((props.asset && (!props.referenceGeneratable || mode !== 'image')) || (isReuseShot.value && mode !== 'video') || !canSubmit.value || (mode !== 'video' && (used.value.length > 5 || imageBlock.value)) ||
     (mode !== 'image' && !videoConfigured.value) || (mode === 'video' && !currentImage.value)) return
   busy.value = true
   error.value = ''
@@ -172,16 +179,16 @@ async function update(job: ShotImageJob, action: 'resume' | 'resolve-unknown') {
       </div>
       <div v-if="currentKind === 'image' ? !currentImage : !currentVideo" class="media-empty">
         <ClapperboardIcon :size="29" />
-        {{ !ready && !refreshError ? '正在读取生成结果…' : active ? '生成任务处理中，请查看任务记录' : currentKind === 'image' ? '暂无归档图片' : '暂无归档视频' }}
+        {{ !ready && !refreshError ? '正在读取生成结果…' : active ? '生成任务处理中，请查看任务记录' : currentKind === 'image' ? (isReuseShot ? `请先生成复用镜头 ${reuseShotId} 的图片` : '暂无归档图片') : '暂无归档视频' }}
       </div>
       <div v-if="currentKind === 'image' && currentImage && previewImage" class="media-card">
         <button type="button" class="media-thumbnail" aria-label="放大预览图片" title="放大预览图片"
-          @click="openPreview('image', shotImageUrl(bookId, shotId, currentImage.id, previewImage.filename, false))">
-          <img :src="shotImageUrl(bookId, shotId, currentImage.id, previewImage.filename, false)" alt="" loading="lazy">
+          @click="openPreview('image', shotImageUrl(bookId, imageShotId, currentImage.id, previewImage.filename, false))">
+          <img :src="shotImageUrl(bookId, imageShotId, currentImage.id, previewImage.filename, false)" alt="" loading="lazy">
           <Maximize2 class="preview-icon" :size="16" aria-hidden="true" />
         </button>
         <div class="media-caption">
-          <small>{{ previewImage.width }} × {{ previewImage.height }}</small>
+          <small><template v-if="isReuseShot">复用自 {{ reuseShotId }} · </template>{{ previewImage.width }} × {{ previewImage.height }}</small>
           <select v-if="currentImage.images.length > 1" v-model.number="imageOutput" aria-label="切换归档图片">
             <option v-for="(image, index) in currentImage.images" :key="image.filename" :value="index">图片 {{ index + 1 }}</option>
           </select>
@@ -221,21 +228,31 @@ async function update(job: ShotImageJob, action: 'resume' | 'resolve-unknown') {
     </template>
     <form v-if="!asset" @submit.prevent="submitImageForm">
       <div class="actions">
-        <button type="submit" value="image" class="shot-primary" :disabled="!canSubmit || !!imageBlock || used.length > 5">
-          {{ currentImage ? '重新生成图片' : '生成图片' }}
-        </button>
-        <details class="generation-options">
-          <summary>其他生成方式 <ChevronDown :size="14" /></summary>
-          <div class="generation-menu">
-            <button type="submit" value="sequence" :disabled="!canSubmit || !!imageBlock || used.length > 5 || !videoConfigured">
-              生成图片和视频
-            </button>
-            <button type="button" :disabled="!canSubmit || !currentImage || !videoConfigured" @click="submit('video')">
-              {{ currentVideo ? '重新生成视频' : '生成视频' }}
-            </button>
-          </div>
-        </details>
+        <template v-if="isReuseShot">
+          <button type="button" class="shot-primary" :disabled="!canSubmit || !currentImage || !videoConfigured" @click="submit('video')">
+            {{ currentVideo ? '重新生成视频' : '生成视频' }}
+          </button>
+        </template>
+        <template v-else>
+          <button type="submit" value="image" class="shot-primary" :disabled="!canSubmit || !!imageBlock || used.length > 5">
+            {{ currentImage ? '重新生成图片' : '生成图片' }}
+          </button>
+          <details class="generation-options">
+            <summary>其他生成方式 <ChevronDown :size="14" /></summary>
+            <div class="generation-menu">
+              <button type="submit" value="sequence" :disabled="!canSubmit || !!imageBlock || used.length > 5 || !videoConfigured">
+                生成图片和视频
+              </button>
+              <button type="button" :disabled="!canSubmit || !currentImage || !videoConfigured" @click="submit('video')">
+                {{ currentVideo ? '重新生成视频' : '生成视频' }}
+              </button>
+            </div>
+          </details>
+        </template>
       </div>
+      <p v-if="isReuseShot && !currentImage && ready" class="generation-status">
+        此镜头复用 {{ reuseShotId }} 的成品图片，请先完成 {{ reuseShotId }} 的图片生成后再生成视频。
+      </p>
       <p v-if="missing.length" role="status">先用所选图片工作流生成参考图，归档后再用同一工作流生成镜头图片：{{ missing.map(item => item.display_name + ' · ' + item.variant_key).join('、') }}</p>
       <p v-if="usesTextReferences && used.length <= 5" class="generation-status">
         未绑定图片输入节点的参考资产，将通过文字描述加入镜头提示词。
@@ -257,8 +274,8 @@ async function update(job: ShotImageJob, action: 'resume' | 'resolve-unknown') {
       <p v-else-if="active" class="generation-status">有任务尚未结束，请查看下方记录。</p>
       <p v-else-if="configLoading" role="status">正在读取云端生成配置…</p>
       <p v-else-if="configError" role="alert">{{ configError }} <button type="button" @click="refreshConfig">重试</button></p>
-      <p v-else-if="!savedConnection || imageBlock || !videoConfigured" class="generation-status">
-        {{ !savedConnection ? '请选择默认连接。' : imageBlock ? '生成图片前请保存图片工作流。' : '生成视频前请保存图生视频工作流。' }}
+      <p v-else-if="!savedConnection || (!isReuseShot && imageBlock) || !videoConfigured" class="generation-status">
+        {{ !savedConnection ? '请选择默认连接。' : (!isReuseShot && imageBlock) ? '生成图片前请保存图片工作流。' : '生成视频前请保存图生视频工作流。' }}
         <RouterLink to="/settings/cloud-gpu#comfyui">前往 ComfyUI 生成配置</RouterLink>
       </p>
     </form>

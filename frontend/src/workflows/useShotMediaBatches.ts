@@ -6,7 +6,7 @@ import {
 
 const batchLabels: Record<string, string> = {
   images: '生成图片', videos: '生成视频', merge_pending: '等待合并', merging: '正在合并',
-  succeeded: '已完成', failed: '失败', merge_failed: '合并失败', batch_skipped: '已停止', cancelled: '已终止',
+  succeeded: '已完成', reused: '已复用', failed: '失败', merge_failed: '合并失败', batch_skipped: '已停止', cancelled: '已终止',
   queued: '排队中', pending: '排队中', waiting_references: '准备参考图', submitting: '提交中', remote: '云端生成中',
   downloading: '归档中', waiting_remote: '等待恢复查询', waiting_download: '等待恢复下载',
   submission_unknown: '提交状态未知', closed: '已人工结束',
@@ -71,7 +71,7 @@ export function useShotMediaBatches({ book, batchMode, dirty, assetBusy, deletin
     queuedBatches.value[0] || batchHistory.value[0])
   const batchCount = computed(() => batchScope.value === 'all' ? book.value?.shots.length || 0 : batchShots.value.length)
   const batchCompleted = computed(() => (batchDetails.value?.items || []).reduce((counts, item) => ({
-    images: counts.images + Number(item.image?.status === 'succeeded'),
+    images: counts.images + Number(item.image?.status === 'succeeded' || item.image?.status === 'reused'),
     videos: counts.videos + Number(item.video?.status === 'succeeded'),
   }), { images: 0, videos: 0 }))
   const bookId = computed(() => book.value?.book.id)

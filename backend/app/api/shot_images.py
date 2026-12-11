@@ -89,6 +89,13 @@ def enqueue_asset(book_id: str, asset_id: str, payload: ImageRequest, session: S
     return enqueue(book_id, "assets", asset_id, payload, session)
 
 
+def latest_shot_image_job(session: Session, book_id: str, shot_id: str) -> ShotImageJob | None:
+    return session.exec(select(ShotImageJob).where(
+        ShotImageJob.book_id == book_id, ShotImageJob.shot_id == shot_id,
+        ShotImageJob.status == "succeeded", ShotImageJob.media_kind == "image",
+    ).order_by(ShotImageJob.created_at.desc(), ShotImageJob.id)).first()
+
+
 @router.post(JOBS + "/video", status_code=202)
 def enqueue_video(book_id: str, shot_id: str, payload: VideoRequest, session: Session = Depends(get_session)):
     shot = session.get(BookShot, (book_id, shot_id))
@@ -108,13 +115,19 @@ def enqueue_video(book_id: str, shot_id: str, payload: VideoRequest, session: Se
     try:
         session.add(job)
         session.flush()
-        source = session.exec(select(ShotImageJob).where(
-            ShotImageJob.book_id == book_id, ShotImageJob.shot_id == shot_id,
-            ShotImageJob.status == "succeeded", ShotImageJob.media_kind == "image",
-        ).order_by(ShotImageJob.created_at.desc(), ShotImageJob.id)).first()
-        if source is None:
-            session.rollback()
-            raise HTTPException(409, "请先完成镜头图片生成。")
+        if shot.visual_source == "reuse_shot":
+            if not shot.reuse_shot_id:
+                session.rollback()
+                raise HTTPException(422, "复用镜头未指定源镜头。")
+            source = latest_shot_image_job(session, book_id, shot.reuse_shot_id)
+            if source is None:
+                session.rollback()
+                raise HTTPException(409, f"请先完成复用镜头 {shot.reuse_shot_id} 的图片生成。")
+        else:
+            source = latest_shot_image_job(session, book_id, shot_id)
+            if source is None:
+                session.rollback()
+                raise HTTPException(409, "请先完成镜头图片生成。")
         shot_image_queue.bind_video_source(job, source)
         session.commit()
     except IntegrityError as exc:
@@ -229,6 +242,8 @@ def enqueue(book_id: str, scope: Scope, subject_id: str, payload: ImageRequest, 
     missing = []
     enable_images = []
     if isinstance(subject, BookShot):
+        if subject.visual_source == "reuse_shot" and not subject.image_prompt.strip():
+            raise HTTPException(422, f"此镜头复用 {subject.reuse_shot_id} 的图片，无需单独生成图片，可直接生成视频。")
         if not subject.image_prompt.strip():
             raise HTTPException(422, "请先保存镜头的图片生成提示词。")
         fields = subject

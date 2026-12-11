@@ -28,7 +28,7 @@ from app.services import shot_image_queue, shot_media_delivery
 
 from app.api.shot_books import shot_book_release_dates
 from app.api.shot_connections import generation_connection
-from app.api.shot_images import enqueue
+from app.api.shot_images import _new_video_job, enqueue, latest_shot_image_job
 from app.services.shot_output_paths import book_archive_name
 from app.services.shot_workflows import ImageRequest
 from app.shared.time import utc_now_iso
@@ -131,7 +131,11 @@ def create_media_batch(book_id: str, payload: MediaBatchRequest, session: Sessio
     shots = [shot for shot in all_shots if not wanted or shot.shot_id in wanted]
     if not shots or (wanted and len(wanted) != len(shots)):
         raise HTTPException(422, "批量范围内没有可用镜头，或包含不存在的镜头。")
-    missing = [shot.shot_id for shot in shots if not shot.image_prompt.strip() or not shot.motion_prompt.strip()]
+    missing = [
+        shot.shot_id for shot in shots
+        if not shot.motion_prompt.strip()
+        or (shot.visual_source != "reuse_shot" and not shot.image_prompt.strip())
+    ]
     if missing:
         raise HTTPException(422, "请先补齐图片和视频提示词：" + "、".join(missing[:10])
                             + (f" 等 {len(missing)} 镜" if len(missing) > 10 else ""))
@@ -154,7 +158,37 @@ def create_media_batch(book_id: str, payload: MediaBatchRequest, session: Sessio
     try:
         session.add(batch)
         session.flush()
+        batch_image_ids: dict[str, str] = {}
+        used_job_ids: set[str] = set()
         for shot, item in zip(shots, items, strict=True):
+            if shot.visual_source == "reuse_shot":
+                if not shot.reuse_shot_id:
+                    raise HTTPException(422, f"{shot.shot_id} · 复用镜头未指定源镜头。")
+                source_image_id = batch_image_ids.get(shot.reuse_shot_id)
+                if source_image_id is None:
+                    existing_source = latest_shot_image_job(session, book_id, shot.reuse_shot_id)
+                    if existing_source is None:
+                        raise HTTPException(
+                            422,
+                            f"复用镜头 {shot.shot_id} 依赖 {shot.reuse_shot_id} 的图片，"
+                            f"请先生成 {shot.reuse_shot_id} 的图片或将其一并加入本批次。",
+                        )
+                    source_image_id = existing_source.id
+                try:
+                    video_job = _new_video_job(session, connection, book, shot, str(uuid4()), batch.workspace)
+                    while video_job.id in used_job_ids:
+                        video_job = _new_video_job(session, connection, book, shot, str(uuid4()), batch.workspace)
+                except (ValueError, RecursionError) as exc:
+                    raise HTTPException(422, f"{shot.shot_id} · {exc}") from exc
+                used_job_ids.add(video_job.id)
+                item.update(
+                    image_id=None,
+                    reuse_shot_id=shot.reuse_shot_id,
+                    source_image_id=source_image_id,
+                    video_id=video_job.id,
+                    video_job_json=video_job.model_dump_json(),
+                )
+                continue
             image_payload = payload.model_copy(update={
                 "port": connection.port, "generate_video": True, "request_id": uuid4(),
             })
@@ -163,7 +197,11 @@ def create_media_batch(book_id: str, payload: MediaBatchRequest, session: Sessio
             except HTTPException as exc:
                 raise HTTPException(exc.status_code, f"{shot.shot_id} · {exc.detail}") from exc
             image = session.get(ShotImageJob, image_id)
-            item.update(image_id=image_id, video_id=json.loads(image.video_json)["id"])
+            video_id = json.loads(image.video_json)["id"]
+            batch_image_ids[shot.shot_id] = image_id
+            used_job_ids.add(image_id)
+            used_job_ids.add(video_id)
+            item.update(image_id=image_id, video_id=video_id)
         batch.items_json = json.dumps(items, ensure_ascii=False)
         if payload.use_linked_narration:
             if wanted:
@@ -262,15 +300,41 @@ def get_media_batch(book_id: str, batch_id: str, session: Session = Depends(get_
     for job in jobs.values():
         if job.remote_elapsed_ms is not None:
             durations[job.media_kind] = durations.get(job.media_kind, 0) + job.remote_elapsed_ms
+    raw_items = json.loads(batch.items_json)
+    external_source_ids = {
+        item["source_image_id"]
+        for item in raw_items
+        if item.get("image_id") is None and item.get("source_image_id") and item["source_image_id"] not in jobs
+    }
+    external_sources = {
+        row.id: row for row in session.exec(select(
+            ShotImageJob.id, ShotImageJob.status, ShotImageJob.error, ShotImageJob.media_kind, ShotImageJob.remote_elapsed_ms,
+        ).where(ShotImageJob.id.in_(external_source_ids)))
+    } if external_source_ids else {}
     items = []
-    for item in json.loads(batch.items_json):
-        shot = {"shot_id": item["shot_id"]}
-        for kind in ("image", "video"):
-            job = jobs.get(item[f"{kind}_id"])
-            shot[kind] = None if job is None else {
+    for item in raw_items:
+        shot: dict = {"shot_id": item["shot_id"]}
+        if item.get("image_id") is None:
+            shot["reuse_shot_id"] = item.get("reuse_shot_id") or ""
+            source_id = item.get("source_image_id")
+            source_job = jobs.get(source_id) or external_sources.get(source_id)
+            if source_job is None:
+                shot["image"] = None
+            elif source_job.status == "succeeded":
+                shot["image"] = {"status": "reused", "error": "", "elapsed_ms": None}
+            else:
+                shot["image"] = {"status": source_job.status, "error": source_job.error, "elapsed_ms": None}
+        else:
+            job = jobs.get(item["image_id"])
+            shot["image"] = None if job is None else {
                 "status": job.status, "error": job.error,
                 "elapsed_ms": job.remote_elapsed_ms,
             }
+        video_job = jobs.get(item["video_id"])
+        shot["video"] = None if video_job is None else {
+            "status": video_job.status, "error": video_job.error,
+            "elapsed_ms": video_job.remote_elapsed_ms,
+        }
         items.append(shot)
     return {"success": True, "data": {
         **_batch_summary(batch, _batch_position(session, batch)), "items": items,
@@ -346,8 +410,22 @@ def _restore_failed_batch(session: Session, batch: ShotMediaBatch) -> None:
     jobs = {job.id: job for job in session.exec(select(ShotImageJob).where(ShotImageJob.batch_id == batch.id))}
     items = json.loads(batch.items_json)
     videos_exist = any(job.media_kind == "video" for job in jobs.values())
-    required_keys = ("image_id", "video_id") if videos_exist else ("image_id",)
-    if not items or any(item.get(key) not in jobs for item in items for key in required_keys):
+    missing_jobs = not items
+    for item in items:
+        if item.get("image_id") is not None:
+            if item["image_id"] not in jobs:
+                missing_jobs = True
+                break
+        else:
+            source_id = item.get("source_image_id")
+            source = jobs.get(source_id) or (session.get(ShotImageJob, source_id) if source_id else None)
+            if source is None or source.media_kind != "image" or not item.get("video_job_json"):
+                missing_jobs = True
+                break
+        if videos_exist and item.get("video_id") not in jobs:
+            missing_jobs = True
+            break
+    if missing_jobs:
         raise HTTPException(409, "原批次的镜头任务已缺失，无法继续。")
     if session.exec(select(ShotMediaBatch.id).where(
         ((ShotMediaBatch.port == batch.port) & ShotMediaBatch.status.in_(BATCH_GPU_STATUSES))

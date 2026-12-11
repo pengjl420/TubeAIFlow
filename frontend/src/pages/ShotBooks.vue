@@ -1097,8 +1097,8 @@ async function remove(shotId?: string) {
                       <span v-else>{{ item.shot_id }}（已删除）</span>
                     </td>
                     <template v-for="(stage, index) in [item.image, item.video]" :key="index">
-                      <td><span class="badge" :class="{ 'status-success': stage?.status === 'succeeded', 'status-warning': stage?.error }">
-                        {{ stage ? batchLabels[stage.status] || stage.status : '未开始' }}
+                      <td><span class="badge" :class="{ 'status-success': stage?.status === 'succeeded' || stage?.status === 'reused', 'status-warning': stage?.error }">
+                        {{ index === 0 && item.reuse_shot_id && stage?.status === 'reused' ? `复用 ${item.reuse_shot_id}` : stage ? batchLabels[stage.status] || stage.status : '未开始' }}
                       </span><small v-if="stage?.error">{{ stage.error }}</small></td>
                       <td>{{ batchTime(stage?.elapsed_ms ?? null) }}</td>
                     </template>
@@ -1301,6 +1301,7 @@ async function remove(shotId?: string) {
             </div>
 
             <ShotCloudTest :key="`${book.book.id}/${selected}`" :book-id="book.book.id" :shot-id="selected"
+              :reuse-shot-id="detail.shot.visual_source === 'reuse_shot' ? detail.shot.reuse_shot_id : ''"
               :disabled="dirty || saving || loading || assetBusy || batchBusy || deleting" :references="detail.references" :visible="view === 'shots'"
               @references-changed="refreshReferences" @open-reference="showAsset" />
           </div>

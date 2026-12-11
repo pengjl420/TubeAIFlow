@@ -23,6 +23,7 @@ from app.infrastructure.file_storage import ensure_inside_workspace
 from app.infrastructure.output_names import safe_file_stem
 from app.infrastructure.ffmpeg import probe_media
 from app.integrations import comfy_ltx23, comfyui, ssh_tunnel
+from app.models.shot_book import BookShot
 from app.models.shot_image import (
     ACTIVE_ASSET_STATUSES, BATCH_GPU_STATUSES, BATCH_RUNNING_STATUSES, ShotImageConnection, ShotImageJob,
     ShotMediaBatch,
@@ -168,8 +169,12 @@ def bind_video_source(job: ShotImageJob, source: ShotImageJob) -> None:
 def _upload_video_source(session: Session, http: httpx.Client, job: ShotImageJob, workflow: dict) -> None:
     spec = json.loads(job.video_json)
     source = session.get(ShotImageJob, spec["source_image_job_id"])
+    shot = session.get(BookShot, (job.book_id, job.shot_id)) if job.shot_id else None
+    allowed_shots = {job.shot_id}
+    if shot is not None and shot.visual_source == "reuse_shot" and shot.reuse_shot_id:
+        allowed_shots.add(shot.reuse_shot_id)
     if (source is None or source.status != "succeeded" or source.media_kind != "image"
-            or (source.book_id, source.shot_id) != (job.book_id, job.shot_id)):
+            or source.book_id != job.book_id or source.shot_id not in allowed_shots):
         raise comfyui.ComfyError("视频的源图片不可用，请重新生成镜头图片。")
     image = json.loads(source.images_json)[0]
     path = image_path(source, image["filename"])
@@ -624,17 +629,36 @@ def _advance_batches(session: Session) -> tuple[set[int], set[str]]:
                     runnable_ids.add(pending.id)
                 continue
         current_jobs = {row.id: row for row in jobs}
-        unfinished = [item for item in items if item[key] not in current_jobs
+        stage_items = [item for item in items if item.get(key) is not None] if batch.status == "images" else items
+        unfinished = [item for item in stage_items if item[key] not in current_jobs
                       or current_jobs[item[key]].status != "succeeded"]
         if not unfinished:
             batch.error = ""
             if batch.status == "images":
+                videos: list[ShotImageJob] = []
+                failed_source = None
                 for item in items:
-                    image = session.get(ShotImageJob, item["image_id"])
-                    video = ShotImageJob.model_validate_json(image.video_json)
+                    image_id = item.get("image_id")
+                    if image_id is not None:
+                        image = session.get(ShotImageJob, image_id)
+                        video = ShotImageJob.model_validate_json(image.video_json)
+                    else:
+                        source_id = item.get("source_image_id")
+                        image = session.get(ShotImageJob, source_id) if source_id else None
+                        if image is None or image.status != "succeeded" or image.media_kind != "image":
+                            failed_source = item
+                            break
+                        video = ShotImageJob.model_validate_json(item["video_job_json"])
                     video.batch_id = batch.id
                     video.created_at = utc_now_iso()
                     bind_video_source(video, image)
+                    videos.append(video)
+                if failed_source is not None:
+                    reuse_id = failed_source.get("reuse_shot_id") or ""
+                    _fail_batch(session, batch, f"{failed_source['shot_id']} · 图片复用",
+                                f"复用镜头 {reuse_id} 的源图片不可用。")
+                    continue
+                for video in videos:
                     session.add(video)
                 batch.status = "videos"
             else:

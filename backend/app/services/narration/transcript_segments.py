@@ -1,3 +1,5 @@
+from app.services.narration.english_segments import split_english
+
 import heapq
 import re
 
@@ -53,12 +55,12 @@ def _cut_points(text: str) -> tuple[list[int], list[int]]:
     return offsets, priorities
 
 
-def plan_transcript(text: str) -> tuple[list[str], bool]:
+def plan_transcript(text: str, english_mode: str = "auto") -> tuple[list[str], bool]:
     lines = split_transcript_lines(text)
     if not lines:
         raise ValueError("请粘贴或输入逐字稿")
     if not _HAN.search(text):
-        return lines, False
+        return (split_english(text) if english_mode == "auto" and re.search(r"[A-Za-z]", text) else lines), False
 
     content = "\n".join(lines)
     offsets, priorities = _cut_points(content)

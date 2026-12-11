@@ -3,6 +3,7 @@ import json
 import logging
 import math
 import os
+import shutil
 import subprocess
 import sys
 from datetime import datetime, timezone
@@ -17,6 +18,7 @@ from app.infrastructure import gpu_resource, process_runner as task_control
 from app.infrastructure.file_storage import ensure_inside_workspace
 from app.infrastructure.ffmpeg import probe_duration, run_ffmpeg
 from app.infrastructure.logging_config import current_task_id, format_task_log, task_log_context
+from app.services.narration.english_segments import split_english, word_count
 from app.services.narration import voice_profile_service
 from app.services.narration.output_paths import voice_output_directory
 from app.services.narration.tts_checkpoint import TTSCheckpoint, batch_wav_path, read_json
@@ -36,6 +38,7 @@ def generate_segmented_audio(
     output_filename: str,
     *,
     enforce_segment_limits: bool = False,
+    fit_english: bool = False,
 ) -> dict:
     """Generate one WAV per planned transcript segment, then merge them in order."""
     with task_log_context(task_id):
@@ -119,7 +122,58 @@ def generate_segmented_audio(
                 segment_results[-1]["duration"],
             )
 
+        if fit_english:
+            fitted = []
+            for item in segment_results:
+                fitted.extend(_fit_english_output(item, engine, voice, reference_audio_path, logs_dir, 0))
+            if len(fitted) != len(segment_results):
+                final_dir = output_dir / "aligned-segments"
+                final_dir.mkdir(exist_ok=True)
+                for index, item in enumerate(fitted, 1):
+                    path = final_dir / f"{output_stem}_{index:04d}.wav"
+                    with atomic_wav(path) as temporary:
+                        try:
+                            os.link(item["output_path"], temporary)
+                        except OSError:
+                            shutil.copyfile(item["output_path"], temporary)
+                    item.update(index=index, filename=path.name, output_path=str(path))
+            segment_results = fitted
         return merge_segment_outputs(output_dir, output_filename, segment_results, voice.task_id)
+
+
+def _fit_english_output(item, engine, voice, reference, parent, depth, lineage=""):
+    if item["duration"] <= MAX_WAV_SECONDS:
+        return [item]
+    count = word_count(item["text"])
+    if depth >= 3 or count < 2:
+        raise RuntimeError(f"分段 {item['filename']} 重切后仍超过 300 秒，请调整逐字稿或语速")
+    maximum = max(1, int(count * 240 / item["duration"]))
+    texts = split_english(item["text"], maximum)
+    # Each replacement batch can resume independently of unchanged original WAVs.
+    lineage = f"{lineage}-{item['index']}"
+    folder = parent / f"split{lineage}"
+    (folder / "logs").mkdir(parents=True, exist_ok=True)
+    (folder / "segments").mkdir(exist_ok=True)
+    children = [TTSSegment(f"part_{i:04d}", text) for i, text in enumerate(texts, 1)]
+    checkpoint = TTSCheckpoint(folder, _generation_signature(get_settings(), voice, reference, children),
+                               {c.segment_id: c.text for c in children})
+    checkpoint.validate_entries()
+    checkpoint.collect(probe_duration)
+    pending = [c for c in children if c.segment_id not in checkpoint.segments]
+    if pending:
+        batch = checkpoint.new_batch(active=True)
+        _run_tts_batch(engine, voice, reference, pending, batch, batch)
+        checkpoint.collect(probe_duration)
+    if any(c.segment_id not in checkpoint.segments for c in children):
+        raise RuntimeError(f"分段 {item['filename']} 重切后缺少有效音频")
+    checkpoint.publish_segments()
+    outputs = []
+    for index, child in enumerate(children, 1):
+        path = checkpoint.audio_path(child.segment_id)
+        duration = checkpoint.segments[child.segment_id]["duration"]
+        result = dict(index=index, text=child.text, filename=path.name, output_path=str(path), duration=duration)
+        outputs.extend(_fit_english_output(result, engine, voice, reference, parent, depth + 1, lineage))
+    return outputs
 
 
 def merge_segment_outputs(output_dir: Path, output_filename: str, segment_results: list[dict], runtime_id: str) -> dict:

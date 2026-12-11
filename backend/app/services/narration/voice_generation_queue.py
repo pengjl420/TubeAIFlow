@@ -1,3 +1,4 @@
+import re
 import logging
 import json
 import os
@@ -314,6 +315,9 @@ def generate_task_subtitles(
                     if segments else enumerate(split_transcript_lines(task.text), start=1)
                 )
             ]
+            for i, segment in enumerate(segments):
+                if segment.audio_path and Path(segment.audio_path).parent.name == "aligned-segments":
+                    sources[i] = (Path(segment.audio_path), segment.text)
             if not sources or any(not path.is_file() for path, _ in sources):
                 # Older jobs can have only a merged WAV. The same per-input limit applies.
                 if forced_subtitles.audio_duration(audio_path) > forced_subtitles.MAX_AUDIO_SECONDS:
@@ -457,12 +461,17 @@ def process_next_task() -> bool:
                     if task.status != "running":
                         return True
                     options = {"enforce_segment_limits": True} if plan and plan.enforce_segment_limits else {}
+                    fit_english = bool(plan and not plan.enforce_segment_limits and re.search(r"[A-Za-z]", plan.original_transcript))
+                    if fit_english:
+                        options["fit_english"] = True
                     result = tts_service.generate_segmented_audio(
                         task.id, profile, texts, task.output_filename, **options
                     )
                 if plan:
                     outputs = {item["index"]: item for item in result["segments"]}
-                    if outputs.keys() != {segment.position for segment in segments}:
+                    if outputs.keys() != set(range(1, len(outputs) + 1)) or (
+                        len(outputs) < len(segments) or (not fit_english and len(outputs) != len(segments))
+                    ):
                         raise RuntimeError("配音输出与逐字稿分段不一致")
             except Exception as exc:
                 if not isinstance(exc, task_control.TaskCancelledError):
@@ -484,9 +493,14 @@ def process_next_task() -> bool:
                     current = session.get(VoiceGenerationTask, task_id, populate_existing=True)
                     if current and current.status == "running":
                         finished = utc_now_iso()
+                        if plan and fit_english:
+                            for position in range(len(segments) + 1, len(outputs) + 1):
+                                row = VideoTranscriptSegment(plan_id=plan.id, position=position, text=outputs[position]["text"])
+                                session.add(row)
+                                segments.append(row)
                         for segment in segments:
                             output = outputs[segment.position]
-                            if plan.enforce_segment_limits:
+                            if plan.enforce_segment_limits or fit_english:
                                 segment.text = output["text"]
                             segment.audio_path = output["output_path"]
                             segment.audio_duration = output["duration"]

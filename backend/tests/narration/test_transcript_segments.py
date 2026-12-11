@@ -30,7 +30,7 @@ def test_planner_prefers_newlines_then_sentence_ends_and_counts_non_whitespace()
     text = "  " + left + " \r\n\r\n" + right + " "
     assert transcript_segments.plan_transcript(text)[0] == [left + "\n", right]
     assert transcript_segments.character_count("中 A\u30001。") == 4
-    assert transcript_segments.plan_transcript(" First.\r\n\r\n Second! ") == (["First.", "Second!"], False)
+    assert transcript_segments.plan_transcript(" First.\r\n\r\n Second! ") == (["First.\n\nSecond!"], False)
 
 
 @pytest.mark.parametrize("retry_duration", [300.0, 301.0])
@@ -79,3 +79,55 @@ def test_wav_limit_can_shift_a_boundary_before_merging(tmp_path, monkeypatch, re
         assert len(attempts) == 2
     assert "".join(attempts[1]) == "".join(texts)
     assert all(600 <= transcript_segments.character_count(item) <= 1100 for item in attempts[1])
+
+
+@pytest.mark.parametrize("count", [349, 350, 500, 501, 1101])
+def test_english_word_limits(count):
+    text = " ".join(["example"] * count)
+    parts, _ = transcript_segments.plan_transcript(text)
+    assert " ".join(parts) == text
+    assert max(len(p.split()) for p in parts) <= 500
+    assert len(parts) == (count + 499) // 500
+
+
+def test_english_paragraph_lookahead_and_manual_mode():
+    paragraphs = [" ".join(["word"] * size) for size in (350, 140, 140, 100)]
+    text = "\n\n".join(paragraphs)
+    parts, _ = transcript_segments.plan_transcript(text)
+    assert parts == [paragraphs[0], "\n\n".join(paragraphs[1:])]
+    assert transcript_segments.plan_transcript(text, "lines")[0] == paragraphs
+
+
+def test_english_wav_retry(tmp_path_factory, monkeypatch):
+    tmp_path = tmp_path_factory.mktemp("en")
+    reference = tmp_path / "reference.wav"
+    reference.touch()
+    monkeypatch.setattr(tts_service, "get_settings", lambda: SimpleNamespace(workspace_dir=tmp_path))
+    monkeypatch.setattr(tts_service, "_validate_configuration", lambda voice, parts: ("qwen3_tts", reference))
+    monkeypatch.setattr(tts_checkpoint, "complete_wav", lambda path: True)
+    monkeypatch.setattr(tts_service, "probe_duration", lambda path: float(path.read_text()))
+    monkeypatch.setattr(tts_service, "run_ffmpeg", lambda args: Path(args[-1]).write_text("700"))
+    calls = []
+    long = " ".join(["example"] * 450)
+    texts = [long, "Keep this recording."]
+    def synthesize(engine, voice, reference, parts, folder, logs):
+        calls.append([p.text for p in parts])
+        _, results, _ = tts_service._prepare_batch_files(parts, folder, logs)
+        rows = []
+        for part in parts:
+            path = tts_service.batch_wav_path(folder, part.segment_id)
+            path.write_text("400" if part.text == long else "150")
+            rows.append(dict(segment_id=part.segment_id, success=True, sha256=tts_service.sha256_file(path)))
+        tts_service.write_json(results, rows)
+
+    monkeypatch.setattr(tts_service, "_run_tts_batch", synthesize)
+    voice = VoiceProfile(id="voice", name="Narrator", reference_audio_path=str(reference))
+    for _ in range(2):
+        result = tts_service.generate_segmented_audio("task", voice, texts, "test.wav", fit_english=True)
+        outputs = result["segments"]
+        assert [row["index"] for row in outputs] == [1, 2, 3]
+        assert " ".join(row["text"] for row in outputs) == " ".join(texts)
+        assert all(float(Path(row["output_path"]).read_text()) <= 300 for row in outputs)
+    assert len(calls) == 2
+    assert calls[0] == texts
+    assert " ".join(calls[1]) == long

@@ -13,6 +13,7 @@ export interface VideoPlanSummary {
 
 export interface VideoPlanInput {
   title: string
+  english_mode?: "auto" | "lines"
   original_transcript: string
   voice_profile_id: string
   output_filename: string
@@ -23,12 +24,12 @@ export interface VideoPlanInput {
 
 export interface TranscriptPreview {
   enforce_segment_limits: boolean
-  segments: { text: string, character_count: number }[]
+  segments: { text: string, character_count: number, word_count?: number | null }[]
 }
 
-export async function previewTranscript(transcript: string, signal: AbortSignal) {
+export async function previewTranscript(transcript: string, signal: AbortSignal, englishMode: 'auto' | 'lines') {
   return unwrap<TranscriptPreview>(await apiClient.post(
-    `${plansPath}/preview`, { original_transcript: transcript }, { signal },
+    `${plansPath}/preview`, { original_transcript: transcript, english_mode: englishMode }, { signal },
   ))
 }
 

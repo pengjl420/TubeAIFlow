@@ -1,3 +1,7 @@
+from typing import Literal
+import re
+
+from app.services.narration.english_segments import word_count
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 from sqlmodel import Session, select
@@ -15,6 +19,7 @@ router = APIRouter(prefix="/tools/voice-generation/plans", tags=["video-plans"])
 
 
 class TranscriptRequest(BaseModel):
+    english_mode: Literal["auto", "lines"] = "auto"
     original_transcript: str = Field(min_length=1, max_length=50000)
 
 
@@ -43,7 +48,7 @@ def _prepare_plan(payload: VideoPlanRequest, session: Session) -> VideoPlan:
     if not title or not profile:
         raise HTTPException(status_code=400, detail="请填写视频标题、逐字稿并选择有效音色")
     try:
-        texts, enforce_limits = plan_transcript(payload.original_transcript)
+        texts, enforce_limits = plan_transcript(payload.original_transcript, payload.english_mode)
         requested = payload.output_filename.strip()
         filename = queue.normalize_output_filename(
             requested or safe_file_stem(without_video_extension(title), "配音")
@@ -77,12 +82,13 @@ def _prepare_plan(payload: VideoPlanRequest, session: Session) -> VideoPlan:
 @router.post("/preview")
 def preview_transcript(payload: TranscriptRequest) -> dict:
     try:
-        texts, enforce_limits = plan_transcript(payload.original_transcript)
+        texts, enforce_limits = plan_transcript(payload.original_transcript, payload.english_mode)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {"success": True, "data": {
         "enforce_segment_limits": enforce_limits,
-        "segments": [{"text": text, "character_count": character_count(text)} for text in texts],
+        "segments": [{"text": text, "character_count": character_count(text),
+                      "word_count": word_count(text) if not enforce_limits and re.search(r"[A-Za-z]", payload.original_transcript) else None} for text in texts],
     }}
 
 

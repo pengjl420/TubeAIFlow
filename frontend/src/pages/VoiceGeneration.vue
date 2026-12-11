@@ -119,10 +119,11 @@ const preview = ref<TranscriptPreview | null>(null)
 const previewError = ref('')
 const previewCanRetry = ref(false)
 const previewSource = ref('')
+const englishMode = ref<'auto' | 'lines'>('auto')
 const previewRevision = ref(0)
 const currentPreview = computed(() => previewSource.value === text.value ? preview.value : null)
 
-watch([text, previewRevision], ([transcript], _, onCleanup) => {
+watch([text, englishMode, previewRevision], ([transcript, mode], _, onCleanup) => {
   preview.value = null
   previewError.value = ''
   previewCanRetry.value = false
@@ -131,7 +132,7 @@ watch([text, previewRevision], ([transcript], _, onCleanup) => {
   const controller = new AbortController()
   const timer = window.setTimeout(async () => {
     try {
-      const result = await previewTranscript(transcript, controller.signal)
+      const result = await previewTranscript(transcript, controller.signal, mode)
       if (!controller.signal.aborted) {
         preview.value = result
         previewSource.value = transcript
@@ -475,6 +476,7 @@ async function submitTask(plan?: VideoPlanSummary) {
       title: title.value,
       voice_profile_id: voiceProfileId.value,
       original_transcript: text.value,
+      english_mode: englishMode.value,
       output_filename: normalizedFilename.value,
     })
     trackProduction.value = true
@@ -913,10 +915,13 @@ onBeforeUnmount(() => {
               <div class="field-heading">
                 <label for="voice-transcript">逐字稿</label>
               </div>
+              <label v-if="!/[\p{Script=Han}]/u.test(text) && /[A-Za-z]/.test(text)">英文分段
+                <select v-model="englishMode"><option value="auto">自动分段（350～500 词）</option><option value="lines">按行手动分段</option></select>
+              </label>
               <textarea id="voice-transcript" v-model="text" required aria-describedby="transcript-hint transcript-count"
                 :aria-invalid="transcriptLength > 50000 || !!previewError" placeholder="粘贴逐字稿，可按自然段换行。" />
               <div class="editor-footer">
-                <small id="transcript-hint" :class="{ invalid: transcriptLength > 50000 || !!previewError }">{{ previewError || (transcriptLength > 50000 ? '已超过字符上限，请缩短逐字稿。' : '中文逐字稿每段 600～1100 字，优先在换行处切分。') }}</small>
+                <small id="transcript-hint" :class="{ invalid: transcriptLength > 50000 || !!previewError }">{{ previewError || (transcriptLength > 50000 ? '已超过字符上限，请缩短逐字稿。' : (/[\p{Script=Han}]/u.test(text) ? '中文逐字稿每段 600～1100 字。' : englishMode === 'lines' ? '每个非空行生成一个分段。' : '英文稿用空行区分自然段，自动分段优先保留完整段落。')) }}</small>
                 <small id="transcript-count" :class="{ invalid: transcriptLength > 50000 }">{{ transcriptLength.toLocaleString() }} / 50,000 字符</small>
               </div>
             </div>
@@ -927,7 +932,7 @@ onBeforeUnmount(() => {
             <ol>
               <li v-for="(segment, index) in currentPreview.segments" :key="index">
                 <span aria-hidden="true">{{ index + 1 }}</span>
-                <div><small>{{ segment.character_count }} 字符</small><div class="segment-transcript">{{ segment.text }}</div></div>
+                <div><small>{{ segment.word_count == null ? segment.character_count + " 字符" : segment.word_count + " 词" }}{{ segment.word_count != null && segment.word_count < 350 ? " · 不足 350 词" : "" }}</small><div class="segment-transcript">{{ segment.text }}</div></div>
               </li>
             </ol>
           </details>

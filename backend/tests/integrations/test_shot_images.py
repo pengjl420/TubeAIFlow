@@ -537,6 +537,28 @@ def test_local_merge_allows_single_generation_on_the_same_connection(setup, tmp_
         assert conflict.value.status_code == 409
 
 
+def test_paused_batches_release_connection_after_submitted_jobs_finish(setup):
+    _, engine = setup
+    with Session(engine) as session:
+        for batch_id, book, status, paused in (
+            ("old", "book", "images", True), ("held", "second", "queued", True),
+            ("next", "third", "queued", False),
+        ):
+            session.add(ShotMediaBatch(id=batch_id, book_id=book, port=8189, workspace="",
+                                       created_at=1, status=status, paused=paused, queue_sequence=int(batch_id == "next")))
+        for status in ("pending", "waiting_references", "remote"):
+            session.add(ShotImageJob(id=status, shot_id=status, batch_id="old", book_id="book", port=8189, request_id=status,
+                                     workflow_json="{}", workflow_sha256="", output_node="", workspace="", status=status))
+        session.flush()
+        queue._start_queued_batches(session)
+        assert session.get(ShotMediaBatch, "next").status == "queued"
+        session.get(ShotImageJob, "remote").status = "succeeded"
+        queue._start_queued_batches(session)
+        assert session.get(ShotMediaBatch, "next").status == "images"
+        assert session.get(ShotMediaBatch, "held").status == "queued"
+        assert session.get(ShotMediaBatch, "old").paused
+
+
 def test_media_batch_queue_order_is_shared_by_position_api_and_dispatch(setup, tmp_path):
     api, engine = setup
     base = "/api/shot-books"

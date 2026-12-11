@@ -564,22 +564,23 @@ def _start_queued_batches(session: Session) -> None:
                           .order_by(*queued_batch_order())).all()
     if not queued:
         return
-    running = session.exec(select(ShotMediaBatch.port, ShotMediaBatch.book_id, ShotMediaBatch.status).where(
+    running = session.exec(select(ShotMediaBatch.port, ShotMediaBatch.book_id, ShotMediaBatch.status, ShotMediaBatch.paused).where(
         ShotMediaBatch.status.in_(BATCH_RUNNING_STATUSES),
     )).all()
     busy = session.exec(select(ShotImageJob.port, ShotImageJob.book_id).where(
         ShotImageJob.status.in_((*ACTIVE_ASSET_STATUSES, "waiting_references")),
+        ~ShotImageJob.status.in_(("pending", "waiting_references")) | _can_start_job(),
     ).distinct()).all()
     ports = {port for port, _ in busy}
     books = {book for _, book in busy}
-    ports.update(port for port, _, status in running if status in BATCH_GPU_STATUSES)
-    books.update(book for _, book, _ in running)
-    merging_books = {book for _, book, status in running if status not in BATCH_GPU_STATUSES}
+    ports.update(port for port, _, status, paused in running if status in BATCH_GPU_STATUSES and not paused)
+    books.update(book for _, book, _, _ in running)
+    merging_books = {book for _, book, status, _ in running if status not in BATCH_GPU_STATUSES}
     for batch in queued:
-        if batch.book_id in merging_books:
+        if batch.paused or batch.book_id in merging_books:
             # A queued batch waiting on its own local merge cannot claim idle GPU capacity.
             continue
-        can_start = not batch.paused and batch.port not in ports and batch.book_id not in books
+        can_start = batch.port not in ports and batch.book_id not in books
         # Keep the head of each book and connection queue in dispatch order.
         ports.add(batch.port)
         books.add(batch.book_id)
@@ -601,9 +602,9 @@ def _advance_batches(session: Session) -> tuple[set[int], set[str]]:
     reserved_ports, runnable_ids = set(), set()
     batches = session.exec(select(ShotMediaBatch).where(ShotMediaBatch.status.in_(("images", "videos")))).all()
     for batch in batches:
-        reserved_ports.add(batch.port)
         if batch.paused:
             continue
+        reserved_ports.add(batch.port)
         items = json.loads(batch.items_json)
         key = "image_id" if batch.status == "images" else "video_id"
         jobs = session.exec(select(ShotImageJob.id, ShotImageJob.status, ShotImageJob.asset_id, ShotImageJob.error)

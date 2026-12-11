@@ -97,7 +97,7 @@ class ShotMediaBatch(SQLModel, table=True):
         Index("ix_shot_media_batch_book", "book_id", "created_at"),
         Index("ix_shot_media_batch_queue", "status", "queue_sequence", "created_at", "id"),
         Index("ix_shot_media_batch_active_port", "port", unique=True, sqlite_where=text(
-            "status IN ('images','videos')"
+            "status IN ('images','videos') AND paused = 0"
         )),
         Index("ix_shot_media_batch_active_book", "book_id", unique=True, sqlite_where=text(
             "status IN ('images','videos','merge_pending','merging')"

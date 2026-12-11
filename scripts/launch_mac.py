@@ -36,14 +36,21 @@ def fingerprint(*paths: Path) -> str:
     return digest.hexdigest()
 
 
-def check_port(port: int) -> None:
-    with socket.socket() as sock:
-        try:
-            sock.bind(("127.0.0.1", port))
-        except OSError as exc:
-            if exc.errno == errno.EADDRINUSE:
-                raise RuntimeError(f"端口 {port} 已被占用，请停止原有服务后重试。") from exc
-            raise RuntimeError(f"无法监听本地端口 {port}：{exc}") from exc
+def check_port(port: int, timeout: float = 3.0) -> None:
+    deadline = time.monotonic() + timeout
+    while True:
+        with socket.socket() as sock:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                sock.bind(("127.0.0.1", port))
+                return
+            except OSError as exc:
+                if exc.errno == errno.EADDRINUSE:
+                    if time.monotonic() < deadline:
+                        time.sleep(0.2)
+                        continue
+                    raise RuntimeError(f"端口 {port} 已被占用，请停止原有服务后重试。") from exc
+                raise RuntimeError(f"无法监听本地端口 {port}：{exc}") from exc
 
 
 def wait_ready(url: str, process: subprocess.Popen, health: bool = False) -> None:
@@ -107,10 +114,10 @@ def main() -> int:
         try:
             with (RUNTIME / "backend.log").open("w") as backend_log, (RUNTIME / "frontend.log").open("w") as frontend_log:
                 env = {**os.environ, "APP_PORT_OVERRIDE": "18080", "VITE_API_PORT": "18080", "PYTHONUNBUFFERED": "1"}
-                processes.append(subprocess.Popen([str(python), "-m", "app.run"], cwd=BACKEND, env=env, stdout=backend_log, stderr=subprocess.STDOUT, start_new_session=True))
+                processes.append(subprocess.Popen([str(python), "-m", "app.run"], cwd=BACKEND, env=env, stdin=subprocess.DEVNULL, stdout=backend_log, stderr=subprocess.STDOUT, start_new_session=True))
                 print("正在启动后端……", flush=True)
                 wait_ready("http://127.0.0.1:18080/api/health", processes[0], health=True)
-                processes.append(subprocess.Popen([npm, "run", "dev"], cwd=FRONTEND, env=env, stdout=frontend_log, stderr=subprocess.STDOUT, start_new_session=True))
+                processes.append(subprocess.Popen([npm, "run", "dev"], cwd=FRONTEND, env=env, stdin=subprocess.DEVNULL, stdout=frontend_log, stderr=subprocess.STDOUT, start_new_session=True))
                 wait_ready(URL, processes[1])
                 webbrowser.open(URL)
                 print(f"\nTubeAiFolw 已启动：{URL}\n日志：{RUNTIME}\n保持此窗口打开，按 Control+C 停止前后端。", flush=True)
@@ -133,11 +140,26 @@ def main() -> int:
                     except ProcessLookupError:
                         pass
                     process.wait()
+                # Wait briefly for child processes in the same process group (e.g. vite spawned by npm) to exit.
+                pg_deadline = time.monotonic() + 3
+                while time.monotonic() < pg_deadline:
+                    try:
+                        os.killpg(process.pid, 0)
+                    except ProcessLookupError:
+                        break
+                    time.sleep(0.1)
+                else:
+                    try:
+                        os.killpg(process.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
     return 0
 
 
 if __name__ == "__main__":
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    for sig in (signal.SIGTERM, getattr(signal, "SIGHUP", None)):
+        if sig is not None:
+            signal.signal(sig, lambda *_: sys.exit(0))
     try:
         raise SystemExit(main())
     except KeyboardInterrupt:

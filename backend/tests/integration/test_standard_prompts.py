@@ -127,3 +127,25 @@ def test_all_prompts_order_cannot_be_changed(tmp_path, monkeypatch):
         assert rejected.value.status_code == 400
         assert [row.key for row in api.list_prompts(session)["data"]] == original
     engine.dispose()
+
+
+def test_standard_prompt_allows_long_markdown_content(tmp_path, monkeypatch):
+    engine = create_engine(f"sqlite:///{tmp_path / 'app.db'}")
+    monkeypatch.setattr(database, "engine", engine)
+    database.create_db_and_tables()
+
+    long_markdown = "# 长文档标题\n\n" + ("这是一段用于测试无字符上限的 Markdown 正文。\n" * 1200)
+    assert len(long_markdown) > 20000
+
+    with Session(engine) as session:
+        created = api.create_prompt(
+            api.PromptCreate(title="长文档", content=long_markdown, category_id="storyboard"), session,
+        )["data"]
+        assert created.content == long_markdown
+
+        updated_markdown = long_markdown + "\n## 补充章节\n- 条目一\n"
+        updated = api.update_prompt(
+            created.key, api.PromptUpdate(content=updated_markdown), session,
+        )["data"]
+        assert updated.content == updated_markdown
+    engine.dispose()

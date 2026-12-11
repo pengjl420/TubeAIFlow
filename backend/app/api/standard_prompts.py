@@ -12,7 +12,7 @@ router = APIRouter(prefix="/standard-prompts", tags=["standard-prompts"])
 
 
 class PromptUpdate(BaseModel):
-    content: str = Field(min_length=1, max_length=20000)
+    content: str = Field(min_length=1)
     title: str | None = Field(default=None, min_length=1, max_length=80)
     category_id: str | None = None
 

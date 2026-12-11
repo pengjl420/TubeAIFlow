@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 import { onBeforeRouteLeave } from 'vue-router'
-import { ArrowDown, ArrowUp, Copy, FileText, Plus, Settings2, Trash2, X } from 'lucide-vue-next'
+import { ArrowDown, ArrowUp, Copy, Eye, FileText, Pencil, Plus, Settings2, Trash2, Upload, X } from 'lucide-vue-next'
+import MarkdownPreview from '../components/common/MarkdownPreview.vue'
 import SearchField from '../components/common/SearchField.vue'
 import {
   createStandardPrompt, deleteStandardPrompt, listPromptCategories, listStandardPrompts,
@@ -23,9 +24,11 @@ const loadError = ref('')
 const operationError = ref('')
 const nameInput = ref<HTMLInputElement>()
 const contentInput = ref<HTMLTextAreaElement>()
+const markdownFileInput = ref<HTMLInputElement>()
 const newPromptButton = ref<HTMLButtonElement>()
 const tabList = ref<HTMLElement>()
 const list = ref<HTMLElement>()
+const contentView = ref<'preview' | 'edit'>('preview')
 
 const categoryDialog = ref<HTMLDialogElement>()
 const newCategoryInput = ref<HTMLInputElement>()
@@ -104,6 +107,7 @@ onBeforeUnmount(() => window.removeEventListener('beforeunload', beforeUnload))
 function selectPrompt(prompt?: StandardPrompt) {
   selectedKey.value = prompt?.key ?? null
   draft.value = prompt ? { title: prompt.title, content: prompt.content, category_id: prompt.category_id } : null
+  contentView.value = prompt ? 'preview' : 'edit'
 }
 
 async function load() {
@@ -169,6 +173,7 @@ async function newPrompt() {
     selectedKey.value = null
     draft.value = { title: '', content: '', category_id: activeCategory.value }
   }
+  contentView.value = 'edit'
   await nextTick()
   nameInput.value?.focus()
 }
@@ -262,9 +267,46 @@ async function copyPrompt() {
     await navigator.clipboard.writeText(draft.value.content)
     showToast({ title: '内容已复制', tone: 'success' })
   } catch {
+    contentView.value = 'edit'
+    await nextTick()
     contentInput.value?.focus()
     contentInput.value?.select()
     showToast({ title: '已选中内容，按 Ctrl+C 复制' })
+  }
+}
+
+function triggerImportMarkdown() {
+  if (saving.value || !draft.value) return
+  markdownFileInput.value?.click()
+}
+
+async function onImportMarkdownFile(event: Event) {
+  const input = event.target as HTMLInputElement
+  const file = input.files?.[0]
+  input.value = ''
+  if (!file || !draft.value || saving.value) return
+  try {
+    const text = await file.text()
+    if (!text.trim()) {
+      operationError.value = '导入的文件内容为空，请选择包含正文的文件。'
+      return
+    }
+    if (draft.value.content.trim()) {
+      const confirmed = await confirmAction({
+        title: '替换当前内容',
+        description: `导入「${file.name}」会替换当前编辑框中的内容，保存前仍可放弃修改。`,
+        confirmText: '确认导入',
+      })
+      if (!confirmed) return
+    }
+    if (!draft.value.title.trim()) {
+      draft.value.title = file.name.replace(/\.(md|markdown|txt)$/i, '').trim().slice(0, 80)
+    }
+    draft.value.content = text
+    contentView.value = 'preview'
+    showToast({ title: `已导入「${file.name}」，点击保存生效`, tone: 'success' })
+  } catch (error) {
+    operationError.value = errorMessage(error, '读取 Markdown 文件失败')
   }
 }
 
@@ -356,7 +398,7 @@ const tabId = (id: string | null) => `standard-prompt-tab-${id ?? 'all'}`
 </script>
 
 <template>
-  <section class="prompt-page">
+  <section class="prompt-page taf-list-view">
     <h1 class="taf-visually-hidden">标准提示词</h1>
     <header v-if="loaded" class="taf-view-heading taf-compact-heading">
       <div ref="tabList" class="prompt-tabs" role="tablist" aria-label="提示词分类">
@@ -418,10 +460,24 @@ const tabId = (id: string | null) => `standard-prompt-tab-${id ?? 'all'}`
 
       <form v-if="draft" class="prompt-panel prompt-editor" @submit.prevent="savePrompt">
         <header class="panel-heading">
-          <h2>{{ selected ? '编辑提示词' : '新建提示词' }}</h2>
-          <div v-if="selected" class="prompt-actions">
-            <button class="prompt-button" type="button" :disabled="saving || !draft.content" @click="copyPrompt"><Copy :size="16" aria-hidden="true" />复制内容</button>
-            <button class="prompt-button danger" type="button" :disabled="saving" @click="removePrompt"><Trash2 :size="16" aria-hidden="true" />删除</button>
+          <h2>{{ selected ? (contentView === 'preview' ? '提示词详情' : '编辑提示词') : '新建提示词' }}</h2>
+          <div class="prompt-actions">
+            <input
+              ref="markdownFileInput"
+              class="taf-visually-hidden"
+              type="file"
+              accept=".md,.markdown,.txt,text/markdown,text/plain"
+              @change="onImportMarkdownFile"
+            >
+            <button class="prompt-button" type="button" :disabled="saving" @click="triggerImportMarkdown">
+              <Upload :size="16" aria-hidden="true" />导入 Markdown
+            </button>
+            <button v-if="selected || draft.content" class="prompt-button" type="button" :disabled="saving || !draft.content" @click="copyPrompt">
+              <Copy :size="16" aria-hidden="true" />复制内容
+            </button>
+            <button v-if="selected" class="prompt-button danger" type="button" :disabled="saving" @click="removePrompt">
+              <Trash2 :size="16" aria-hidden="true" />删除
+            </button>
           </div>
         </header>
         <div class="prompt-fields">
@@ -433,9 +489,46 @@ const tabId = (id: string | null) => `standard-prompt-tab-${id ?? 'all'}`
             </select>
           </label>
         </div>
-        <label>提示词内容<textarea ref="contentInput" v-model="draft.content" maxlength="20000" required :disabled="saving" /></label>
+        <div class="prompt-content-field">
+          <div class="prompt-content-header">
+            <label v-if="contentView === 'edit'" for="standard-prompt-content">提示词内容</label>
+            <span v-else class="prompt-field-label">提示词内容</span>
+            <div class="prompt-view-switch" role="group" aria-label="内容显示模式">
+              <button
+                type="button"
+                :aria-pressed="contentView === 'preview'"
+                :disabled="saving"
+                @click="contentView = 'preview'"
+              >
+                <Eye :size="14" aria-hidden="true" />预览
+              </button>
+              <button
+                type="button"
+                :aria-pressed="contentView === 'edit'"
+                :disabled="saving"
+                @click="contentView = 'edit'"
+              >
+                <Pencil :size="14" aria-hidden="true" />编辑
+              </button>
+            </div>
+          </div>
+          <MarkdownPreview
+            v-if="contentView === 'preview'"
+            class="prompt-markdown-preview"
+            :content="draft.content"
+            empty-text="暂无内容，切换到「编辑」或点击「导入 Markdown」开始编写。"
+          />
+          <textarea
+            v-else
+            id="standard-prompt-content"
+            ref="contentInput"
+            v-model="draft.content"
+            required
+            :disabled="saving"
+          />
+        </div>
         <footer class="prompt-footer">
-          <small :class="{ 'is-dirty': dirty }">{{ dirty ? '未保存' : selected ? '已保存' : '新建' }} · {{ draft.content.length.toLocaleString('zh-CN') }} / 20,000 字符</small>
+          <small :class="{ 'is-dirty': dirty }">{{ dirty ? '未保存' : selected ? '已保存' : '新建' }} · {{ draft.content.length.toLocaleString('zh-CN') }} 字符</small>
           <button class="prompt-button accent" type="submit" :disabled="!canSave || saving">{{ saving ? '正在保存…' : '保存提示词' }}</button>
         </footer>
       </form>
@@ -487,13 +580,14 @@ const tabId = (id: string | null) => `standard-prompt-tab-${id ?? 'all'}`
 .prompt-button.accent { background: var(--primary); border-color: var(--primary); color: white; }
 .prompt-button.accent:hover:not(:disabled) { background: var(--primary-hover); border-color: var(--primary-hover); }
 .prompt-button.danger, .category-error { color: #b42737; }
-.prompt-workspace { display: grid; grid-template-columns: minmax(200px, 282px) minmax(0, 1fr); align-items: start; gap: 20px; }
-.prompt-panel { min-width: 0; background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius-lg); }
+.prompt-page { overflow: hidden; }
+.prompt-page > .prompt-workspace { flex: 1 1 0; min-height: 0; display: grid; grid-template-columns: minmax(200px, 282px) minmax(0, 1fr); align-items: stretch; gap: 20px; overflow: hidden; }
+.prompt-panel { min-width: 0; min-height: 0; background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius-lg); }
 .panel-heading, .category-heading { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
 .panel-heading { min-height: 58px; padding: 12px 17px; border-bottom: 1px solid var(--line); }
 .prompt-panel h2, .category-heading h2 { margin: 0; font-size: 17px; }
-.prompt-list-panel { display: grid; grid-template-rows: auto minmax(0, 1fr); height: clamp(240px, calc(100dvh - 120px), 720px); }
-.prompt-list { display: grid; align-content: start; gap: 5px; padding: 9px; overflow-y: auto; }
+.prompt-list-panel { display: grid; grid-template-rows: auto minmax(0, 1fr); height: 100%; overflow: hidden; }
+.prompt-list { display: grid; align-content: start; gap: 5px; padding: 9px; overflow-y: auto; overscroll-behavior: contain; }
 .prompt-item { display: flex; align-items: center; gap: 4px; min-width: 0; }
 .prompt-order-actions { display: grid; gap: 2px; }
 .prompt-order-actions .prompt-button { min-height: 24px; width: 26px; padding: 0; }
@@ -506,17 +600,24 @@ const tabId = (id: string | null) => `standard-prompt-tab-${id ?? 'all'}`
 .prompt-row-text > * { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .prompt-row-text small, .prompt-list-empty, .prompt-empty p, .prompt-footer small, .category-note { color: var(--ink-soft); }
 .prompt-list-empty { margin: 0; padding: 13px 8px; }
-.prompt-editor { padding-inline: 20px; }
-.prompt-editor .panel-heading { padding-inline: 0; min-height: 64px; }
-.prompt-actions { display: flex; align-items: center; gap: 8px; }
-.prompt-fields { display: grid; grid-template-columns: minmax(0, 2fr) minmax(130px, 1fr); gap: 14px; margin: 17px 0 14px; }
-.prompt-editor label { display: grid; gap: 6px; font-weight: 650; }
+.prompt-editor { display: flex; flex-direction: column; height: 100%; padding-inline: 20px; overflow: hidden; }
+.prompt-editor .panel-heading { flex-shrink: 0; padding-inline: 0; min-height: 64px; }
+.prompt-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.prompt-fields { flex-shrink: 0; display: grid; grid-template-columns: minmax(0, 2fr) minmax(130px, 1fr); gap: 14px; margin: 14px 0 12px; }
+.prompt-editor label, .prompt-field-label { display: grid; gap: 6px; font-weight: 650; }
+.prompt-content-field { flex: 1 1 0; min-height: 0; display: flex; flex-direction: column; gap: 6px; }
+.prompt-content-header { flex-shrink: 0; display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.prompt-view-switch { display: inline-flex; padding: 2px; border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--surface-soft); }
+.prompt-view-switch button { display: inline-flex; align-items: center; gap: 5px; min-height: 28px; padding: 0 10px; border-radius: calc(var(--radius-sm) - 2px); background: transparent; color: var(--ink-soft); font-size: 13px; font-weight: 650; }
+.prompt-view-switch button[aria-pressed=true] { background: var(--surface); color: var(--primary); box-shadow: 0 1px 2px rgba(23, 32, 51, 0.08); }
+.prompt-view-switch button:hover:not(:disabled):not([aria-pressed=true]) { color: var(--ink); }
+.prompt-content-field .prompt-markdown-preview { flex: 1 1 0; min-height: 0; overflow: hidden; }
 .prompt-editor input, .prompt-editor select, .prompt-editor textarea, .category-dialog input { width: 100%; min-width: 0; min-height: 39px; padding: 8px 11px; border: 1px solid var(--line-strong); border-radius: var(--radius-sm); background-color: var(--surface); color: var(--ink); font-weight: 400; }
 .prompt-editor select { padding-right: 34px; }
-.prompt-editor textarea { min-height: 272px; resize: vertical; line-height: 1.8; }
-.prompt-footer, .category-footer { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: 14px 0 18px; }
+.prompt-editor textarea { flex: 1 1 0; min-height: 0; height: 100%; resize: none; overflow-y: auto; overscroll-behavior: contain; line-height: 1.8; }
+.prompt-footer, .category-footer { flex-shrink: 0; display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: 12px 0 14px; }
 .prompt-footer small.is-dirty { color: #855500; }
-.prompt-empty { padding: 46px 15px; text-align: center; }
+.prompt-empty { display: flex; flex-direction: column; align-items: center; justify-content: center; height: 100%; padding: 46px 15px; text-align: center; }
 .prompt-empty p { margin: 6px 0 15px; }
 .category-dialog { width: min(570px, calc(100% - 28px)); max-height: calc(100% - 28px); overflow: auto; padding: 20px; border: 1px solid var(--line); border-radius: var(--radius-lg); background: var(--surface); color: var(--ink); box-shadow: 0 20px 70px #152b5340; }
 .category-dialog::backdrop { background: #1b2c4c55; }
@@ -528,11 +629,10 @@ const tabId = (id: string | null) => `standard-prompt-tab-${id ?? 'all'}`
 .category-error { margin: 8px 0 0; }
 .category-footer { justify-content: flex-end; margin: 16px 0 0; }
 @media (max-width: 950px) {
-  .prompt-workspace { grid-template-columns: minmax(160px, 220px) minmax(0, 1fr); gap: 12px; }
+  .prompt-page > .prompt-workspace { grid-template-columns: minmax(160px, 220px) minmax(0, 1fr); gap: 12px; }
 }
 @media (max-width: 720px) {
-  .prompt-workspace { grid-template-columns: minmax(0, 1fr); }
-  .prompt-list-panel { height: clamp(220px, 48dvh, 400px); }
+  .prompt-page > .prompt-workspace { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(140px, 32%) minmax(0, 1fr); }
   .prompt-editor { padding-inline: 13px; }
 }
 @media (max-width: 420px) {

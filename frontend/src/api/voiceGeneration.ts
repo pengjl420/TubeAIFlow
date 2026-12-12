@@ -45,10 +45,19 @@ export interface VoiceGenerationSegment {
   audio_url: string | null
 }
 
-export async function listVoiceGenerationTasks(limit = 100) {
-  return unwrap<VoiceGenerationTask[]>(
-    await apiClient.get('/tools/voice-generation/tasks', { params: { limit } }),
+export async function searchTranscripts(query: string) {
+  return unwrap<string[]>(await apiClient.post('/tools/voice-generation/transcript-search', { query }))
+}
+
+export async function activeProgress(includeWaiting: boolean) {
+  return unwrap<Record<string, number | null>>(await apiClient.get('/tools/voice-generation/active-progress', { params: { include_waiting: includeWaiting } }))
+}
+
+export async function listVoiceGenerationTasks() {
+  const rows = unwrap<Omit<VoiceGenerationTask, 'text' | 'segments' | 'output_path'>[]>(
+    await apiClient.get('/tools/voice-generation/tasks', { params: { summary: true } }),
   )
+  return rows.map(row => ({ ...row, text: '', segments: [] as VoiceGenerationSegment[], output_path: null as string | null }))
 }
 
 export async function getVoiceGenerationTask(taskId: string) {

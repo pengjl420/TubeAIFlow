@@ -6,7 +6,8 @@ import threading
 from datetime import UTC, datetime
 from pathlib import Path
 
-from sqlalchemy import func
+from sqlalchemy import case, func
+from sqlalchemy.orm import defer
 from sqlmodel import Session, select
 
 from app.database import engine
@@ -19,7 +20,7 @@ from app.infrastructure.output_names import INVALID_FILENAME, WINDOWS_RESERVED_N
 from app.infrastructure.recycle_bin import move_existing_to_recycle_bin
 from app.models.narration import VoiceProfile
 from app.models.cloud_voice_batch import CloudVoiceBatch
-from app.models.video_plan import VideoPlan, VideoTranscriptSegment
+from app.models.video_plan import VideoPlan, VideoTranscriptSegment, VoiceSegmentCount
 from app.models.video_production import VideoProduction, VideoProductionEvent
 from app.models.voice_generation import VoiceGenerationTask
 from app.services import cloud_gpu
@@ -277,6 +278,55 @@ def _completed_segments(output_dir: Path, started_at: str, total: int) -> int | 
     return completed if type(completed) is int and 0 <= completed <= total else None
 
 
+def task_summaries(session: Session) -> list[dict]:
+    task = VoiceGenerationTask
+    counts = VoiceSegmentCount
+    # Never materialize a plan transcript or a cloud workflow in a list response.
+    rows = session.exec(
+        select(task, VideoPlan.title, VideoPlan.tts_engine, VideoPlan.language, VoiceProfile,
+               VideoProduction.id, VideoProduction.release_date, CloudVoiceBatch.status, CloudVoiceBatch.error,
+               counts.total, counts.done, task.cloud_config_json != "",
+               case((task.plan_id.is_(None), task.text), else_=""))
+        .options(defer(task.text, raiseload=True), defer(task.cloud_config_json, raiseload=True))
+        .select_from(task)
+        .outerjoin(VideoPlan, VideoPlan.id == task.plan_id)
+        .outerjoin(VoiceProfile, (task.plan_id.is_(None)) & (VoiceProfile.id == task.voice_profile_id))
+        .outerjoin(VideoProduction, VideoProduction.voice_task_id == task.id)
+        .outerjoin(CloudVoiceBatch, (CloudVoiceBatch.task_id == task.id) & CloudVoiceBatch.status.in_(cloud_voice.ACTIVE))
+        .outerjoin(counts, counts.plan_id == task.plan_id)
+        .order_by(task.queue_sequence.desc(), task.id)
+    ).all()
+    running = sum(row[0].status == "running" for row in rows)
+    queued = 0
+    positions = {}
+    for row in reversed(rows):
+        item = row[0]
+        if item.status == "queued":
+            positions.setdefault(item.queue_sequence, running + queued + 1)
+            queued += 1
+    results = []
+    for item, title, tts, language, profile, linked, date, state, error, total, done, cloud, legacy in rows:
+        config = voice_profile_service.load_profile_config(profile) if profile else {}
+        base = f"/api/tools/voice-generation/tasks/{item.id}"
+        data = item.model_dump(exclude={"cloud_config_json", "text", "output_path"})
+        data.update(
+            video_title=title, display_name=item.display_name or title or item.output_filename,
+            release_date=date if linked else item.release_date, execution="cloud" if cloud else "local",
+            cloud_state=state, cloud_message=error,
+            tts_engine=tts or config.get("tts_engine") or "qwen3_tts",
+            language=language or voice_profile_service.profile_language(config),
+            queue_position=positions.get(item.queue_sequence) if item.status == "queued" else None,
+            duration_seconds=elapsed_seconds(item.started_at, item.finished_at),
+            audio_url=f"{base}/audio" if item.output_path else None,
+            subtitle_url=f"{base}/subtitles" if item.status == "completed" and item.output_path
+            and item.subtitle_status == "ready" else None,
+            segment_count=total or len(split_transcript_lines(legacy)),
+            completed_segments=None if item.status == "completed" else (done if cloud or done else None),
+        )
+        results.append(data)
+    return results
+
+
 def list_tasks(session: Session, limit: int = 100) -> list[dict]:
     tasks = session.exec(
         select(VoiceGenerationTask).order_by(VoiceGenerationTask.queue_sequence.desc()).limit(limit)
@@ -334,6 +384,11 @@ def generate_task_subtitles(
             if not session.get(VoiceGenerationTask, task_id) or not audio_path.is_file():
                 raise ValueError("对齐期间配音文件已被移动或删除")
             write_text_atomic(audio_path.with_name(filename), content)
+            if mode == "spoken":
+                task.updated_at = utc_now_iso()
+                task.subtitle_status = "ready"
+                task.subtitle_error = None
+                session.commit()
         return {"filename": filename, "content": content}
 
 

@@ -3,6 +3,7 @@ import { nextTick, ref } from 'vue'
 
 const { labels, panelId } = defineProps<{
   labels: Record<Status, string>
+  pending?: boolean
   counts: Record<Status, number>
   label: string
   panelId: string
@@ -33,7 +34,7 @@ async function onTabKey(event: KeyboardEvent, index: number) {
     <button v-for="(status, index) in statusIds" :id="`${panelId}-status-${status}`" :key="status"
       type="button" role="tab" :aria-controls="panelId" :aria-selected="status === selected"
       :tabindex="status === selected ? 0 : -1" @click="selected = status" @keydown="onTabKey($event, index)">
-      {{ labels[status] }} <span>{{ counts[status] }}</span>
+      {{ labels[status] }} <span>{{ pending ? '—' : counts[status] }}</span>
     </button>
   </div>
 </template>

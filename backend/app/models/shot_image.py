@@ -44,6 +44,7 @@ class ShotImageJob(SQLModel, table=True):
             "status IN ('pending','submitting','remote','downloading','waiting_remote',"
             "'waiting_download','submission_unknown')"
         )),
+        Index("ix_shot_jobs_batch_started", "batch_id", "started_at", sqlite_where=text("started_at > 0")),
         Index("ix_shot_image_job_shot", "book_id", "shot_id", "created_at"),
         Index("ix_shot_image_job_active_shot", "book_id", "shot_id", unique=True, sqlite_where=text(
             "status IN ('pending','submitting','remote','downloading','waiting_remote',"

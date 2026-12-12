@@ -6,6 +6,7 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, StringConstraints
+from sqlalchemy import case
 from sqlmodel import Session, select
 
 from app.api.video_productions import ReleaseDateInput, set_production_release_date
@@ -13,6 +14,7 @@ from app.database import get_session
 from app.config import get_settings
 from app.services.narration.output_paths import voice_output_directory
 from app.services.narration.tts_checkpoint import checkpoint_audio_path
+from app.models.video_plan import VoiceSegmentCount
 from app.models.video_production import VideoProduction
 from app.models.voice_generation import VoiceGenerationTask
 from app.services.narration import forced_subtitles, voice_generation_queue
@@ -34,9 +36,42 @@ class TaskRename(BaseModel):
 
 @router.get("/tasks")
 def list_tasks(
-    limit: int = Query(default=100, ge=1, le=500), session: Session = Depends(get_session)
+    limit: int = Query(default=100, ge=1, le=500), session: Session = Depends(get_session),
+    summary: bool = False,
 ) -> dict:
+    if summary:
+        return {"success": True, "data": voice_generation_queue.task_summaries(session)}
     return {"success": True, "data": voice_generation_queue.list_tasks(session, limit)}
+
+
+@router.post("/transcript-search")
+def transcript_search(payload: dict[str, str], session: Session = Depends(get_session)) -> dict:
+    query = payload.get("query", "").strip().casefold()
+    rows = session.exec(select(VoiceGenerationTask.id, VoiceGenerationTask.text)) if query else []
+    return {"success": True, "data": [key for key, text in rows if query in text.casefold()]}
+
+
+@router.get("/active-progress")
+def active_progress(session: Session = Depends(get_session), include_waiting: bool = False) -> dict:
+    task = VoiceGenerationTask
+    count = select(VoiceSegmentCount.total).where(VoiceSegmentCount.plan_id == task.plan_id).scalar_subquery()
+    condition = task.status == "running"
+    if include_waiting:
+        condition |= task.status.in_(("queued", "paused")) & (task.attempt_count > 0)
+    rows = session.exec(select(task.id, task.output_filename, task.started_at, count,
+                               case((task.plan_id.is_(None), task.text), else_=""))
+                        .where(condition, task.cloud_config_json == "")).all()
+    progress = {}
+    for key, filename, started, total, legacy in rows:
+        if legacy:
+            total = len(voice_generation_queue.split_transcript_lines(legacy))
+        directory = voice_output_directory(get_settings().workspace_dir, key, filename)
+        durations = voice_generation_queue.checkpoint_durations(directory, total)
+        if durations is not None:
+            progress[key] = len(durations)
+        elif started:
+            progress[key] = voice_generation_queue._completed_segments(directory, started, total)
+    return {"success": True, "data": progress}
 
 
 def _get_task_or_404(session: Session, task_id: str) -> VoiceGenerationTask:

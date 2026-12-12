@@ -50,6 +50,14 @@ class VideoPlan(SQLModel, table=True):
     created_at: str = Field(default_factory=utc_now_iso)
 
 
+class VoiceSegmentCount(SQLModel, table=True):
+    __tablename__ = "voice_segment_counts"
+
+    plan_id: str = Field(primary_key=True, foreign_key="video_plans.id", ondelete="CASCADE")
+    total: int
+    done: int
+
+
 class VideoTranscriptSegment(SQLModel, table=True):
     __tablename__ = "video_transcript_segments"
 

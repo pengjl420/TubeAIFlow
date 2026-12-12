@@ -12,6 +12,13 @@ from app.infrastructure.logging_config import configure_logging
 LOCK_PATH = BASE_DIR / "workspace" / "backend.lock"
 
 
+class DesktopServer(uvicorn.Server):
+    async def on_tick(self, counter: int) -> bool:
+        if counter % 5 == 0 and LOCK_PATH.with_name(f"stop-{os.getpid()}").exists():
+            return True
+        return await super().on_tick(counter)
+
+
 def main() -> None:
     lock_file = acquire_instance_lock(LOCK_PATH)
     if lock_file is None:
@@ -24,6 +31,14 @@ def main() -> None:
         log_path = configure_logging(getattr(settings, "workspace_dir", BASE_DIR / "workspace"))
         print(f"TubeAiFolw Engine log: {log_path}")
         port = int(os.environ.get("APP_PORT_OVERRIDE") or settings.app_port)
+        if os.name == "nt" and os.environ.get("APP_PORT_OVERRIDE"):
+            stop = LOCK_PATH.with_name(f"stop-{os.getpid()}")
+            stop.unlink(missing_ok=True)
+            try:
+                DesktopServer(uvicorn.Config("app.main:app", host=settings.app_host, port=port, reload=False)).run()
+            finally:
+                stop.unlink(missing_ok=True)
+            return
         uvicorn.run(
             "app.main:app",
             host=settings.app_host,

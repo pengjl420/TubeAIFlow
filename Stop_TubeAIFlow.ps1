@@ -19,6 +19,17 @@ if (Test-Path -LiteralPath $statePath) {
     }
 }
 
+# Ask the launcher-owned backend to drain workers before falling back to tree termination.
+$lockPath = Join-Path $root "backend\workspace\backend.lock"
+if ($trackedProcessIds.Count -and (Test-Path -LiteralPath $lockPath)) {
+    $engineId = [int](Get-Content -Raw -LiteralPath $lockPath)
+    if ($engineId -gt 0 -and (Get-Process -Id $engineId -ErrorAction SilentlyContinue)) {
+        $stopPath = Join-Path $root "backend\workspace\stop-$engineId"
+        New-Item -ItemType File -Path $stopPath -Force | Out-Null
+        Wait-Process -Id $engineId -Timeout 5 -ErrorAction SilentlyContinue
+    }
+}
+
 # Compatibility cleanup for instances started by the older cmd /k launcher.
 & taskkill.exe /FI "WINDOWTITLE eq TubeAIFlow Backend*" /T /F | Out-Null
 & taskkill.exe /FI "WINDOWTITLE eq TubeAIFlow Frontend*" /T /F | Out-Null

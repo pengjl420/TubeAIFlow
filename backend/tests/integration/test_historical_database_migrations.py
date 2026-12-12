@@ -276,7 +276,7 @@ def test_v43_removes_retired_schema_and_preserves_existing_records(tmp_path):
         database.create_db_and_tables()
 
     assert set(inspect(engine).get_table_names()) == (
-        set(database.SQLModel.metadata.tables) | {"schema_migrations"}
+        set(database.SQLModel.metadata.tables) | {"schema_migrations", "list_state"}
     )
     assert "management_mode" not in {
         column["name"] for column in inspect(engine).get_columns("compute_connections")

@@ -8,6 +8,7 @@ import { batchStatus } from '../../workflows/useShotMediaBatches'
 import ReleaseDateDialog from './ReleaseDateDialog.vue'
 
 defineProps<{
+  preview?: boolean
   books: ShotBook[]; hasBooks: boolean; loading: boolean; hasError: boolean; refreshFailed: boolean; releaseCalendar: Date
   saveReleaseDate: (id: string, date: string | null) => Promise<void>
 }>()
@@ -21,7 +22,7 @@ const releaseDateDialog = ref<InstanceType<typeof ReleaseDateDialog>>()
     <p>导入 Excel 工作簿后，即可逐镜编辑提示词和生成素材。</p>
   </section>
 
-  <section v-if="hasBooks" class="panel book-library" aria-labelledby="book-library-title">
+  <section v-if="hasBooks" :inert="preview" class="panel book-library" aria-labelledby="book-library-title">
     <div v-if="books.length" class="book-columns" aria-hidden="true">
       <span>文档名称</span><span>发布日期 ↓</span><span>配音时长</span><span>字幕来源</span><span>画幅</span><span>生成状态</span><span>操作</span>
     </div>

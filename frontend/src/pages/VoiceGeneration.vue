@@ -2,6 +2,8 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { onBeforeRouteLeave, useRoute } from 'vue-router'
 import { AudioLines, CheckCircle2, ChevronLeft, ChevronRight, Clock3, Copy, Download, FileText, Loader2, MoreVertical, Pause, Pencil, Play, Plus, RefreshCw, RotateCcw, Trash2, X, XCircle } from 'lucide-vue-next'
+import { listReader } from '../api/listCache'
+import ListSkeleton from '../components/common/ListSkeleton.vue'
 import ListPagination from '../components/common/ListPagination.vue'
 import ListStatusTabs from '../components/common/ListStatusTabs.vue'
 import ReleaseDateDialog from '../components/common/ReleaseDateDialog.vue'
@@ -28,6 +30,7 @@ import {
   type VoiceGenerationTask,
 } from '../api/voiceGeneration'
 import { createPlanAndGenerateAudio, generatePlanAudio, listVideoPlans, previewTranscript, type TranscriptPreview, type VideoPlanSummary } from '../api/videoPlans'
+import { activeProgress, searchTranscripts } from '../api/voiceGeneration'
 import { ApiError } from '../api/client'
 import { confirmAction, dismissToast, showToast, type ToastOptions } from '../services/feedback'
 
@@ -181,7 +184,46 @@ const validation = computed(() => {
   return ''
 })
 const selectedPlan = computed(() => plans.value.find(plan => plan.id === selectedPlanId.value))
-const drawerTask = computed(() => tasks.value.find(task => task.id === taskDrawerId.value))
+const readTasks = listReader('voice', listVoiceGenerationTasks)
+const detailTask = ref<VoiceGenerationTask>()
+const detailError = ref('')
+const drawerTask = computed(() => {
+  const row = tasks.value.find(task => task.id === taskDrawerId.value)
+  return row && detailTask.value?.id === row.id
+    ? { ...row, segments: detailTask.value.segments, text: detailTask.value.text } : row
+})
+let detailRevision = 0
+async function loadTaskDetail() {
+  const id = taskDrawerId.value
+  const revision = ++detailRevision
+  detailError.value = ''
+  try {
+    const item = await getVoiceGenerationTask(id)
+    if (revision === detailRevision && id === taskDrawerId.value) detailTask.value = item
+  } catch (cause) {
+    if (revision === detailRevision) detailError.value = message(cause, '无法获取任务详情')
+  }
+}
+async function copyTranscript(task: VoiceGenerationTask) {
+  closeTaskMenu(true)
+  try { await copyText(task.text || (await getVoiceGenerationTask(task.id)).text, '逐字稿已复制') }
+  catch (cause) { taskError.value = message(cause, '无法获取逐字稿') }
+}
+const transcriptMatches = ref(new Set<string>())
+const searchError = ref('')
+watch(taskSearch, (value, _, cleanup) => {
+  transcriptMatches.value = new Set()
+  searchError.value = ''
+  if (!value.trim()) return
+  let valid = true
+  const timer = window.setTimeout(async () => {
+    try {
+      const ids = await searchTranscripts(value.trim())
+      if (valid) transcriptMatches.value = new Set(ids)
+    } catch { if (valid) searchError.value = '逐字稿搜索失败，当前仅显示基本信息匹配结果。' }
+  }, 220)
+  cleanup(() => { valid = false; window.clearTimeout(timer) })
+})
 const statusCounts = computed(() => {
   const counts = { all: tasks.value.length, running: 0, queued: 0, paused: 0, failed: 0, completed: 0 }
   for (const task of tasks.value) counts[task.status]++
@@ -197,7 +239,7 @@ const filteredTasks = computed(() => {
   const priority: Record<string, number> = { running: 0, queued: 1, paused: 2, failed: 3, completed: 4 }
   return tasks.value.filter(task => statusFilter.value === 'all' || task.status === statusFilter.value)
     .filter(task => matchesReleaseDate(releaseDateFilter.value, task.release_date))
-    .filter(task => !query || [task.id, task.display_name, task.video_title || '', task.output_filename, task.voice_profile_name, task.text]
+    .filter(task => !query || transcriptMatches.value.has(task.id) || [task.id, task.display_name, task.video_title || '', task.output_filename, task.voice_profile_name, task.text || '']
       .some(value => value.toLocaleLowerCase().includes(query)))
     .sort((a, b) => compareVoiceTasks(a, b)
       || (priority[a.status] ?? 9) - (priority[b.status] ?? 9)
@@ -271,7 +313,7 @@ async function copyText(message: string, successTitle: string) {
 }
 
 function taskSegmentCount(task: VoiceGenerationTask) {
-  return task.segment_count || splitLines(task.text).length
+  return task.segment_count || splitLines(task.text || '').length
 }
 
 function message(cause: unknown, fallback: string) {
@@ -313,13 +355,19 @@ async function loadPlans() {
   }
 }
 
-async function refreshTasks(manual = false) {
+async function refreshTasks(manual = false, poll = false) {
   if (manual) loading.value = true
   if (!taskRequest) {
     const revision = pageRevision
     taskRequest = (async () => {
       try {
-        const items = await listVoiceGenerationTasks()
+        const items = await readTasks(poll, rows => {
+          if (mounted && revision === pageRevision && !lastUpdatedAt.value) tasks.value = rows
+        })
+        if (!mounted || revision !== pageRevision) return
+        if (items && taskDrawerId.value) void loadTaskDetail()
+        if (!items && activeCount.value) void updateProgress(tasks.value, false)
+        if (!items) return
         const target = route.query.task
         if (typeof target === 'string' && target && !items.some(item => item.id === target)) {
           try { items.unshift(await getVoiceGenerationTask(target)) }
@@ -327,6 +375,7 @@ async function refreshTasks(manual = false) {
         }
         if (!mounted || revision !== pageRevision) return
         tasks.value = items
+        void updateProgress(tasks.value, true)
         lastUpdatedAt.value = new Date()
         taskError.value = ''
       } catch (cause) {
@@ -338,6 +387,25 @@ async function refreshTasks(manual = false) {
     })()
   }
   await taskRequest
+}
+
+let progressRevision = 0
+async function updateProgress(rows: VoiceGenerationTask[], includeWaiting: boolean) {
+  const revision = ++progressRevision
+  const active = rows.filter(row => row.execution !== 'cloud' && (row.status === 'running'
+    || (includeWaiting && row.attempt_count && ['paused', 'queued'].includes(row.status))))
+  if (!active.length) return
+  try {
+    const progress = await activeProgress(includeWaiting)
+    if (revision !== progressRevision || !mounted) return
+    for (const row of tasks.value) {
+      if (active.some(item => item.id === row.id && item.status === row.status && item.started_at === row.started_at)
+        && row.id in progress) {
+        if (row.id === taskDrawerId.value && row.completed_segments !== progress[row.id]) void loadTaskDetail()
+        row.completed_segments = progress[row.id]
+      }
+    }
+  } catch { /* A progress sample can be retried on the next tick. */ }
 }
 
 async function refreshAfterMutation() {
@@ -387,7 +455,9 @@ function selectTaskPanel(panel: TaskPanel) {
 }
 
 function openTaskDrawer(task: VoiceGenerationTask, panel: TaskPanel) {
+  detailTask.value = undefined
   taskDrawerId.value = task.id
+  void loadTaskDetail()
   taskPanel.value = panel
   taskDrawer.value?.showModal()
   void nextTick(() => taskDrawerHeading.value?.focus())
@@ -396,6 +466,8 @@ function openTaskDrawer(task: VoiceGenerationTask, panel: TaskPanel) {
 function closeTaskDrawer() {
   pauseSegmentAudio(taskDrawerId.value)
   drawerCopyFeedback.value = ''
+  detailRevision++
+  detailTask.value = undefined
   taskDrawerId.value = ''
   taskDrawer.value?.close()
 }
@@ -657,7 +729,7 @@ watch(pagedTasks, value => {
 })
 watch(drawerTask, task => {
   if (!task && taskDrawerId.value) closeTaskDrawer()
-  else if (task && taskPanel.value === 'segments' && !taskSegments(task).length) selectTaskPanel('details')
+  else if (task && taskPanel.value === 'segments' && !taskSegmentCount(task)) selectTaskPanel('details')
 })
 watch(totalPages, value => { if (taskPage.value > value) taskPage.value = value })
 
@@ -713,7 +785,7 @@ onMounted(() => {
   pollTimer = window.setInterval(() => {
     if (document.hidden) return
     releaseCalendar.value = new Date()
-    if (activeCount.value || subtitlesPending.value || taskError.value) void refreshTasks()
+    if (activeCount.value || subtitlesPending.value || taskError.value) void refreshTasks(false, !taskError.value)
   }, 2500)
   document.addEventListener('pointerdown', dismissTaskMenu)
   document.addEventListener('focusin', dismissTaskMenu)
@@ -735,7 +807,7 @@ onBeforeUnmount(() => {
   <section class="voice-page taf-list-view">
     <h1 class="taf-visually-hidden">配音生成</h1>
     <header class="taf-view-heading taf-compact-heading taf-list-heading">
-      <ListStatusTabs v-model="statusFilter" :labels="statusLabels" :counts="statusCounts" label="配音任务状态" panel-id="voice-results" />
+      <ListStatusTabs :pending="!lastUpdatedAt && !tasks.length" v-model="statusFilter" :labels="statusLabels" :counts="statusCounts" label="配音任务状态" panel-id="voice-results" />
       <div class="taf-toolbar taf-list-toolbar">
         <SearchField v-model="taskSearch" label="搜索配音任务" placeholder="搜索标题、文件、音色、逐字稿或任务 ID" />
         <ReleaseDateFilter v-model="releaseDateFilter" :records="tasks" />
@@ -752,15 +824,18 @@ onBeforeUnmount(() => {
     </header>
 
     <div id="voice-results" ref="historyPanel" class="taf-list-scroll" role="tabpanel" :aria-labelledby="`voice-results-status-${statusFilter}`" tabindex="0">
+      <div v-if="!lastUpdatedAt && tasks.length && loading" role="status">正在核对上次保存的配音记录…</div>
+      <div v-if="searchError" role="status">{{ searchError }}</div>
       <div v-if="taskError" class="inline-message warning" role="status">
-        <span>{{ lastUpdatedAt ? '刷新失败，正在显示上次获取的记录。' : '暂时无法加载生成记录。' }} {{ taskError }}</span>
+        <span>{{ lastUpdatedAt || tasks.length ? '刷新失败，正在显示上次获取的记录。' : '暂时无法加载生成记录。' }} {{ taskError }}</span>
         <button class="voice-button" type="button" :disabled="loading" @click="refreshTasks(true)">
           <RefreshCw :class="{ spin: loading }" :size="15" /> {{ loading ? '重试中' : '重试' }}
         </button>
       </div>
-      <div v-if="!tasks.length && !taskError" class="empty" role="status">{{ loading ? '正在加载生成记录…' : '提交配音后，可在这里查看进度和下载结果。' }}</div>
+      <ListSkeleton v-if="!tasks.length && loading && !taskError" label="正在加载生成记录…" />
+      <div v-else-if="!tasks.length && !taskError" class="empty" role="status">提交配音后，可在这里查看进度和下载结果。</div>
       <div v-else-if="tasks.length && !pagedTasks.length" class="empty" role="status">没有符合筛选条件的配音任务。</div>
-      <div v-else class="task-list">
+      <div v-else class="task-list" :inert="!lastUpdatedAt">
         <article v-for="task in pagedTasks" :key="task.id" class="task-card" :class="{ selected: taskDrawerId === task.id }">
           <header class="task-heading">
             <div class="task-title">
@@ -830,7 +905,7 @@ onBeforeUnmount(() => {
           <footer class="task-footer">
             <div class="task-controls">
               <div class="task-actions">
-                <button v-if="taskSegments(task).length"
+                <button v-if="taskSegmentCount(task)"
                   class="voice-button compact" type="button" aria-haspopup="dialog" @click="openTaskDrawer(task, 'segments')">
                   <AudioLines :size="15" /> 分段进度
                 </button>
@@ -848,7 +923,7 @@ onBeforeUnmount(() => {
                 <div v-if="taskMenuId === task.id" :id="`task-menu-${task.id}`" class="task-menu-items">
                   <button class="voice-button" type="button" aria-haspopup="dialog" @click="openRename(task)"><Pencil :size="15" /> 重命名</button>
                   <button class="voice-button" type="button" @click="closeTaskMenu(true); copyText(task.id, '任务 ID 已复制')"><Copy :size="15" /> 复制任务 ID</button>
-                  <button class="voice-button" type="button" @click="closeTaskMenu(true); copyText(task.text, '逐字稿已复制')"><Copy :size="15" /> 复制逐字稿</button>
+                  <button class="voice-button" type="button" @click="copyTranscript(task)"><Copy :size="15" /> 复制逐字稿</button>
                   <button v-if="task.status !== 'running'" class="voice-button danger" type="button" :disabled="operationBusy"
                     @click="closeTaskMenu(true); deleteTask(task)"><Trash2 :size="15" /> 删除</button>
                 </div>
@@ -859,7 +934,7 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
-    <ListPagination v-model:page="taskPage" v-model:page-size="pageSize" :pages="totalPages" :total="filteredTasks.length" />
+    <ListPagination v-if="lastUpdatedAt || tasks.length" v-model:page="taskPage" v-model:page-size="pageSize" :pages="totalPages" :total="filteredTasks.length" />
 
     <dialog ref="planDrawer" class="voice-plan-drawer taf-drawer" aria-labelledby="voice-plan-drawer-title"
       @cancel.prevent="closePlanDrawer" @click.self="isDrawerBackdropClick($event) && closePlanDrawer()">
@@ -1019,12 +1094,14 @@ onBeforeUnmount(() => {
           <button class="voice-button square compact" type="button" aria-label="关闭任务详情" @click="closeTaskDrawer()"><X :size="18" /></button>
         </header>
         <div class="task-drawer-tabs" role="group" aria-label="任务内容">
-          <button v-if="taskSegments(drawerTask).length"
+          <button v-if="taskSegmentCount(drawerTask)"
             class="voice-button" type="button" :aria-pressed="taskPanel === 'segments'" @click="selectTaskPanel('segments')">分段进度</button>
           <button class="voice-button" type="button" :aria-pressed="taskPanel === 'details'" @click="selectTaskPanel('details')">任务详情与逐字稿</button>
         </div>
         <div class="plan-drawer-body">
-          <div v-if="taskPanel === 'segments'" class="segment-results">
+          <p v-if="detailError" role="alert">{{ detailError }} <button @click="loadTaskDetail">重试</button></p>
+          <p v-else-if="!detailTask" role="status">正在读取任务详情…</p>
+          <div v-else-if="taskPanel === 'segments'" class="segment-results">
             <div v-for="segment in pagedTaskSegments(drawerTask)" :key="drawerTask.id + '/' + segment.index" class="segment-result">
               <div class="segment-meta">
                 <strong>第 {{ segment.index }} 段</strong>
@@ -1061,7 +1138,7 @@ onBeforeUnmount(() => {
             <p class="source-text">{{ drawerTask.text }}</p>
           </div>
         </div>
-        <footer v-if="taskPanel === 'segments' || drawerCopyFeedback" class="task-drawer-footer">
+        <footer v-if="detailTask && (taskPanel === 'segments' || drawerCopyFeedback)" class="task-drawer-footer">
           <span v-if="taskPanel === 'segments'">共 {{ taskSegments(drawerTask).length }} 段 · 已生成配音 {{ formatDuration(drawerTask.duration || taskSegments(drawerTask).reduce((total, segment) => total + (segment.duration ?? 0), 0)) }}</span>
           <span role="status">{{ drawerCopyFeedback }}</span>
         </footer>

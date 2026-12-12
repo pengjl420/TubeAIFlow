@@ -1,13 +1,11 @@
-<script lang="ts">
-let lastProductionList: Production[] = []
-</script>
-
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue'
 import { ArrowUpRight, Check, ChevronLeft, ChevronRight, Link2, Plus, RefreshCw, X } from 'lucide-vue-next'
 import { deleteProduction, getProduction, listProductions, publishProduction, saveProductionLinks, saveProductionProgress, saveProductionReleaseDate, undoProductionPublication } from '../api/videoProductions'
 import type { Production, ProductionDetail, ProductionLinks, ProductionStatus, Stage } from '../api/videoProductions'
 import { listBooks, listMediaBatches, listShotBookVoiceTasks } from '../api/shotBooks'
+import { listReader } from '../api/listCache'
+import ListSkeleton from '../components/common/ListSkeleton.vue'
 import ListPagination from '../components/common/ListPagination.vue'
 import ListStatusTabs from '../components/common/ListStatusTabs.vue'
 import ReleaseDateFilter from '../components/common/ReleaseDateFilter.vue'
@@ -36,8 +34,9 @@ const nextActions: Record<Stage, string> = {
   voice: '等待配音', excel: '制作并导入分镜 Excel', batch: '创建批量生成任务',
   edit: '剪辑并导出成片', upload: '上传后可手动标记，视频链接选填',
 }
-const records = shallowRef(lastProductionList)
-watch(records, rows => { lastProductionList = rows }, { flush: 'sync' })
+const readRecords = listReader('productions', listProductions)
+const records = shallowRef<Production[]>([])
+const initialized = ref(false)
 const query = ref('')
 const stageFilter = ref<Stage | ''>('')
 const releaseDateFilter = ref('')
@@ -202,11 +201,18 @@ async function removeRecord(row: Production) {
   }
 }
 
-async function refresh() {
+async function refresh(poll = false) {
   releaseCalendar.value = new Date()
   if (loading.value || deleting.value) return
   loading.value = true
-  try { records.value = await listProductions(); error.value = '' }
+  try {
+    const result = await readRecords(poll && !error.value, rows => {
+      if (!initialized.value) records.value = rows
+    })
+    if (result) records.value = result
+    initialized.value = true
+    error.value = ''
+  }
   catch (err) {
     error.value = err instanceof ApiError && err.status === 404
       ? '当前后端未提供制作管理接口。请确认前后端版本一致后重试。'
@@ -351,7 +357,7 @@ onMounted(() => {
   void refresh()
   timer = window.setInterval(() => {
     if (document.hidden) return
-    void refresh()
+    void refresh(true)
     if (mode.value === 'detail') void refreshDetail(true)
   }, 5000)
 })
@@ -363,7 +369,7 @@ onUnmounted(() => { window.clearInterval(timer); detailRevision++ })
   <section class="taf-list-view">
     <h1 class="taf-visually-hidden">制作管理</h1>
     <header class="taf-view-heading taf-compact-heading taf-list-heading">
-      <ListStatusTabs v-model="filter" :labels="filters" :counts="counts" label="制作状态" panel-id="production-results" />
+      <ListStatusTabs :pending="!initialized && !records.length" v-model="filter" :labels="filters" :counts="counts" label="制作状态" panel-id="production-results" />
       <div class="taf-toolbar taf-list-toolbar">
         <SearchField v-model="query" label="搜索视频制作记录" placeholder="搜索视频名称、任务 ID 或 YouTube 链接" />
         <select v-model="stageFilter" aria-label="当前环节">
@@ -374,7 +380,7 @@ onUnmounted(() => { window.clearInterval(timer); detailRevision++ })
         <button v-if="hasFilters" type="button" class="taf-list-action" aria-label="清除筛选" title="清除筛选" @click="clearFilters">
           <X :size="15" aria-hidden="true" /><span>清除筛选</span>
         </button>
-        <button type="button" class="taf-list-action" aria-label="刷新" title="刷新" :disabled="loading" @click="refresh">
+        <button type="button" class="taf-list-action" aria-label="刷新" title="刷新" :disabled="loading" @click="refresh()">
           <RefreshCw :size="15" aria-hidden="true" /><span>刷新</span>
         </button>
         <button type="button" class="taf-list-action primary" aria-label="新建视频记录" title="新建视频记录" aria-haspopup="dialog" @click="openLinks()">
@@ -383,11 +389,13 @@ onUnmounted(() => { window.clearInterval(timer); detailRevision++ })
       </div>
     </header>
     <div id="production-results" ref="listViewport" class="taf-list-scroll" role="tabpanel" :aria-labelledby="tabId(filter)" tabindex="0">
-      <div v-if="error" class="prod-message prod-error" role="alert">{{ error }} <button class="prod-button" @click="refresh">重试</button></div>
+      <div v-if="error" class="prod-message prod-error" role="alert">{{ error }} <button class="prod-button" @click="refresh()">重试</button></div>
+      <ListSkeleton v-else-if="loading && !records.length" label="正在加载视频制作记录…" />
       <div v-else-if="!filtered.length" class="prod-message" role="status">
-        {{ loading && !records.length ? '正在加载视频制作记录…' : records.length ? '没有符合筛选条件的视频。' : '提交配音后可自动建立记录，也可以手动添加历史视频。' }}
+        {{ records.length ? '没有符合筛选条件的视频。' : '提交配音后可自动建立记录，也可以手动添加历史视频。' }}
       </div>
-      <div v-if="filtered.length" class="prod-table">
+      <div v-if="!initialized && records.length && loading" role="status">正在核对上次保存的制作记录…</div>
+      <div v-if="filtered.length" class="prod-table" :inert="!initialized">
         <table aria-label="视频制作记录">
           <thead><tr><th scope="col">视频</th><th scope="col" aria-sort="descending">发布日期 ↓</th><th scope="col">配音时长</th><th scope="col">当前环节</th><th scope="col">状态 / 下一步</th><th scope="col">快捷入口</th><th scope="col">最近更新</th><th scope="col">操作</th></tr></thead>
           <tbody>
@@ -427,7 +435,7 @@ onUnmounted(() => { window.clearInterval(timer); detailRevision++ })
       </div>
     </div>
 
-    <ListPagination v-model:page="page" v-model:page-size="pageSize" :pages="pages" :total="filtered.length" />
+    <ListPagination v-if="initialized || records.length" v-model:page="page" v-model:page-size="pageSize" :pages="pages" :total="filtered.length" />
 
     <dialog ref="drawer" class="taf-drawer prod-drawer" aria-labelledby="production-drawer-title"
       @close="afterClose" @cancel="saving && $event.preventDefault()"

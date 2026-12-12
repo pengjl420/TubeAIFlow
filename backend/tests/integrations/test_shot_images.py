@@ -14,7 +14,7 @@ import paramiko
 import pytest
 from fastapi import HTTPException, UploadFile
 from fastapi.testclient import TestClient
-from openpyxl import load_workbook
+from openpyxl import Workbook
 from PIL import Image
 from sqlalchemy import event
 from sqlmodel import Session, create_engine
@@ -85,9 +85,26 @@ TOKEN = "comfy-test-token"
 ])
 def test_workbook_import_archives_input_and_deduplicates_by_content(setup, tmp_path, project_title, voice_id, expected_title):
     api, engine = setup
-    template_dir = Path(__file__).resolve().parents[3] / "outputs" / "srt-storyboard-v1"
-    workbook = load_workbook(next(template_dir.glob("*.xlsx")))
-    workbook["项目"]["B3"] = "Video.mp4"
+    from app.services.shot_book_import import SHEETS
+
+    workbook = Workbook()
+    workbook.active.title = "项目"
+    workbook.active.append(["key", "value"])
+    for key, value in {
+        "schema_version": "tubeaifolw.storyboard.v1", "project_title": "Video.mp4",
+        "source_kind": "srt", "source_name": "Video.srt", "source_sha256": "a" * 64,
+        "aspect_ratio": "16:9", "style_prompt": "", "style_negative_prompt": "",
+    }.items():
+        workbook.active.append([key, value])
+    for name, model in SHEETS:
+        columns = [field for field in model.model_fields if field not in {"book_id", "required"}]
+        if name == "镜头字幕":
+            columns = ["shot_id", "cue_id"]
+        if name == "分镜":
+            columns = ["shot_id", "shot_order", "start_ms", "end_ms", "duration_ms", "visual_source",
+                       "visual_description", "image_prompt", "negative_prompt", "motion_prompt",
+                       "review_note", "reuse_shot_id"]
+        workbook.create_sheet(name).append(columns)
     for sheet, values in (
         ("原始字幕", ["C1", 1, "", 0, 1000, "Hello"]),
         ("分镜", ["S1", 1, 0, 1000, 1000, "generate_image", "Sea", "Waves"]),

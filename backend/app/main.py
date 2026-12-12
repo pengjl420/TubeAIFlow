@@ -1,4 +1,5 @@
 import logging
+from time import perf_counter
 import asyncio
 from contextlib import asynccontextmanager
 
@@ -24,7 +25,7 @@ from app.api import (
     voice_generation,
     youtube_downloads,
 )
-from app.database import create_db_and_tables, engine
+from app.database import create_db_and_tables, engine, mark_shutdown
 from app.integrations.ssh_tunnel import tunnels
 from app.services import compute_power_scheduler, shot_image_queue, shot_media_delivery
 from app.services import youtube_download
@@ -40,12 +41,16 @@ logger = logging.getLogger(__name__)
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    start = perf_counter()
     create_db_and_tables()
+    mark_shutdown(False)
+    database_ready = perf_counter()
     with Session(engine) as session:
         system_settings_service.migrate_plaintext_secrets(session)
         voice_profile_service.migrate_profile_directories(session)
         voice_profile_service.migrate_profile_language_engines(session)
         youtube_download.recover_tasks(session)
+    recovered = perf_counter()
     workers = []
     try:
         workers.append(voice_generation_queue.start_worker())
@@ -56,6 +61,8 @@ async def lifespan(_app: FastAPI):
         workers.append(shot_image_queue.start_worker())
         workers.append(shot_media_delivery.start_worker())
         workers.append(youtube_download.start_worker())
+        logger.info("Startup ms: database=%.1f recovery=%.1f workers=%.1f",
+                    (database_ready-start)*1000, (recovered-database_ready)*1000, (perf_counter()-recovered)*1000)
         yield
     finally:
         for stop, _ in workers:
@@ -64,6 +71,7 @@ async def lifespan(_app: FastAPI):
         await asyncio.to_thread(youtube_download.stop_worker)
         await asyncio.gather(*(asyncio.to_thread(thread.join) for _, thread in workers))
         await asyncio.to_thread(tunnels.stop)
+    mark_shutdown(True)
 
 
 app = FastAPI(title="TubeAiFolw Engine", version="0.2.0", lifespan=lifespan)
@@ -75,6 +83,29 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+@app.middleware("http")
+async def measure_lists(request: Request, call_next):
+    if request.url.path not in {"/api/video-productions", "/api/shot-books", "/api/tools/voice-generation/tasks"}:
+        return await call_next(request)
+    start = perf_counter()
+    response = await call_next(request)
+    response.headers["Server-Timing"] = f"app;dur={(perf_counter()-start)*1000:.1f}"
+    return response
+
+
+@app.get("/api/list-state")
+def list_state():
+    from hashlib import sha256
+    from app.config import get_settings
+
+    with engine.connect() as connection:
+        state = dict(connection.exec_driver_sql(
+            "SELECT identity,voice,books,productions FROM list_state WHERE id=1"
+        ).mappings().one())
+    scope = f"{state.pop('identity')}:{get_settings().workspace_dir}:{engine.url.database}"
+    return {"success": True, "data": {**state, "scope": sha256(scope.encode()).hexdigest()}}
 
 
 @app.get("/api/health")

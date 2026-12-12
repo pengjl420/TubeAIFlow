@@ -45,6 +45,9 @@ class ProductionAppContractTests(unittest.TestCase):
 
         active_prefixes = (
             "/api/health",
+            "/api/list-state",
+            "/api/cloud-gpu-instances",
+            "/api/cloud-tts-tests",
             "/api/tools/voice-generation",
             "/api/video-productions",
             "/api/tools/youtube-downloads",

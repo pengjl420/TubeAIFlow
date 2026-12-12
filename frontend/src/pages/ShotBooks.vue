@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { ArrowDownToLine, ChevronLeft, ChevronRight, Clapperboard, Images, ListChecks, ListOrdered, MoreHorizontal, Plus, Upload, Workflow, X } from 'lucide-vue-next'
+import { listReader } from '../api/listCache'
+import ListSkeleton from '../components/common/ListSkeleton.vue'
 import ListPagination from '../components/common/ListPagination.vue'
 import ListStatusTabs from '../components/common/ListStatusTabs.vue'
 import ReleaseDateFilter from '../components/common/ReleaseDateFilter.vue'
@@ -35,6 +37,8 @@ const fields: { key: keyof ShotFields; label: string; rows: number; empty?: stri
 const promptFields = fields.filter(field => field.key !== 'review_note')
 const route = useRoute()
 const router = useRouter()
+const readBooks = listReader('books', listBooks)
+const initialized = ref(false)
 const books = ref<ShotBook[]>([])
 const bookStatusLabels = {
   all: '全部', running: '生成中', queued: '排队中', paused: '已暂停',
@@ -403,12 +407,13 @@ watch(bookId, async id => {
 onMounted(refresh)
 let libraryStatusRequest = 0
 
-async function refreshLibraryStatus() {
+async function refreshLibraryStatus(poll = false) {
   const request = ++libraryStatusRequest
   const current = () => !disposed && !bookId.value && request === libraryStatusRequest
   try {
-    const result = await listBooks()
-    if (!current()) return
+    const result = await readBooks(poll && !listRefreshFailed.value)
+    if (!current() || !result) return
+    initialized.value = true
     books.value = result
     listRefreshFailed.value = false
     error.value = ''
@@ -435,7 +440,7 @@ watch(bookId, (id, previous, onCleanup) => {
   })
   async function pollList() {
     releaseCalendar.value = new Date()
-    if (!loading.value) await refreshLibraryStatus()
+    if (!loading.value && !document.hidden) await refreshLibraryStatus(true)
     if (!stopped) timer = window.setTimeout(() => void pollList(), 3000)
   }
   if (previous) void pollList()
@@ -478,7 +483,12 @@ async function refresh() {
   loading.value = true
   error.value = ''
   try {
-    books.value = await listBooks()
+    libraryStatusRequest++
+    const result = await readBooks(false, rows => {
+      if (!initialized.value && !bookId.value) books.value = rows
+    })
+    if (result) books.value = result
+    initialized.value = true
     if (!disposed && bookId.value) await openBook(bookId.value)
   } catch (reason) {
     error.value = (reason as Error).message
@@ -831,7 +841,7 @@ async function remove(shotId?: string) {
           </p>
         </div>
       </div>
-      <ListStatusTabs v-else v-model="bookStatusFilter" :labels="bookStatusLabels" :counts="bookStatusCounts"
+      <ListStatusTabs v-else :pending="!initialized && !books.length" v-model="bookStatusFilter" :labels="bookStatusLabels" :counts="bookStatusCounts"
         label="分镜生成状态" panel-id="shot-book-results" />
       <div v-if="!bookId" class="taf-toolbar taf-list-toolbar">
         <SearchField v-if="books.length" v-model="bookQuery"
@@ -887,14 +897,16 @@ async function remove(shotId?: string) {
       :class="{ 'taf-list-scroll': !bookId }" :tabindex="bookId ? undefined : 0"
       :role="bookId ? undefined : 'tabpanel'" :aria-labelledby="bookId ? undefined : `shot-book-results-status-${bookStatusFilter}`">
       <h2 v-if="!bookId" id="book-library-title" class="taf-visually-hidden">分镜文档</h2>
-      <p v-if="loading" class="notice" role="status">正在读取分镜…</p>
+      <ListSkeleton v-if="loading && !bookId && !books.length" label="正在读取分镜…" />
+      <p v-if="loading && bookId" class="notice" role="status">正在读取分镜…</p>
       <p v-if="deleting || deleteFeedback" class="notice" role="status">{{ deleting ? '正在删除…' : deleteFeedback }}</p>
       <p v-if="error" role="alert" class="shot-error">{{ error }}</p>
       <button v-if="error && !book && !loading" @click="refresh">重新读取</button>
-      <ShotBookLibrary v-if="!bookId" :books="pagedBooks" :has-books="books.length > 0" :loading="loading" :has-error="!!error"
-        :refresh-failed="listRefreshFailed" :release-calendar="releaseCalendar" :save-release-date="saveLibraryReleaseDate" />
+      <p v-if="!bookId && !initialized && books.length && loading" role="status">正在核对上次保存的分镜记录…</p>
+      <ShotBookLibrary v-if="!bookId" :books="pagedBooks" :has-books="books.length > 0" :loading="loading && !books.length" :has-error="!!error"
+        :refresh-failed="listRefreshFailed" :release-calendar="releaseCalendar" :save-release-date="saveLibraryReleaseDate" :preview="!initialized" />
     </div>
-    <ListPagination v-if="!bookId" v-model:page="bookPage" v-model:page-size="bookPageSize" :pages="bookPages" :total="matchingBooks.length" />
+    <ListPagination v-if="!bookId && (initialized || books.length)" v-model:page="bookPage" v-model:page-size="bookPageSize" :pages="bookPages" :total="matchingBooks.length" />
     <ShotBookImportDrawer v-if="importOpen && !bookId" @close="closeImport" @imported="openImportedBook" />
     <ShotBatchQueueDialog v-if="queueDialogOpen && !bookId" :release-calendar="releaseCalendar"
       @close="queueDialogOpen = false" @saved="queuePositionSaved" @refresh="refreshLibraryStatus" />

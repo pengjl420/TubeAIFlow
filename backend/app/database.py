@@ -2,6 +2,8 @@ from collections.abc import Generator
 from contextlib import closing
 from datetime import datetime, timezone
 import json
+import logging
+import os
 import sqlite3
 from pathlib import Path
 
@@ -13,7 +15,7 @@ from app.config import DATABASE_PATH
 from app.infrastructure.video_production_triggers import install_video_production_triggers
 
 
-LATEST_SCHEMA_VERSION = 65
+LATEST_SCHEMA_VERSION = 66
 
 
 DATABASE_PATH.parent.mkdir(parents=True, exist_ok=True)
@@ -804,9 +806,12 @@ def _apply_migrations(*, target_version: int = LATEST_SCHEMA_VERSION, backup: bo
     migrations[63] = []
     migrations[64] = []
     migrations[65] = []
+    migrations[66] = []
     with engine.begin() as connection:
         # Explicit BEGIN keeps DDL and the version marker in the same transaction.
         connection.exec_driver_sql("BEGIN IMMEDIATE")
+        if backup and target_version == LATEST_SCHEMA_VERSION and _ready_schema(connection):
+            return
         if backup:
             _backup_database_before_migration()
         empty = target_version == LATEST_SCHEMA_VERSION and not connection.exec_driver_sql(
@@ -855,114 +860,10 @@ def _apply_migrations(*, target_version: int = LATEST_SCHEMA_VERSION, backup: bo
                 _migrate_current_schema(connection)
             if version == 44:
                 _migrate_output_archives(connection)
-            if version == 47 and "dispatch_retries" not in {
-                column["name"] for column in inspect(connection).get_columns("shot_image_jobs")
-            }:
-                connection.exec_driver_sql(
-                    "ALTER TABLE shot_image_jobs ADD COLUMN dispatch_retries INTEGER NOT NULL DEFAULT 0"
-                )
-            if version == 48:
-                SQLModel.metadata.tables["standard_prompt_categories"].create(connection, checkfirst=True)
-                connection.exec_driver_sql(
-                    "ALTER TABLE standard_prompts ADD COLUMN category_id VARCHAR REFERENCES standard_prompt_categories (id)"
-                )
-                connection.exec_driver_sql(
-                    "CREATE INDEX ix_standard_prompts_category_id ON standard_prompts (category_id)"
-                )
-                _seed_standard_prompt_categories(connection)
-            if version == 49:
-                columns = {column["name"] for column in inspect(connection).get_columns("shot_image_jobs")}
-                for name, definition in (
-                    ("remote_missing_since", "FLOAT NOT NULL DEFAULT 0"),
-                    ("generation_retries", "INTEGER NOT NULL DEFAULT 0"),
-                    ("archive_retries", "INTEGER NOT NULL DEFAULT 0"),
-                    ("archive_attempt", "INTEGER NOT NULL DEFAULT 0"),
-                    ("remote_cancel_requested", "BOOLEAN NOT NULL DEFAULT 0"),
-                ):
-                    if name not in columns:
-                        connection.exec_driver_sql(f"ALTER TABLE shot_image_jobs ADD COLUMN {name} {definition}")
-                connection.exec_driver_sql(
-                    "UPDATE shot_image_jobs SET next_check = 1 WHERE status = 'waiting_download'"
-                )
-            if version == 50 and "remote_cancel_requested" not in {
-                column["name"] for column in inspect(connection).get_columns("shot_image_jobs")
-            }:
-                # Some databases were marked v49 before this column was added to that migration.
-                connection.exec_driver_sql(
-                    "ALTER TABLE shot_image_jobs ADD COLUMN remote_cancel_requested BOOLEAN NOT NULL DEFAULT 0"
-                )
-            if version == 52:
-                for table, column, definition in (
-                    ("shot_books", "archive_name", "VARCHAR NOT NULL DEFAULT ''"),
-                    ("shot_image_jobs", "remote_elapsed_ms", "INTEGER"),
-                ):
-                    if column not in {item["name"] for item in inspect(connection).get_columns(table)}:
-                        connection.exec_driver_sql(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
-            if version == 53 and "voice_task_id" not in {
-                column["name"] for column in inspect(connection).get_columns("shot_books")
-            }:
-                connection.exec_driver_sql(
-                    "ALTER TABLE shot_books ADD COLUMN voice_task_id VARCHAR "
-                    "REFERENCES voice_generation_tasks (id) ON DELETE SET NULL"
-                )
-            if version == 54 and "display_name" not in {
-                column["name"] for column in inspect(connection).get_columns("voice_generation_tasks")
-            }:
-                connection.exec_driver_sql(
-                    "ALTER TABLE voice_generation_tasks ADD COLUMN display_name VARCHAR"
-                )
-            if version == 55:
-                SQLModel.metadata.tables["cloud_gpu_instances"].create(connection, checkfirst=True)
-            if version == 56:
-                if "cloud_config_json" not in {item["name"] for item in inspect(connection).get_columns("voice_generation_tasks")}:
-                    connection.exec_driver_sql("ALTER TABLE voice_generation_tasks ADD COLUMN cloud_config_json VARCHAR NOT NULL DEFAULT ''")
-                SQLModel.metadata.tables["cloud_voice_batches"].create(connection, checkfirst=True)
-                if "voice_audio_sha256" not in {item["name"] for item in inspect(connection).get_columns("shot_media_batches")}:
-                    connection.exec_driver_sql("ALTER TABLE shot_media_batches ADD COLUMN voice_audio_sha256 VARCHAR NOT NULL DEFAULT ''")
-            if version == 57:
-                SQLModel.metadata.tables["youtube_download_tasks"].create(connection, checkfirst=True)
-            if version == 58:
-                _migrate_youtube_download_timings(connection)
-            if version == 59:
-                columns = {item["name"] for item in inspect(connection).get_columns("youtube_download_tasks")}
-                if "published_filename" not in columns:
-                    connection.exec_driver_sql("ALTER TABLE youtube_download_tasks ADD COLUMN published_filename VARCHAR")
-            if version == 61:
-                SQLModel.metadata.tables["video_productions"].create(connection, checkfirst=True)
-                SQLModel.metadata.tables["video_production_events"].create(connection, checkfirst=True)
-            if version == 62:
-                for table in ("video_productions", "voice_generation_tasks"):
-                    if "release_date" not in {column["name"] for column in inspect(connection).get_columns(table)}:
-                        connection.exec_driver_sql(f"ALTER TABLE {table} ADD COLUMN release_date VARCHAR")
-            if version == 63:
-                columns = {column["name"] for column in inspect(connection).get_columns("shot_media_batches")}
-                if "queue_sequence" not in columns:
-                    connection.exec_driver_sql(
-                        "ALTER TABLE shot_media_batches ADD COLUMN queue_sequence INTEGER NOT NULL DEFAULT 0"
-                    )
-                connection.exec_driver_sql("""
-                    WITH ordered AS (
-                        SELECT id, ROW_NUMBER() OVER (ORDER BY created_at, id) AS position
-                        FROM shot_media_batches WHERE status = 'queued'
-                    )
-                    UPDATE shot_media_batches
-                    SET queue_sequence = (SELECT position FROM ordered WHERE ordered.id = shot_media_batches.id)
-                    WHERE status = 'queued'
-                """)
-                connection.exec_driver_sql("""
-                    CREATE INDEX IF NOT EXISTS ix_shot_media_batch_queue
-                    ON shot_media_batches (status, queue_sequence, created_at, id)
-                """)
-            if version == 64:
-                columns = {column["name"] for column in inspect(connection).get_columns("shot_books")}
-                if "release_date" not in columns:
-                    connection.exec_driver_sql("ALTER TABLE shot_books ADD COLUMN release_date VARCHAR")
-            if version == 65:
-                connection.exec_driver_sql("DROP INDEX IF EXISTS ix_shot_media_batch_active_port")
-                connection.exec_driver_sql("""
-                    CREATE UNIQUE INDEX ix_shot_media_batch_active_port ON shot_media_batches (port)
-                    WHERE status IN ('images','videos') AND paused = 0
-                """)
+            if 47 <= version <= 54:
+                _upgrade_47_to_54(connection, version)
+            if 55 <= version <= 65:
+                _upgrade_55_to_65(connection, version)
             connection.exec_driver_sql(
                 "INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)",
                 (version, utc_now_iso()),
@@ -972,7 +873,122 @@ def _apply_migrations(*, target_version: int = LATEST_SCHEMA_VERSION, backup: bo
             SQLModel.metadata.create_all(connection)
             install_video_production_triggers(connection)
             _install_referential_integrity_triggers(connection)
+            _install_list_state(connection)
             _validate_database(connection)
+
+
+def _upgrade_47_to_54(connection, version: int) -> None:
+    if version == 47 and "dispatch_retries" not in {
+        column["name"] for column in inspect(connection).get_columns("shot_image_jobs")
+    }:
+        connection.exec_driver_sql(
+            "ALTER TABLE shot_image_jobs ADD COLUMN dispatch_retries INTEGER NOT NULL DEFAULT 0"
+        )
+    if version == 48:
+        SQLModel.metadata.tables["standard_prompt_categories"].create(connection, checkfirst=True)
+        connection.exec_driver_sql(
+            "ALTER TABLE standard_prompts ADD COLUMN category_id VARCHAR REFERENCES standard_prompt_categories (id)"
+        )
+        connection.exec_driver_sql(
+            "CREATE INDEX ix_standard_prompts_category_id ON standard_prompts (category_id)"
+        )
+        _seed_standard_prompt_categories(connection)
+    if version == 49:
+        columns = {column["name"] for column in inspect(connection).get_columns("shot_image_jobs")}
+        for name, definition in (
+            ("remote_missing_since", "FLOAT NOT NULL DEFAULT 0"),
+            ("generation_retries", "INTEGER NOT NULL DEFAULT 0"),
+            ("archive_retries", "INTEGER NOT NULL DEFAULT 0"),
+            ("archive_attempt", "INTEGER NOT NULL DEFAULT 0"),
+            ("remote_cancel_requested", "BOOLEAN NOT NULL DEFAULT 0"),
+        ):
+            if name not in columns:
+                connection.exec_driver_sql(f"ALTER TABLE shot_image_jobs ADD COLUMN {name} {definition}")
+        connection.exec_driver_sql(
+            "UPDATE shot_image_jobs SET next_check = 1 WHERE status = 'waiting_download'"
+        )
+    if version == 50 and "remote_cancel_requested" not in {
+        column["name"] for column in inspect(connection).get_columns("shot_image_jobs")
+    }:
+        # Some databases were marked v49 before this column was added to that migration.
+        connection.exec_driver_sql(
+            "ALTER TABLE shot_image_jobs ADD COLUMN remote_cancel_requested BOOLEAN NOT NULL DEFAULT 0"
+        )
+    if version == 52:
+        for table, column, definition in (
+            ("shot_books", "archive_name", "VARCHAR NOT NULL DEFAULT ''"),
+            ("shot_image_jobs", "remote_elapsed_ms", "INTEGER"),
+        ):
+            if column not in {item["name"] for item in inspect(connection).get_columns(table)}:
+                connection.exec_driver_sql(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+    if version == 53 and "voice_task_id" not in {
+        column["name"] for column in inspect(connection).get_columns("shot_books")
+    }:
+        connection.exec_driver_sql(
+            "ALTER TABLE shot_books ADD COLUMN voice_task_id VARCHAR "
+            "REFERENCES voice_generation_tasks (id) ON DELETE SET NULL"
+        )
+    if version == 54 and "display_name" not in {
+        column["name"] for column in inspect(connection).get_columns("voice_generation_tasks")
+    }:
+        connection.exec_driver_sql(
+            "ALTER TABLE voice_generation_tasks ADD COLUMN display_name VARCHAR"
+        )
+
+
+def _upgrade_55_to_65(connection, version: int) -> None:
+    if version == 55:
+        SQLModel.metadata.tables["cloud_gpu_instances"].create(connection, checkfirst=True)
+    if version == 56:
+        if "cloud_config_json" not in {item["name"] for item in inspect(connection).get_columns("voice_generation_tasks")}:
+            connection.exec_driver_sql("ALTER TABLE voice_generation_tasks ADD COLUMN cloud_config_json VARCHAR NOT NULL DEFAULT ''")
+        SQLModel.metadata.tables["cloud_voice_batches"].create(connection, checkfirst=True)
+        if "voice_audio_sha256" not in {item["name"] for item in inspect(connection).get_columns("shot_media_batches")}:
+            connection.exec_driver_sql("ALTER TABLE shot_media_batches ADD COLUMN voice_audio_sha256 VARCHAR NOT NULL DEFAULT ''")
+    if version == 57:
+        SQLModel.metadata.tables["youtube_download_tasks"].create(connection, checkfirst=True)
+    if version == 58:
+        _migrate_youtube_download_timings(connection)
+    if version == 59:
+        columns = {item["name"] for item in inspect(connection).get_columns("youtube_download_tasks")}
+        if "published_filename" not in columns:
+            connection.exec_driver_sql("ALTER TABLE youtube_download_tasks ADD COLUMN published_filename VARCHAR")
+    if version == 61:
+        SQLModel.metadata.tables["video_productions"].create(connection, checkfirst=True)
+        SQLModel.metadata.tables["video_production_events"].create(connection, checkfirst=True)
+    if version == 62:
+        for table in ("video_productions", "voice_generation_tasks"):
+            if "release_date" not in {column["name"] for column in inspect(connection).get_columns(table)}:
+                connection.exec_driver_sql(f"ALTER TABLE {table} ADD COLUMN release_date VARCHAR")
+    if version == 63:
+        columns = {column["name"] for column in inspect(connection).get_columns("shot_media_batches")}
+        if "queue_sequence" not in columns:
+            connection.exec_driver_sql(
+                "ALTER TABLE shot_media_batches ADD COLUMN queue_sequence INTEGER NOT NULL DEFAULT 0"
+            )
+        connection.exec_driver_sql("""
+            WITH ordered AS (
+                SELECT id, ROW_NUMBER() OVER (ORDER BY created_at, id) AS position
+                FROM shot_media_batches WHERE status = 'queued'
+            )
+            UPDATE shot_media_batches
+            SET queue_sequence = (SELECT position FROM ordered WHERE ordered.id = shot_media_batches.id)
+            WHERE status = 'queued'
+        """)
+        connection.exec_driver_sql("""
+            CREATE INDEX IF NOT EXISTS ix_shot_media_batch_queue
+            ON shot_media_batches (status, queue_sequence, created_at, id)
+        """)
+    if version == 64:
+        columns = {column["name"] for column in inspect(connection).get_columns("shot_books")}
+        if "release_date" not in columns:
+            connection.exec_driver_sql("ALTER TABLE shot_books ADD COLUMN release_date VARCHAR")
+    if version == 65:
+        connection.exec_driver_sql("DROP INDEX IF EXISTS ix_shot_media_batch_active_port")
+        connection.exec_driver_sql("""
+            CREATE UNIQUE INDEX ix_shot_media_batch_active_port ON shot_media_batches (port)
+            WHERE status IN ('images','videos') AND paused = 0
+        """)
 
 
 def _migrate_youtube_download_timings(connection) -> None:
@@ -1305,8 +1321,114 @@ def _install_referential_integrity_triggers(connection) -> None:
             )
 
 
+_LIST_SOURCES = {
+    "voice_generation_tasks": ("voice", "books", "productions"),
+    "video_productions": ("voice", "books", "productions"),
+    "shot_books": ("books", "productions"),
+    "shot_media_batches": ("books", "productions"),
+    "video_plans": ("voice",),
+    "video_transcript_segments": ("voice",),
+    "voice_profiles": ("voice",),
+    "cloud_voice_batches": ("voice",),
+}
+
+
+def _install_segment_counts(connection) -> None:
+    # Rebuild only during migration or recovery. Triggers share the writer transaction,
+    # including cloud results, local re-segmentation and rollbacks.
+    connection.exec_driver_sql("DELETE FROM voice_segment_counts")
+    connection.exec_driver_sql("""
+        INSERT INTO voice_segment_counts(plan_id, total, done)
+        SELECT plan_id, COUNT(*), COUNT(audio_path) FROM video_transcript_segments GROUP BY plan_id
+    """)
+    remove = """
+        UPDATE voice_segment_counts SET total=total-1, done=done-(OLD.audio_path IS NOT NULL)
+        WHERE plan_id=OLD.plan_id;
+        DELETE FROM voice_segment_counts WHERE plan_id=OLD.plan_id AND total=0;
+    """
+    add = """
+        INSERT INTO voice_segment_counts(plan_id,total,done) VALUES(NEW.plan_id,1,NEW.audio_path IS NOT NULL)
+        ON CONFLICT(plan_id) DO UPDATE SET total=total+1, done=done+excluded.done;
+    """
+    for operation, sql in (("INSERT", add), ("DELETE", remove), ("UPDATE OF plan_id, audio_path", remove + add)):
+        connection.exec_driver_sql(f"""
+            CREATE TRIGGER IF NOT EXISTS segment_counts_{operation.split()[0]}
+            AFTER {operation} ON video_transcript_segments BEGIN {sql} END
+        """)
+
+
+def _install_list_state(connection) -> None:
+    connection.exec_driver_sql("""
+        CREATE INDEX IF NOT EXISTS ix_shot_jobs_batch_started
+        ON shot_image_jobs(batch_id, started_at) WHERE started_at > 0
+    """)
+    _install_segment_counts(connection)
+    connection.exec_driver_sql("""
+        CREATE TABLE IF NOT EXISTS list_state (
+            id INTEGER PRIMARY KEY CHECK(id=1), identity TEXT NOT NULL,
+            voice INTEGER DEFAULT 0, books INTEGER DEFAULT 0, productions INTEGER DEFAULT 0,
+            clean INTEGER DEFAULT 1
+        )
+    """)
+    connection.exec_driver_sql("INSERT OR IGNORE INTO list_state(id,identity) VALUES(1,hex(randomblob(16)))")
+    connection.exec_driver_sql("UPDATE list_state SET voice=voice+1, books=books+1, productions=productions+1")
+    for op in ("INSERT", "DELETE", "UPDATE OF batch_id, started_at"):
+        name = op.split()[0]
+        connection.exec_driver_sql(f"""
+            CREATE TRIGGER IF NOT EXISTS revision_jobs_{name} AFTER {op} ON shot_image_jobs
+            BEGIN UPDATE list_state SET productions=productions+1 WHERE id=1; END
+        """)
+    for table, domains in _LIST_SOURCES.items():
+        changes = ", ".join(f"{key}={key}+1" for key in domains)
+        for operation in ("INSERT", "UPDATE", "DELETE"):
+            connection.exec_driver_sql(f"""
+                CREATE TRIGGER IF NOT EXISTS revision_{table}_{operation} AFTER {operation} ON {table}
+                BEGIN UPDATE list_state SET {changes} WHERE id=1; END
+            """)
+
+
+def _ready_schema(connection) -> bool:
+    objects = set(connection.exec_driver_sql("SELECT name FROM sqlite_schema").scalars())
+    required = {"schema_migrations", "list_state", "ix_shot_jobs_batch_started",
+                "video_production_link_excel", "video_production_voice_status", "video_production_batch_status"}
+    required.update(f"segment_counts_{op}" for op in ("INSERT", "UPDATE", "DELETE"))
+    required.update(f"revision_jobs_{op}" for op in ("INSERT", "UPDATE", "DELETE"))
+    required.update(f"fk_voice_generation_tasks_voice_profile_id_voice_profiles_{op}" for op in ("insert", "update"))
+    required.update(f"revision_{table}_{op}" for table in _LIST_SOURCES for op in ("INSERT", "UPDATE", "DELETE"))
+    if not required.union(SQLModel.metadata.tables).issubset(objects):
+        return False
+    if connection.exec_driver_sql("SELECT MAX(version) FROM schema_migrations").scalar() != LATEST_SCHEMA_VERSION:
+        return False
+    return connection.exec_driver_sql("SELECT clean FROM list_state WHERE id=1").scalar() == 1
+
+
+def mark_shutdown(clean: bool) -> None:
+    with engine.begin() as connection:
+        connection.exec_driver_sql("UPDATE list_state SET clean=? WHERE id=1", (int(clean),))
+
+
+def _enable_local_wal() -> None:
+    # WAL requires shared memory on a local filesystem. Skip network and removable drives.
+    if os.name != "nt" or not engine.url.database or engine.url.database == ":memory:":
+        return
+    import ctypes
+    from sqlalchemy.exc import OperationalError
+
+    path = _engine_database_path().resolve()
+    if not path.anchor or ctypes.windll.kernel32.GetDriveTypeW(path.anchor) != 3:
+        return
+    try:
+        with engine.connect() as connection:
+            mode = connection.exec_driver_sql("PRAGMA journal_mode=WAL").scalar()
+            if mode != "wal":
+                logging.getLogger(__name__).warning("SQLite retained journal mode %s", mode)
+    except OperationalError:
+        logging.getLogger(__name__).warning("Could not switch SQLite to WAL", exc_info=True)
+
+
 def create_db_and_tables() -> None:
     _apply_migrations(backup=True)
+    _enable_local_wal()
 
 
 def _engine_database_path() -> Path:

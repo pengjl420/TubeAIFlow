@@ -26,7 +26,7 @@ from app.services import cloud_gpu
 from app.services.narration import cloud_voice, forced_subtitles, tts_service, voice_profile_service
 from app.services.narration.transcript_segments import plan_transcript, split_transcript_lines, valid_segment_length
 from app.services.narration.output_paths import voice_output_directory
-from app.services.narration.tts_checkpoint import checkpoint_progress
+from app.services.narration.tts_checkpoint import checkpoint_durations
 from app.shared.time import elapsed_seconds, utc_now_iso
 
 
@@ -234,16 +234,17 @@ def serialize_task(session: Session, task: VoiceGenerationTask) -> dict:
                 for segment in saved_segments
                 if segment.audio_path
             }
+        progress = checkpoint_durations(output_dir, len(lines)) if not task.cloud_config_json and task.status != "completed" else None
         stem = Path(task.output_filename).stem
         data["segments"] = [
             {
                 "index": index,
                 "text": line,
                 "filename": f"{stem}_{index:04d}.wav",
-                "duration": result_by_index.get(index, {}).get("duration"),
+                "duration": result_by_index.get(index, {}).get("duration") or (progress or {}).get(index),
                 "audio_url": (
                     f"/api/tools/voice-generation/tasks/{task.id}/segments/{index}/audio"
-                    if index in result_by_index
+                    if index in result_by_index or index in (progress or {})
                     else None
                 ),
             }
@@ -252,7 +253,7 @@ def serialize_task(session: Session, task: VoiceGenerationTask) -> dict:
         data["segment_count"] = len(lines)
         data["completed_segments"] = None
         if task.status != "completed":
-            data["completed_segments"] = len(result_by_index) if task.cloud_config_json else checkpoint_progress(output_dir, len(lines))
+            data["completed_segments"] = len(result_by_index) if task.cloud_config_json else (len(progress) if progress is not None else None)
             if data["completed_segments"] is None and task.status == "running" and task.started_at:
                 data["completed_segments"] = _completed_segments(output_dir, task.started_at, len(lines))
         return data

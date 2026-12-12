@@ -10,6 +10,9 @@ from sqlmodel import Session, select
 
 from app.api.video_productions import ReleaseDateInput, set_production_release_date
 from app.database import get_session
+from app.config import get_settings
+from app.services.narration.output_paths import voice_output_directory
+from app.services.narration.tts_checkpoint import checkpoint_audio_path
 from app.models.video_production import VideoProduction
 from app.models.voice_generation import VoiceGenerationTask
 from app.services.narration import forced_subtitles, voice_generation_queue
@@ -173,7 +176,7 @@ def get_segment_audio(
     session: Session = Depends(get_session),
 ):
     task = session.get(VoiceGenerationTask, task_id)
-    if not task or (task.status != "completed" and not task.cloud_config_json) or segment_index < 1:
+    if not task or segment_index < 1:
         raise HTTPException(status_code=404, detail={"success": False, "error": "分段音频不存在"})
     filename = f"{Path(task.output_filename).stem}_{segment_index:04d}.wav"
     if task.plan_id:
@@ -182,7 +185,10 @@ def get_segment_audio(
         path = Path(segment.audio_path) if segment and segment.audio_path else Path()
     if not task.plan_id or (not task.cloud_config_json and path.parent.name != "aligned-segments"):
         path = Path(task.output_path).parent / "segments" / filename if task.output_path else Path()
-    if not path.is_file():
+    if task.status != "completed" and not task.cloud_config_json:
+        directory = voice_output_directory(get_settings().workspace_dir, task.id, task.output_filename)
+        path = checkpoint_audio_path(directory, Path(filename).stem)
+    if not path or not path.is_file():
         raise HTTPException(status_code=404, detail={"success": False, "error": "分段音频不存在"})
     disposition = "attachment" if download else "inline"
     return FileResponse(

@@ -1,3 +1,4 @@
+import re
 from hashlib import sha256
 from io import BytesIO
 from zipfile import ZipFile
@@ -16,7 +17,6 @@ SHEETS = (
     ("参考资产", BookAsset),
     ("镜头字幕", BookShotCue),
     ("镜头参考", BookShotAsset),
-    ("校验问题", BookIssue),
 )
 METADATA = {
     "schema_version", "project_title", "source_kind", "source_name", "source_sha256",
@@ -69,14 +69,15 @@ def _table(workbook, sheet, model, book_id):
                         raise ValueError(key)
         except (ValueError, TypeError, OverflowError) as exc:
             raise ValueError(f"「{sheet}」第 {number} 行字段无效") from exc
-        if model is BookIssue:
-            values["issue_order"] = number
         key = tuple(values[column.name] for column in model.__table__.primary_key if column.name != "book_id")
         if key in seen:
             raise ValueError(f"「{sheet}」第 {number} 行主键重复")
         seen.add(key)
         result.append({"book_id": book_id, **values})
     return result
+
+
+MAX_SHOT_DURATION_MS = 15_000
 
 
 def _validate(tables):
@@ -91,6 +92,8 @@ def _validate(tables):
         for row_id, row in group.items():
             if row["end_ms"] <= row["start_ms"]:
                 raise ValueError(f"{row_id} 的起止时间无效")
+            if row["end_ms"] - row["start_ms"] > MAX_SHOT_DURATION_MS:
+                raise ValueError(f"{row_id} 的时长超过 {MAX_SHOT_DURATION_MS:,} ms")
     for shot_id, shot in shots.items():
         source = shot["visual_source"]
         if shot["duration_ms"] != shot["end_ms"] - shot["start_ms"]:
@@ -112,9 +115,42 @@ def _validate(tables):
         shot = shots.get(row["shot_id"])
         if not shot or shot["visual_source"] != "generate_image" or row["asset_id"] not in assets:
             raise ValueError(f"{row['shot_id']} 的参考资产关联无效")
-    for row in tables[BookIssue]:
-        if row["severity"] != "warning":
-            raise ValueError(f"校验问题 {row['object_id']} / {row['code']}：{row['detail']}")
+    # Older workbooks can report shorter limits. The original timestamps were checked above.
+    tables[BookIssue] = [
+        row for row in tables[BookIssue]
+        if not (row["code"] in {"SOURCE_CUE_OVER_10S", "SOURCE_CUE_OVER_12S"} and row["object_id"] in cues)
+        and not (row["code"] == "SHOT_OVER_10S_SOURCE_PINCH" and row["object_id"] in shots)
+        and not (
+            row["code"] == "UNSPLITTABLE_CUE"
+            and (row["object_id"] in shots or row["object_id"] in cues)
+            and re.search(r">\s*(?:10|12),?000\s*ms\b", row["detail"] or "", re.IGNORECASE)
+        )
+    ]
+
+
+def _issue_rows(workbook, book_id):
+    sheet = "校验问题"
+    if sheet not in workbook.sheetnames:
+        return []
+    worksheet = workbook[sheet]
+    worksheet.reset_dimensions()
+    rows = worksheet.iter_rows(max_col=64)
+    headers = [str(cell.value or "").strip() for cell in next(rows, ())]
+    fields = ("severity", "object_id", "code", "detail")
+    if any(headers.count(field) != 1 for field in fields):
+        return []
+    positions = [headers.index(field) for field in fields]
+    result = []
+    for number, cells in enumerate(rows, 2):
+        if number > 50001:
+            break
+        selected = [cells[index] for index in positions]
+        if any(cell.data_type in {"f", "e"} or cell.value is None for cell in selected):
+            continue
+        values = [str(cell.value).strip() for cell in selected]
+        if all(values):
+            result.append({"book_id": book_id, "issue_order": number, **dict(zip(fields, values))})
+    return result
 
 
 def parse_shot_book(data: bytes, filename: str):
@@ -146,6 +182,7 @@ def parse_shot_book(data: bytes, filename: str):
             id=book_id, workbook_name=filename, **{key: metadata[key] for key in METADATA}
         )
         tables = {model: _table(workbook, sheet, model, book_id) for sheet, model in SHEETS}
+        tables[BookIssue] = _issue_rows(workbook, book_id)
         _validate(tables)
         return book, tables
     except ValueError:

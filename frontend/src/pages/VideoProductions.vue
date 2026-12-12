@@ -25,12 +25,12 @@ const labels: Record<string, string> = {
   ...filters, completed: '已完成', queued: '排队中', paused: '已暂停', failed: '失败', cancelled: '已终止',
   images: '生成图片中', videos: '生成视频中', merge_pending: '等待合并', merging: '合并中',
   merge_failed: '合并失败', succeeded: '已合并', linked: '更新关联', created: '创建记录',
-  published: '已发布', unpublished: '删除链接', youtube_link_updated: '更新链接',
+  published: '已发布', unpublished: '撤销上传标记', youtube_link_updated: '更新链接',
   release_date_updated: '修改发布日期',
 }
 const nextActions: Record<Stage, string> = {
   voice: '等待配音', excel: '制作并导入分镜 Excel', batch: '创建批量生成任务',
-  edit: '剪辑并导出成片', upload: '上传后填写 YouTube 视频链接',
+  edit: '剪辑并导出成片', upload: '上传后可手动标记，视频链接选填',
 }
 const records = ref<Production[]>([])
 const query = ref('')
@@ -405,7 +405,7 @@ onUnmounted(() => { window.clearInterval(timer); detailRevision++ })
               <td class="prod-status-cell"><span class="taf-status" :data-status="tone(row.status === 'attention' ? row.stages[row.active_stage].status : row.status)">{{ row.status === 'attention' ? '需处理' : stageText(row, row.active_stage) }}</span>
                 <small>{{ rowHint(row) }}</small></td>
               <td><div class="prod-jumps">
-                <button v-if="row.active_stage === 'upload' && !row.youtube_url" class="prod-link" @click="open(row, true)">填写链接</button>
+                <button v-if="row.active_stage === 'upload' && !row.youtube_url" class="prod-link" @click="open(row, true)">{{ row.published_at ? '补充链接' : '标记已上传' }}</button>
                 <RouterLink v-if="row.batch_available" :to="bookLink(row, true)">查看批次 <ArrowUpRight :size="13" /></RouterLink>
                 <RouterLink v-else-if="row.book_available" :to="bookLink(row)">查看分镜 <ArrowUpRight :size="13" /></RouterLink>
                 <RouterLink v-if="row.voice_available && !row.youtube_url" :to="voiceLink(row)">查看配音 <ArrowUpRight :size="13" /></RouterLink>
@@ -464,7 +464,7 @@ onUnmounted(() => { window.clearInterval(timer); detailRevision++ })
               <span class="prod-node" :data-status="detail.stages[stage].status">
                 <Check v-if="detail.stages[stage].status === 'completed'" :size="14" /><span v-else>•</span>
               </span>
-              <article :class="{ current: detail.active_stage === stage && !detail.youtube_url }">
+              <article :class="{ current: detail.active_stage === stage && !detail.published_at }">
                 <header><strong>{{ stageNames[stage] }}</strong><span class="taf-status" :data-status="tone(detail.stages[stage].status)">{{ stageText(detail, stage) }}</span></header>
                 <p v-if="detail.stages[stage].error" class="stage-error">{{ detail.stages[stage].error }}</p>
                 <p v-if="stage !== 'upload' || detail.active_stage !== 'upload' || detail.youtube_url">{{ stageHint(detail, stage) }}</p>
@@ -482,14 +482,14 @@ onUnmounted(() => { window.clearInterval(timer); detailRevision++ })
                 <button v-if="stage === 'edit' && detail.active_stage === 'edit'" id="production-complete-export" class="prod-button primary prod-stage-action"
                   type="button" :disabled="saving" @click="completeExport">标记剪映导出完成</button>
                 <form v-if="stage === 'upload' && detail.active_stage === 'upload'" class="prod-form prod-stage-action" @submit.prevent="saveYoutubeLink">
-                  <label>YouTube 视频链接
-                    <input id="production-youtube-url" v-model.trim="youtube" type="url" required maxlength="2048"
+                  <label>YouTube 视频链接（选填）
+                    <input id="production-youtube-url" v-model.trim="youtube" type="url" maxlength="2048"
                       :disabled="saving" placeholder="https://www.youtube.com/watch?v=…" />
                   </label>
                   <div class="prod-jumps">
-                    <button class="prod-button primary" type="submit" :disabled="saving || !youtube || youtube === detail.youtube_url">保存链接</button>
-                    <button v-if="detail.youtube_url" class="prod-button" type="button" :disabled="saving"
-                      @click="deleteYoutubeLink">删除链接</button>
+                    <button class="prod-button primary" type="submit" :disabled="saving || (!!detail.published_at && (!youtube || youtube === detail.youtube_url))">{{ detail.published_at ? '保存链接' : '标记已上传' }}</button>
+                    <button v-if="detail.published_at" class="prod-button" type="button" :disabled="saving"
+                      @click="deleteYoutubeLink">撤销上传标记</button>
                   </div>
                 </form>
               </article>
@@ -552,7 +552,7 @@ onUnmounted(() => { window.clearInterval(timer); detailRevision++ })
       <footer class="prod-footer">
         <template v-if="mode === 'detail' && detail">
           <button class="prod-button" :disabled="saving" @click="openLinks(detail)"><Link2 :size="15" /> 编辑关联</button>
-          <button v-if="!detail.youtube_url && editable.length && !['edit', 'upload'].includes(detail.active_stage)"
+          <button v-if="!detail.published_at && editable.length && !['edit', 'upload'].includes(detail.active_stage)"
             class="prod-button" :disabled="saving" @click="openProgress">调整进度</button>
         </template>
         <template v-else>

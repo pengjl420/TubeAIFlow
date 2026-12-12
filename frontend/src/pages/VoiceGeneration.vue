@@ -630,6 +630,14 @@ async function deleteTask(task: VoiceGenerationTask) {
 }
 
 const formatDate = (value: string | null) => value ? new Date(value).toLocaleString() : '—'
+function transcriptCount(text: string, language: VoiceGenerationTask['language']) {
+  if (language === 'en-US') {
+    const words = text.match(/(?:[a-z]\.){2,}|\d+(?:[.,]\d+)+|[\p{L}\p{N}]+(?:['’-][\p{L}\p{N}]+)*/giu)
+    return `${words?.length ?? 0} 词`
+  }
+  return `${text.match(/[\p{L}\p{N}]/gu)?.length ?? 0} 字`
+}
+
 function formatDuration(value: number | null | undefined) {
   if (value === null || value === undefined) return '—'
   const seconds = Number(value)
@@ -801,7 +809,6 @@ onBeforeUnmount(() => {
           <div v-if="task.status === 'completed' && task.audio_url" class="full-audio">
             <div class="full-audio-info">
               <strong>完整音频 · {{ formatDuration(task.duration) }}</strong>
-              <small>{{ task.output_filename }}</small>
             </div>
             <audio controls preload="none" :aria-label="`试听 ${task.output_filename}`" :src="voiceGenerationAudioUrl(task)"
               @play="audioStarted" @error="audioErrors[task.id] = true" @loadedmetadata="delete audioErrors[task.id]" />
@@ -823,9 +830,9 @@ onBeforeUnmount(() => {
           <footer class="task-footer">
             <div class="task-controls">
               <div class="task-actions">
-                <button v-if="(task.status === 'completed' || (task.execution === 'cloud' && task.completed_segments)) && taskSegments(task).length"
+                <button v-if="taskSegments(task).length"
                   class="voice-button compact" type="button" aria-haspopup="dialog" @click="openTaskDrawer(task, 'segments')">
-                  <AudioLines :size="15" /> 分段音频
+                  <AudioLines :size="15" /> 分段进度
                 </button>
                 <button class="voice-button compact" type="button" aria-haspopup="dialog" @click="openTaskDrawer(task, 'details')">
                   <FileText :size="15" /> 任务详情与逐字稿
@@ -833,6 +840,7 @@ onBeforeUnmount(() => {
                 <button v-if="task.status === 'queued' || task.status === 'running'" class="voice-button compact" type="button" :disabled="operationBusy" @click="pauseTask(task)"><Pause :size="14" /> {{ operatingTaskId === task.id ? '正在处理…' : '暂停' }}</button>
                 <button v-if="task.status === 'paused' || task.status === 'failed'" class="voice-button compact" type="button" :disabled="operationBusy" @click="resumeTask(task)"><RotateCcw :size="14" /> {{ operatingTaskId === task.id ? '正在处理…' : task.status === 'failed' ? '重试' : '继续' }}</button>
               </div>
+              <time :datetime="task.created_at">创建于 {{ formatDate(task.created_at) }}</time>
               <div class="task-menu" @keydown.esc.stop="closeTaskMenu(true)">
                 <button class="voice-button compact square" type="button" :aria-label="`更多操作：${task.display_name}`"
                   :aria-expanded="taskMenuId === task.id" :aria-controls="taskMenuId === task.id ? `task-menu-${task.id}` : undefined"
@@ -846,7 +854,6 @@ onBeforeUnmount(() => {
                 </div>
               </div>
             </div>
-            <time :datetime="task.created_at">创建于 {{ formatDate(task.created_at) }}</time>
           </footer>
         </article>
       </div>
@@ -1012,18 +1019,21 @@ onBeforeUnmount(() => {
           <button class="voice-button square compact" type="button" aria-label="关闭任务详情" @click="closeTaskDrawer()"><X :size="18" /></button>
         </header>
         <div class="task-drawer-tabs" role="group" aria-label="任务内容">
-          <button v-if="drawerTask.status === 'completed' && drawerTask.audio_url && taskSegments(drawerTask).length"
-            class="voice-button" type="button" :aria-pressed="taskPanel === 'segments'" @click="selectTaskPanel('segments')">分段音频</button>
+          <button v-if="taskSegments(drawerTask).length"
+            class="voice-button" type="button" :aria-pressed="taskPanel === 'segments'" @click="selectTaskPanel('segments')">分段进度</button>
           <button class="voice-button" type="button" :aria-pressed="taskPanel === 'details'" @click="selectTaskPanel('details')">任务详情与逐字稿</button>
         </div>
         <div class="plan-drawer-body">
           <div v-if="taskPanel === 'segments'" class="segment-results">
-            <div v-for="segment in pagedTaskSegments(drawerTask)" :key="segment.index" class="segment-result">
+            <div v-for="segment in pagedTaskSegments(drawerTask)" :key="drawerTask.id + '/' + segment.index" class="segment-result">
               <div class="segment-meta">
                 <strong>第 {{ segment.index }} 段</strong>
                 <small>{{ formatDuration(segment.duration) }}</small>
               </div>
-              <p class="segment-transcript">{{ segment.text }}</p>
+              <details class="segment-text-details">
+                <summary>逐字稿 · {{ transcriptCount(segment.text, drawerTask.language) }}</summary>
+                <p class="segment-transcript">{{ segment.text }}</p>
+              </details>
               <div v-if="segment.audio_url" class="segment-audio">
                 <audio controls preload="none" :aria-label="`试听第 ${segment.index} 段`" :src="voiceGenerationSegmentAudioUrl(segment)"
                   @play="audioStarted" @error="audioErrors[drawerTask.id + '/' + segment.index] = true" @loadedmetadata="delete audioErrors[drawerTask.id + '/' + segment.index]" />
@@ -1052,7 +1062,7 @@ onBeforeUnmount(() => {
           </div>
         </div>
         <footer v-if="taskPanel === 'segments' || drawerCopyFeedback" class="task-drawer-footer">
-          <span v-if="taskPanel === 'segments'">共 {{ taskSegments(drawerTask).length }} 段</span>
+          <span v-if="taskPanel === 'segments'">共 {{ taskSegments(drawerTask).length }} 段 · 已生成配音 {{ formatDuration(drawerTask.duration || taskSegments(drawerTask).reduce((total, segment) => total + (segment.duration ?? 0), 0)) }}</span>
           <span role="status">{{ drawerCopyFeedback }}</span>
         </footer>
       </template>
@@ -1214,7 +1224,7 @@ onBeforeUnmount(() => {
 .warning { background: #fff8ed; color: #79501c; }
 
 .empty { background: #f5f8fc; border-radius: 10px; color: var(--voice-muted); font-size: 14px; padding: 30px 14px; text-align: center; }
-.task-list { display: grid; gap: 16px; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.task-list { align-items: start; display: grid; gap: 10px; grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .task-card {
   background: #fff;
   border: 1px solid var(--voice-border);
@@ -1232,7 +1242,7 @@ onBeforeUnmount(() => {
 .task-heading { align-items: flex-start; display: flex; flex-wrap: wrap; gap: 8px 14px; justify-content: space-between; }
 .task-badges { align-items: center; display: flex; gap: 6px; margin-inline-start: auto; }
 .task-title { flex: 1 1 160px; min-width: 0; overflow-wrap: anywhere; }
-.task-title h3 { font-size: 18px; margin: 0; }
+.task-title h3 { font-size: 16px; line-height: 1.35; margin: 0; }
 .task-title p { color: var(--voice-muted); font-size: 13px; margin: 4px 0 0; }
 .voice-generation-progress, .task-waiting {
   background: var(--voice-inset);
@@ -1240,13 +1250,14 @@ onBeforeUnmount(() => {
   min-height: 72px;
   padding: 13px;
 }
-.voice-generation-progress { align-content: center; display: grid; gap: 10px; }
+.voice-generation-progress { align-content: center; display: grid; gap: 4px; }
 .task-waiting { align-items: center; color: var(--voice-muted); display: flex; font-size: 13px; gap: 8px; justify-content: center; }
 .voice-generation-progress > div { color: #234475; display: flex; flex-wrap: wrap; font-size: 13px; gap: 4px 10px; justify-content: space-between; }
 .voice-generation-progress strong { font-variant-numeric: tabular-nums; }
 .voice-generation-progress progress { accent-color: var(--voice-accent); display: block; height: 8px; width: 100%; }
-.task-footer { color: var(--voice-muted); display: grid; font-size: 12px; gap: 12px; margin-top: auto; }
-.task-controls { align-items: flex-start; display: flex; gap: 8px; justify-content: space-between; }
+.task-footer { color: var(--voice-muted); display: grid; font-size: 12px; gap: 4px; }
+.task-controls { align-items: center; display: flex; flex-wrap: wrap; gap: 6px 8px; }
+.task-controls time { margin-inline-start: auto; }
 .task-actions, .pager { align-items: center; display: flex; flex-wrap: wrap; gap: 7px; }
 .task-menu { flex-shrink: 0; position: relative; }
 .task-menu > button[aria-expanded="true"] { border-color: var(--voice-accent); color: var(--voice-accent); }
@@ -1300,12 +1311,16 @@ onBeforeUnmount(() => {
 .full-audio-info { grid-column: 1 / -1; min-width: 0; overflow-wrap: anywhere; }
 .full-audio strong { font-size: 13px; }
 .full-audio small { display: block; }
+.task-card .compact { min-height: 28px; padding: 3px 7px; }
+.task-card audio { height: 32px; }
 .voice-page audio { display: block; height: 38px; min-width: 0; width: 100%; }
 .audio-error { grid-column: 1 / -1; }
 .subtitle-actions { grid-column: 1 / -1; }
 .subtitle-actions:empty { display: none; }
 .subtitle-status { align-items: center; color: var(--voice-muted); display: inline-flex; font-size: 13px; gap: 6px; }
 .segment-results { display: grid; gap: 12px; }
+.segment-text-details summary { cursor: pointer; }
+.segment-text-details[open] summary { margin-bottom: 8px; }
 .segment-result { border: 1px solid var(--voice-border); border-radius: 12px; display: grid; gap: 10px; padding: 14px; }
 .segment-meta { align-items: center; display: flex; font-size: 15px; gap: 6px; justify-content: space-between; }
 .segment-meta small { background: var(--voice-inset); border-radius: 7px; font-variant-numeric: tabular-nums; padding: 3px 7px; }
@@ -1317,8 +1332,10 @@ onBeforeUnmount(() => {
   .task-list { grid-template-columns: minmax(0, 1fr); }
 }
 @container (min-width: 510px) {
-  .full-audio { grid-template-columns: minmax(110px, .7fr) minmax(235px, 1.3fr) auto; }
-  .full-audio-info { grid-column: auto; }
+  .full-audio { grid-template-columns: minmax(80px, .65fr) minmax(180px, 1.35fr) auto auto; }
+  .full-audio-info, .subtitle-actions { grid-column: auto; }
+  .audio-error { order: 1; }
+  .task-footer time { font-size: 11px; }
 }
 @container (max-width: 320px) {
   .full-audio audio { grid-column: 1 / -1; }

@@ -179,11 +179,15 @@ def test_lifecycle(tmp_path, monkeypatch):
             record_id, productions.ProgressInput(stage="edit", status="completed"), session,
         )["data"]
         assert entry["active_stage"] == "upload"
-        with pytest.raises(HTTPException, match="填写 YouTube 视频链接"):
+        with pytest.raises(HTTPException, match="上传标记按钮"):
             productions.update_progress(record_id, productions.ProgressInput(stage="upload", status="completed"), session)
         session.rollback()
         with pytest.raises(HTTPException, match="有效的 YouTube"):
             productions.publish(record_id, productions.PublishInput(url="https://example.com/123"), session)
+        marked = productions.publish(record_id, productions.PublishInput(), session)["data"]
+        assert marked["status"] == "published"
+        assert marked["youtube_url"] is None
+        assert productions.undo_publication(record_id, session)["data"]["published_at"] is None
         published = productions.publish(
             record_id, productions.PublishInput(url="https://youtu.be/dQw4w9WgXcQ"), session,
         )["data"]

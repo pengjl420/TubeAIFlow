@@ -40,7 +40,7 @@ class ProgressInput(BaseModel):
 
 
 class PublishInput(BaseModel):
-    url: Annotated[str, StringConstraints(max_length=2048)]
+    url: Annotated[str, StringConstraints(max_length=2048)] = ""
 
 
 class ReleaseDateInput(BaseModel):
@@ -90,16 +90,16 @@ def _project(record, voice, book, batch, batch_start=None) -> dict:
     # Imported projects can enter the workflow after upstream work has already happened.
     if book and not record.voice_task_id and "voice" not in manual:
         stages["voice"] = _stage("completed", detail="imported_history")
-    if record.youtube_url:
+    if record.published_at or record.youtube_url:
         stages["upload"].update(status="completed", finished_at=record.published_at)
     # Reopened publications resume at export even when older records lack upstream progress.
     candidates = STAGES[3:] if manual.get("publication_reopened") else STAGES
-    active = "upload" if record.youtube_url else next(
+    active = "upload" if record.published_at or record.youtube_url else next(
         (key for key in candidates if stages[key]["status"] != "completed"), "upload",
     )
     state = stages[active]["status"]
     overall = (
-        "published" if record.youtube_url else "attention" if state in {"paused", "failed", "cancelled"}
+        "published" if record.published_at or record.youtube_url else "attention" if state in {"paused", "failed", "cancelled"}
         else "waiting" if state == "waiting" else "running"
     )
     previous_index = STAGES.index(active) - 1
@@ -261,13 +261,13 @@ def update_release_date(production_id: str, payload: ReleaseDateInput, session: 
 def update_progress(production_id: str, payload: ProgressInput, session: Session = Depends(get_session)) -> dict:
     session.connection().exec_driver_sql("BEGIN IMMEDIATE")
     record = _get(session, production_id)
-    if record.youtube_url:
-        raise HTTPException(409, "请先删除 YouTube 视频链接，再调整制作进度")
+    if record.published_at or record.youtube_url:
+        raise HTTPException(409, "请先撤销上传标记，再调整制作进度")
     linked = {"voice": record.voice_task_id, "excel": record.book_id, "batch": record.batch_id}
     if linked.get(payload.stage):
         raise HTTPException(409, "该环节由关联记录同步")
     if payload.stage == "upload" and payload.status == "completed":
-        raise HTTPException(422, "填写 YouTube 视频链接后可标记已发布")
+        raise HTTPException(422, "请使用上传标记按钮确认发布")
     now = utc_now_iso()
     manual = json.loads(record.manual_json)
     previous = manual.get(payload.stage, {})
@@ -293,17 +293,17 @@ def update_progress(production_id: str, payload: ProgressInput, session: Session
 @router.put("/{production_id}/publication")
 def publish(production_id: str, payload: PublishInput, session: Session = Depends(get_session)) -> dict:
     try:
-        video_id = parse_video_id(payload.url)
+        video_id = parse_video_id(payload.url.strip()) if payload.url.strip() else None
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
     session.connection().exec_driver_sql("BEGIN IMMEDIATE")
     record = _get(session, production_id)
-    url = f"https://www.youtube.com/watch?v={video_id}"
-    if url != record.youtube_url:
-        action = "youtube_link_updated" if record.youtube_url else "published"
+    url = f"https://www.youtube.com/watch?v={video_id}" if video_id else record.youtube_url
+    if not record.published_at or url != record.youtube_url:
+        action = "youtube_link_updated" if record.published_at or record.youtube_url else "published"
         record.youtube_url = url
         record.published_at = record.published_at or utc_now_iso()
-        _event(session, record, "upload", action, url)
+        _event(session, record, "upload", action, url or "")
         session.commit()
     return {"success": True, "data": _entry(session, production_id)}
 
@@ -322,8 +322,8 @@ def delete_production(production_id: str, session: Session = Depends(get_session
 def undo_publication(production_id: str, session: Session = Depends(get_session)) -> dict:
     session.connection().exec_driver_sql("BEGIN IMMEDIATE")
     record = _get(session, production_id)
-    if record.youtube_url:
-        _event(session, record, "upload", "unpublished", record.youtube_url)
+    if record.published_at or record.youtube_url:
+        _event(session, record, "upload", "unpublished", record.youtube_url or "")
         manual = json.loads(record.manual_json)
         for stage in ("edit", "upload"):
             manual.pop(stage, None)

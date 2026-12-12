@@ -52,7 +52,7 @@ def batch_wav_path(directory: Path, segment_id: str) -> Path:
     return directory / f"{filename}.wav"
 
 
-def checkpoint_progress(output_dir: Path, total: int) -> int | None:
+def checkpoint_durations(output_dir: Path, total: int) -> dict[int, float | None] | None:
     state = read_json(output_dir / "logs" / "tts_checkpoint.json")
     if not isinstance(state, dict) or state.get("version") != 1:
         return None
@@ -60,17 +60,52 @@ def checkpoint_progress(output_dir: Path, total: int) -> int | None:
     segments = state.get("segments")
     if not isinstance(texts, dict) or len(texts) != total or not isinstance(segments, dict):
         return None
-    completed = set(segments).intersection(texts)
+    completed = {key: segments[key] for key in texts if key in segments}
     active = state.get("active")
     if isinstance(active, str) and ATTEMPT_NAME.fullmatch(active):
         batch = _attempt_dir(output_dir, active)
         results = read_json(batch / "tts_results.json")
         if isinstance(results, list):
             completed.update(
-                item["segment_id"] for item in results
+                (item["segment_id"], item) for item in results
                 if isinstance(item, dict) and item.get("success") is True and item.get("segment_id") in texts
             )
-    return len(completed)
+    durations = {}
+    for index, key in enumerate(texts, start=1):
+        if key in completed:
+            entry = completed[key]
+            duration = entry.get("duration") if isinstance(entry, dict) else None
+            durations[index] = duration if isinstance(duration, (int, float)) and math.isfinite(duration) and duration > 0 else None
+    return durations
+
+
+def checkpoint_audio_path(output_dir: Path, segment_id: str) -> Path | None:
+    state = read_json(output_dir / "logs" / "tts_checkpoint.json")
+    if not isinstance(state, dict) or segment_id not in (state.get("texts") or {}):
+        return None
+    entry = (state.get("segments") or {}).get(segment_id)
+    active = state.get("active")
+    if isinstance(active, str) and ATTEMPT_NAME.fullmatch(active):
+        batch = _attempt_dir(output_dir, active)
+        results = read_json(batch / "tts_results.json")
+        if isinstance(results, list) and any(isinstance(item, dict) and item.get("success") is True
+                                             and item.get("segment_id") == segment_id for item in results):
+            path = batch_wav_path(batch, segment_id)
+            if path.is_file():
+                return path
+    if isinstance(entry, dict):
+        source = entry.get("source")
+        if isinstance(source, str) and ATTEMPT_NAME.fullmatch(source):
+            path = batch_wav_path(_attempt_dir(output_dir, source), segment_id)
+            if path.is_file():
+                return path
+        return output_dir / "segments" / f"{segment_id}.wav"
+    return None
+
+
+def checkpoint_progress(output_dir: Path, total: int) -> int | None:
+    durations = checkpoint_durations(output_dir, total)
+    return len(durations) if durations is not None else None
 
 
 class TTSCheckpoint:

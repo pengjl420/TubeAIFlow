@@ -116,7 +116,7 @@ async function run(page, url) {
   assert.equal(wav.toString('ascii', 8, 12), 'WAVE')
   assert(wav.length > 44)
 
-  await task.getByRole('button', { name: '分段音频', exact: true }).click()
+  await task.getByRole('button', { name: '分段进度', exact: true }).click()
   const taskDrawer = page.getByRole('dialog', { name: '浏览器配音回归' })
   const segments = taskDrawer.getByRole('link', { name: '下载本段' })
   await segments.nth(1).waitFor()

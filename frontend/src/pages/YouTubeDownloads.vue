@@ -5,12 +5,25 @@ import ListPagination from '../components/common/ListPagination.vue'
 import ListStatusTabs from '../components/common/ListStatusTabs.vue'
 import SearchField from '../components/common/SearchField.vue'
 import {
-  changeDownload, createDownloads, getDownloadTools, listDownloads, openDownloadFolder,
+  saveFirefoxSession, changeDownload, createDownloads, getDownloadTools, listDownloads, openDownloadFolder,
   type DownloadStage, type DownloadStatus, type DownloadTask, type DownloadTools, type Quality,
 } from '../api/youtubeDownloads'
 import { showToast } from '../services/feedback'
 import { isDrawerBackdropClick } from '../utils/dialog'
 import { formatDateTime, formatDuration } from '../utils/time'
+
+const savingSession = ref(false)
+async function toggleSession() {
+  if (!tools.value || savingSession.value) return
+  savingSession.value = true
+  try {
+    tools.value.firefox_session = await saveFirefoxSession(!tools.value.firefox_session)
+  } catch {
+    showToast({ title: '登录态设置保存失败，请重试', tone: 'danger' })
+  } finally {
+    savingSession.value = false
+  }
+}
 
 const tasks = ref<DownloadTask[]>([])
 const query = ref('')
@@ -192,6 +205,13 @@ onUnmounted(() => {
 
 <template>
   <section class="download-page taf-list-view">
+    <details class="tool-notice">
+      <summary>下载登录态{{ tools?.firefox_session ? '（已启用）' : '' }}</summary>
+      <p>请在本机 Firefox 的默认配置中打开 <a href="https://www.youtube.com/" target="_blank" rel="noopener noreferrer">YouTube</a> 并登录。启用后，下载工具会读取该浏览器的 Cookie，新开始和重试的任务将使用此账号。</p>
+      <button type="button" :disabled="!tools || savingSession" @click="toggleSession">
+        {{ tools?.firefox_session ? '停用 Firefox 登录态' : '启用 Firefox 登录态' }}
+      </button>
+    </details>
     <h1 class="taf-visually-hidden">YouTube 下载</h1>
 
     <dialog ref="downloadDrawer" class="taf-drawer download-drawer" aria-labelledby="download-drawer-title"

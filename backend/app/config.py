@@ -92,6 +92,7 @@ class Settings(BaseModel):
     ffmpeg_path: str = "ffmpeg"
     ffprobe_path: str = "ffprobe"
     yt_dlp_path: str = ""
+    youtube_firefox_session: bool = False
     youtube_deno_path: str = ""
     premiere_pro_path: Path | None = None
     storyboard_transition_effects: list[StoryboardTransitionEffect] = Field(

@@ -1,5 +1,9 @@
+<script lang="ts">
+let lastProductionList: Production[] = []
+</script>
+
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue'
 import { ArrowUpRight, Check, ChevronLeft, ChevronRight, Link2, Plus, RefreshCw, X } from 'lucide-vue-next'
 import { deleteProduction, getProduction, listProductions, publishProduction, saveProductionLinks, saveProductionProgress, saveProductionReleaseDate, undoProductionPublication } from '../api/videoProductions'
 import type { Production, ProductionDetail, ProductionLinks, ProductionStatus, Stage } from '../api/videoProductions'
@@ -32,7 +36,8 @@ const nextActions: Record<Stage, string> = {
   voice: '等待配音', excel: '制作并导入分镜 Excel', batch: '创建批量生成任务',
   edit: '剪辑并导出成片', upload: '上传后可手动标记，视频链接选填',
 }
-const records = ref<Production[]>([])
+const records = shallowRef(lastProductionList)
+watch(records, rows => { lastProductionList = rows }, { flush: 'sync' })
 const query = ref('')
 const stageFilter = ref<Stage | ''>('')
 const releaseDateFilter = ref('')

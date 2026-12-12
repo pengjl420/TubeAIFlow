@@ -70,6 +70,17 @@ def _serialize(task: YouTubeDownloadTask) -> dict:
     return data
 
 
+class DownloadSessionOptions(BaseModel):
+    enabled: bool
+
+
+@router.put("/browser-session")
+def configure_browser_session(payload: DownloadSessionOptions, session: Session = Depends(get_session)) -> dict:
+    session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+    save_settings(session, {"youtube_firefox_session": payload.enabled})
+    return {"success": True, "data": payload.enabled}
+
+
 @router.get("/tools")
 def get_tools() -> dict:
     return {"success": True, "data": downloads.tool_status()}

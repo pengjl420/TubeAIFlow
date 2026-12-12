@@ -211,10 +211,14 @@ def _set_links(session: Session, record: VideoProduction, payload: ProductionInp
 @router.get("")
 def list_productions(session: Session = Depends(get_session)) -> dict:
     rows = session.exec(_query().order_by(VideoProduction.updated_at.desc(), VideoProduction.id)).all()
-    # Query earliest execution timestamps together with the list, without reading the job payloads.
-    starts = dict(session.exec(select(ShotImageJob.batch_id, func.min(ShotImageJob.started_at)).join(
-        VideoProduction, VideoProduction.batch_id == ShotImageJob.batch_id,
-    ).where(ShotImageJob.started_at > 0).group_by(ShotImageJob.batch_id)).all())
+    starts = {}
+    if any(row[0].batch_id for row in rows):
+        linked_batches = select(VideoProduction.batch_id).where(VideoProduction.batch_id.is_not(None))
+        starts = dict(session.exec(
+            select(ShotImageJob.batch_id, func.min(ShotImageJob.started_at))
+            .where(ShotImageJob.batch_id.in_(linked_batches), ShotImageJob.started_at > 0)
+            .group_by(ShotImageJob.batch_id)
+        ).all())
     return {"success": True, "data": [_project(*row, _timestamp(starts.get(row[0].batch_id, 0))) for row in rows]}
 
 

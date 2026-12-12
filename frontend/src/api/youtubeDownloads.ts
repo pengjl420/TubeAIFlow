@@ -28,6 +28,7 @@ export interface ToolPaths {
 }
 
 export interface DownloadTools extends ToolPaths {
+  firefox_session: boolean
   yt_dlp_version: string | null
   deno_version: string | null
   error: string | null
@@ -41,6 +42,10 @@ export async function getDownloadTools() {
 
 export async function saveDownloadTools(paths: ToolPaths) {
   return unwrap<DownloadTools>(await apiClient.put(`${endpoint}/tools`, paths))
+}
+
+export async function saveFirefoxSession(enabled: boolean) {
+  return unwrap<boolean>(await apiClient.put(`${endpoint}/browser-session`, { enabled }))
 }
 
 export async function listDownloads() {

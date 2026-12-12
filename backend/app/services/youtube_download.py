@@ -83,7 +83,7 @@ def _tools() -> tuple[str, str, str]:
 
 def tool_status() -> dict:
     settings = get_settings()
-    result = {"yt_dlp_path": settings.yt_dlp_path, "deno_path": settings.youtube_deno_path,
+    result = {"firefox_session": settings.youtube_firefox_session, "yt_dlp_path": settings.yt_dlp_path, "deno_path": settings.youtube_deno_path,
               "yt_dlp_version": None, "deno_version": None, "error": None}
     try:
         yt_dlp, deno, _ = _tools()
@@ -337,6 +337,7 @@ def _command(task: YouTubeDownloadTask) -> list[str]:
     )
     return [
         yt_dlp, "--ignore-config", "--no-plugin-dirs", "--no-remote-components",
+        *(["--cookies-from-browser", "firefox"] if get_settings().youtube_firefox_session else []),
         "--no-js-runtimes", "--js-runtimes", f"deno:{deno}", "--encoding", "utf-8",
         "--no-playlist", "--use-extractors", "youtube", "--no-cache-dir",
         "--match-filters", "live_status = not_live", "--match-filters", "live_status = was_live",
@@ -397,7 +398,7 @@ def _download_error(error: str) -> str:
     if "requested format is not available" in detail:
         return "没有符合所选画质的 MP4 音视频轨道，请选择其他画质后重新创建任务"
     if "sign in" in detail or "private video" in detail:
-        return "YouTube 要求登录或限制了此视频的访问"
+        return "请确认 Firefox 中的账号可以播放此视频，启用 Firefox 登录态后重试"
     if "no space left" in detail or "not enough space" in detail:
         return "磁盘空间不足，请释放空间后重试"
     if any(reason in detail for reason in ("timed out", "unable to download", "network", "http error")):

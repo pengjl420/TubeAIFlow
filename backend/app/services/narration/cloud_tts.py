@@ -26,7 +26,11 @@ from app.services.narration.forced_subtitles import srt_from_spoken_alignment, s
 REMOTE_PORT = 8191
 MAX_REFERENCE_BYTES = 32 * 1024 * 1024
 MAX_WAV_BYTES = 64 * 1024 * 1024
-ENGINES = {("index_tts", "zh-CN"): "IndexTTS", ("cosyvoice", "yue-HK"): "CosyVoice2"}
+ENGINES = {
+    ("index_tts", "zh-CN"): "IndexTTS",
+    ("cosyvoice", "yue-HK"): "CosyVoice2",
+    ("qwen3_tts", "en-US"): "Qwen3-TTS",
+}
 logger = logging.getLogger(__name__)
 
 
@@ -95,7 +99,7 @@ def workflow(task: CloudTTSTest, filename: str) -> dict:
     if task.align:
         template["4"] = {"class_type": "TubeAiFolwNarrationAlign", "inputs": {
             "audio": ["2", 0], "text": spoken_alignment_text(task.text),
-            "language": {"zh-CN": "Chinese", "yue-HK": "Cantonese"}[task.language],
+            "language": {"zh-CN": "Chinese", "yue-HK": "Cantonese", "en-US": "English"}[task.language],
         }}
     return template
 

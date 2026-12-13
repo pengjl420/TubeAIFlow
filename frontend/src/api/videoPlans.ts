@@ -8,6 +8,8 @@ export interface VideoPlanSummary {
   title: string
   task_id: string | null
   voice_profile_name?: string
+  tts_engine?: string
+  language?: string
   output_filename?: string
 }
 

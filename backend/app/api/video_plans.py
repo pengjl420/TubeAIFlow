@@ -102,6 +102,8 @@ def save_plan(payload: VideoPlanRequest, session: Session = Depends(get_session)
         "title": plan.title,
         "task_id": None,
         "voice_profile_name": plan.voice_profile_name,
+        "tts_engine": plan.tts_engine,
+        "language": plan.language,
         "output_filename": plan.output_filename,
     }}
 
@@ -117,6 +119,7 @@ def list_plans(session: Session = Depends(get_session)) -> dict:
         select(
             VideoPlan.id, VideoPlan.title, VoiceGenerationTask.id,
             VideoPlan.voice_profile_name, VideoPlan.output_filename,
+            VideoPlan.tts_engine, VideoPlan.language,
         )
         .outerjoin(VoiceGenerationTask, VoiceGenerationTask.plan_id == VideoPlan.id)
         .order_by(VideoPlan.created_at.desc(), VideoPlan.id)
@@ -130,8 +133,10 @@ def list_plans(session: Session = Depends(get_session)) -> dict:
                 "task_id": task_id,
                 "voice_profile_name": voice_profile_name,
                 "output_filename": output_filename,
+                "tts_engine": tts_engine,
+                "language": language,
             }
-            for plan_id, title, task_id, voice_profile_name, output_filename in rows
+            for plan_id, title, task_id, voice_profile_name, output_filename, tts_engine, language in rows
         ],
     }
 

@@ -89,8 +89,8 @@ def create_test(payload: CreateTest, session: Session = Depends(get_session)):
     voice = voices.serialize_profile(profile)
     engine = cloud_tts.ENGINES.get((voice["tts_engine"], voice["language"]))
     if engine is None:
-        raise HTTPException(422, "此测试仅支持 IndexTTS 普通话和 CosyVoice2 粤语音色。")
-    reference_text = voice["reference_audio_text"].strip() if engine == "CosyVoice2" else ""
+        raise HTTPException(422, "请选择云端已部署的音色组合（英文使用 Qwen3-TTS）。")
+    reference_text = (voice["reference_audio_text"] or "").strip() if engine != "IndexTTS" else ""
     if engine == "CosyVoice2" and not reference_text:
         raise HTTPException(422, "CosyVoice2 音色需要参考原稿。")
     source = Path(profile.reference_audio_path)

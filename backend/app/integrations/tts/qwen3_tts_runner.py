@@ -6,9 +6,9 @@ import sys
 from pathlib import Path
 
 try:
-    from .runner_io import atomic_wav, sha256_file, write_json
+    from .runner_io import atomic_wav, report_device, sha256_file, write_json
 except ImportError:
-    from runner_io import atomic_wav, sha256_file, write_json
+    from runner_io import atomic_wav, report_device, sha256_file, write_json
 
 
 def progress_payload(
@@ -43,6 +43,8 @@ def main() -> int:
     parser.add_argument("--result-file", required=True)
     parser.add_argument("--progress-file", required=True)
     parser.add_argument("--device", default="cuda:0")
+    parser.add_argument("--device-report")
+    parser.add_argument("--require-gpu", action="store_true")
     parser.add_argument("--dtype", choices=("bfloat16", "float16", "float32"), default="bfloat16")
     parser.add_argument("--language", default="Chinese")
     parser.add_argument("--max-new-tokens", type=int, default=2048)
@@ -68,6 +70,8 @@ def main() -> int:
         attn_implementation="sdpa",
     )
 
+    if args.device_report:
+        report_device(args.device_report, next(model.model.parameters()).device, args.require_gpu)
     reference_text = args.reference_text.strip() or None
     prompt = model.create_voice_clone_prompt(
         ref_audio=str(Path(args.voice).resolve()),

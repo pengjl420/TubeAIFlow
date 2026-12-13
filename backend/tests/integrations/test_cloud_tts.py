@@ -31,6 +31,16 @@ def test_ssh_only_client_omits_empty_authorization():
         assert "authorization" not in client.headers
 
 
+def test_qwen_english_cloud_workflow():
+    engine = cloud_tts.ENGINES[("qwen3_tts", "en-US")]
+    task = SimpleNamespace(engine=engine, language="en-US", text="A short narration.",
+                           reference_text="Reference speech.", speed=1, require_gpu=True, align=True)
+    graph = cloud_tts.workflow(task, "reference.wav")
+    assert graph["2"]["inputs"]["engine"] == "Qwen3-TTS"
+    assert graph["2"]["inputs"]["reference_text"] == task.reference_text
+    assert graph["4"]["inputs"]["language"] == "English"
+
+
 @pytest.mark.parametrize("include_alignment", [True, False])
 def test_cloud_tts_snapshots_voice_and_recovers_unknown_submission(tmp_path, monkeypatch, include_alignment):
     db = create_engine(f"sqlite:///{tmp_path / 'test.sqlite'}")

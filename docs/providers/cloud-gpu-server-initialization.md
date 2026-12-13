@@ -2,6 +2,17 @@
 
 本手册适用于将 TubeAiFolw 的图视频 ComfyUI 和正式云配音迁到一台新的 **Ubuntu 24.04 x86_64 单卡 RTX 5090** 实例。Windows 本机继续运行 TubeAiFolw 后端、SQLite、SSH 转发和 FFmpeg 归档。实例只运行推理服务。步骤以 2026-12-05 核对的部署为基线。新机的主机名、实例 ID、SSH 端口、主机指纹和 GPU UUID 都要现场读取。
 
+## 2026-12-13 英文配音部署变更
+
+当前实例使用英文 Qwen3-TTS 和 Qwen3-ForcedAligner。下文涉及 IndexTTS、CosyVoice2 的权重、依赖及验收项仅适用于旧部署。迁移当前实例时，在第 3 节的 TTS 打包命令中只保留 `Qwen3-TTS-12Hz-1.7B-Base` 和 `Qwen3-ForcedAligner-0.6B`，保留前者完整的 `speech_tokenizer/` 子目录。两套模型均位于 `/root/ComfyUI/models/TTS/`。
+
+在 `/root/tubeaifolw-narration/` 下部署以下文件。
+
+- 将项目 `runtimes/qwen3-tts/engine/qwen_tts/` 和 LICENSE 放入 `engines/qwen/`。保留 Python 文件和 npz 资源。
+- 将 `backend/app/integrations/tts/qwen3_tts_runner.py` 和 `runner_io.py` 放入 `runners/`。按下文部署最新 nodes.py 和 align.py。
+- Qwen 配音进程复用 `env/blackwell/align/bin/python` 的 CUDA 依赖。当前实例在 `engines/qwen/` 下将 einops 链接到 blackwell/comfy 的 Python 3.10 包，将 onnxruntime 链接到 miniconda3 的 Python 3.10 包。迁移后检查链接，使用 `PYTHONPATH=engines/qwen env/blackwell/align/bin/python -c 'from qwen_tts import Qwen3TTSModel'` 验证。
+- 按下文托管模式启动。检查 readiness 返回 `engines["Qwen3-TTS"]` 和 `alignment` 均为 true。在音色中心选择英文和 Qwen3-TTS，使用配音生成页的云 GPU 选项验证 WAV 和 SRT。英文参考原稿可选，留空时仅提取音色向量。
+
 ## 给下一次执行的 Codex
 
 用户要求迁移时，按本文件顺序执行并记录每项结果。先确认**目标实例、迁移来源、可用的 SSH 认证以及中转盘位置**。可从旧服务器、经过核验的制品包或项目中已有的公开模型副本准备资产。用平台实例列表和 SSH 连接信息交叉确认目标。遇到来源不明的权重、缺失的引擎快照或无法核对的 SSH 主机指纹时，先完成其他独立步骤，再报告缺项。

@@ -29,6 +29,7 @@ import {
   voiceGenerationSubtitleUrl,
   type VoiceGenerationTask,
 } from '../api/voiceGeneration'
+import { getDefaultShotConnection } from '../api/shotBooks'
 import { createPlanAndGenerateAudio, generatePlanAudio, listVideoPlans, previewTranscript, type TranscriptPreview, type VideoPlanSummary } from '../api/videoPlans'
 import { activeProgress, searchTranscripts } from '../api/voiceGeneration'
 import { ApiError } from '../api/client'
@@ -52,6 +53,7 @@ const releaseCalendar = ref(new Date())
 const voices = ref<VoiceProfile[]>([])
 const tasks = ref<VoiceGenerationTask[]>([])
 const voiceProfileId = ref('')
+const execution = ref<'local' | 'cloud'>('local')
 const text = ref('')
 const planDrawer = ref<HTMLDialogElement | null>(null)
 const planDrawerHeading = ref<HTMLElement | null>(null)
@@ -497,6 +499,7 @@ function dismissTaskMenu(event: Event) {
 
 function openPlanDrawer(view: 'new' | 'saved') {
   if (submitting.value) return
+  execution.value = 'local'
   if (view === 'new') newReleaseDateDefault.value = releaseDateFromToday(2)
   planDrawerView.value = view
   drawerError.value = ''
@@ -542,7 +545,21 @@ async function submitTask(plan?: VideoPlanSummary) {
   submitting.value = true
   drawerError.value = ''
   try {
-    const task = plan ? await generatePlanAudio(plan.id, undefined, trackProduction.value, releaseDate.value) : await createPlanAndGenerateAudio({
+    let cloudPort: number | undefined
+    if (execution.value === 'cloud') {
+      const profile = plan ?? voices.value.find(voice => voice.id === voiceProfileId.value)
+      if (profile?.tts_engine !== 'qwen3_tts' || profile.language !== 'en-US') {
+        drawerError.value = '云 GPU 配音需要英文 Qwen3-TTS 音色。'
+        return
+      }
+      cloudPort = (await getDefaultShotConnection())?.port
+      if (!cloudPort) {
+        drawerError.value = '请先在云 GPU 平台设置默认连接。'
+        return
+      }
+    }
+    const task = plan ? await generatePlanAudio(plan.id, cloudPort, trackProduction.value, releaseDate.value) : await createPlanAndGenerateAudio({
+      cloud_port: cloudPort,
       track_production: trackProduction.value,
       release_date: newReleaseDate.value,
       title: title.value,
@@ -986,9 +1003,9 @@ onBeforeUnmount(() => {
             </div>
             <label class="plan-field">
               <span>TTS 执行位置</span>
-              <select>
-                <option value="local" selected>本地配音</option>
-                <option value="cloud" disabled>云 GPU（调试中，暂不可用）</option>
+              <select v-model="execution">
+                <option value="local">本地配音</option>
+                <option value="cloud">云 GPU（英文 Qwen3-TTS）</option>
               </select>
             </label>
           </fieldset>
@@ -1056,9 +1073,9 @@ onBeforeUnmount(() => {
             </div>
             <label v-if="selectedPlan && !selectedPlan.task_id" class="plan-field">
               <span>TTS 执行位置</span>
-              <select :disabled="submitting">
-                <option value="local" selected>本地配音</option>
-                <option value="cloud" disabled>云 GPU（调试中，暂不可用）</option>
+              <select v-model="execution" :disabled="submitting">
+                <option value="local">本地配音</option>
+                <option value="cloud">云 GPU（英文 Qwen3-TTS）</option>
               </select>
             </label>
             <p v-else-if="!planLoading && !planError" class="plan-empty">可从「新建视频计划」直接提交配音。</p>

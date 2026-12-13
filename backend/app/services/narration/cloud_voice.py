@@ -51,7 +51,7 @@ def snapshot(session: Session, task: VoiceGenerationTask, plan: VideoPlan, profi
     language = voice_profile_service.profile_language(config)
     model = cloud_tts.ENGINES.get((str(config.get("tts_engine")), language))
     if not model:
-        raise ValueError("云端正式配音支持 IndexTTS 普通话和 CosyVoice2 粤语音色")
+        raise ValueError("请选择云端已部署的音色组合（英文使用 Qwen3-TTS）")
     reference_text = str(config.get("reference_audio_text") or "").strip()
     if model == "CosyVoice2" and not reference_text:
         raise ValueError("CosyVoice2 需要音色参考原稿")

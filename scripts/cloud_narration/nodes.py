@@ -19,6 +19,7 @@ from server import PromptServer
 
 ROOT = Path(__file__).resolve().parents[3]
 MODELS = Path("/root/ComfyUI/models/TTS")
+QWEN_MODEL = "Qwen3-TTS-12Hz-1.7B-Base"
 ENV_ROOT = Path(os.environ.get("NARRATION_ENV_ROOT", ROOT / "env"))
 
 
@@ -55,6 +56,11 @@ async def readiness(_request):
         "protocol": 1,
         "batch_protocol": 1,
         "engines": {
+            "Qwen3-TTS": files_present("align", QWEN_MODEL,
+                                       ("config.json", "model.safetensors", "speech_tokenizer/model.safetensors",
+                                        "speech_tokenizer/config.json", "vocab.json", "merges.txt"),
+                                       ROOT / "runners/qwen3_tts_runner.py", ROOT / "runners/runner_io.py",
+                                       ROOT / "engines/qwen/qwen_tts/__init__.py"),
             "IndexTTS": files_present("index", "IndexTTS",
                                       ("config.yaml", "bigvgan_generator.pth", "gpt.pth", "bpe.model", "dvae.pth"),
                                       ROOT / "runners/index_tts_runner.py", ROOT / "runners/runner_io.py",
@@ -79,6 +85,13 @@ def run_engine(engine, args):
     subprocess.run([str(executable), str(script), *map(str, args[1:])], check=True, timeout=600)
 
 
+def run_qwen(common, reference_text):
+    # Use the compatible CUDA stack without installing into the alignment environment.
+    run_engine("align", ["qwen3_tts_runner.py", "--qwen-root", ROOT / "engines/qwen",
+                         "--model-dir", MODELS / QWEN_MODEL, "--language", "English",
+                         "--reference-text", reference_text, *common])
+
+
 def save_audio(audio, path):
     waveform = audio["waveform"]
     if waveform.ndim != 3 or waveform.shape[0] != 1:
@@ -90,7 +103,7 @@ class NarrationTTS:
     @classmethod
     def INPUT_TYPES(cls):
         return {"required": {
-            "engine": (["IndexTTS", "CosyVoice2"],),
+            "engine": (["Qwen3-TTS", "IndexTTS", "CosyVoice2"],),
             "reference_audio": ("AUDIO",),
             "text": ("STRING", {"multiline": True}),
         }, "optional": {
@@ -117,7 +130,9 @@ class NarrationTTS:
                       "--result-file", work / "result.json", "--progress-file", work / "progress.json"]
             if require_gpu:
                 common.append("--require-gpu")
-            if engine == "IndexTTS":
+            if engine == "Qwen3-TTS":
+                run_qwen(common, reference_text)
+            elif engine == "IndexTTS":
                 run_engine("index", ["index_tts_runner.py", "--index-root", ROOT / "engines/index",
                                      "--model-dir", MODELS / "IndexTTS", *common])
             else:
@@ -189,8 +204,8 @@ class NarrationBatch:
     def INPUT_TYPES(cls):
         return {"required": {
             "manifest": ("STRING",), "job_key": ("STRING",),
-            "engine": (["IndexTTS", "CosyVoice2", "alignment"],),
-            "language": (["Chinese", "Cantonese"],),
+            "engine": (["Qwen3-TTS", "IndexTTS", "CosyVoice2", "alignment"],),
+            "language": (["English", "Chinese", "Cantonese"],),
         }, "optional": {
             "reference_audio": ("AUDIO",), "reference_text": ("STRING",),
             "speed": ("FLOAT", {"default": 1.0, "min": 0.5, "max": 2.0}),
@@ -245,7 +260,9 @@ class NarrationBatch:
         common = ["--batch-file", batch, "--voice", voice, "--device-report", device, "--require-gpu",
                   "--result-file", work / "results.json", "--progress-file", work / "progress.json"]
         try:
-            if engine == "IndexTTS":
+            if engine == "Qwen3-TTS":
+                run_qwen(common, reference_text)
+            elif engine == "IndexTTS":
                 run_engine("index", ["index_tts_runner.py", "--index-root", ROOT / "engines/index",
                                      "--model-dir", MODELS / "IndexTTS", *common])
             else:

@@ -28,7 +28,7 @@ from app.models.shot_image import (
     ACTIVE_ASSET_STATUSES, BATCH_GPU_STATUSES, BATCH_RUNNING_STATUSES, ShotImageConnection, ShotImageJob,
     ShotMediaBatch,
 )
-from app.services import cloud_gpu
+from app.services import cloud_gpu, comfy_memory
 from app.services.shot_output_paths import book_archive_path
 from app.services.shot_references import reference_path, store_reference
 from app.shared.time import utc_now_iso
@@ -231,6 +231,9 @@ def _dispatch(session: Session, job: ShotImageJob) -> None:
         with open_connection(session, job.port) as http:
             stage = "/system_stats"
             comfyui.health(http)
+            manager = session.info.get("memory")
+            if manager:
+                manager.before_submit(port, job.media_kind, http)
             stage = "inputs"
             workflow = json.loads(job.workflow_json)
             if job.media_kind == "video":
@@ -258,6 +261,8 @@ def _dispatch(session: Session, job: ShotImageJob) -> None:
             prior_status = "submitting"
             stage = "/prompt"
             prompt_id = comfyui.submit(http, workflow, _submission_client_id(job))
+            if manager:
+                manager.submitted(port, job.media_kind)
             claim = session.exec(update(ShotImageJob).where(
                 ShotImageJob.id == job_id, ShotImageJob.status == "submitting",
             ).values(prompt_id=prompt_id, status="remote", error="", next_check=0, dispatch_retries=0,
@@ -357,6 +362,9 @@ def _poll(session: Session, job: ShotImageJob) -> None:
     cancellation_notice = ""
     try:
         with open_connection(session, job.port) as http:
+            manager = session.info.get("memory")
+            if manager and job.port not in manager.active:
+                manager.submitted(job.port, job.media_kind)
             video = job.media_kind == "video"
             result = comfyui.history(http, job.prompt_id, job.output_node, video=video)
             if result is None:
@@ -604,6 +612,7 @@ def _start_queued_batches(session: Session) -> None:
 def _advance_batches(session: Session) -> tuple[set[int], set[str]]:
     session.connection().exec_driver_sql("BEGIN IMMEDIATE")
     _start_queued_batches(session)
+    release_ports = set()
     reserved_ports, runnable_ids = set(), set()
     batches = session.exec(select(ShotMediaBatch).where(ShotMediaBatch.status.in_(("images", "videos")))).all()
     for batch in batches:
@@ -661,8 +670,11 @@ def _advance_batches(session: Session) -> tuple[set[int], set[str]]:
                     continue
                 for video in videos:
                     session.add(video)
+                if any(item.get("image_id") for item in items):
+                    release_ports.add(batch.port)
                 batch.status = "videos"
             else:
+                release_ports.add(batch.port)
                 batch.status = "merge_pending"
             continue
         failed = next((item for item in unfinished if item[key] not in current_jobs
@@ -679,6 +691,10 @@ def _advance_batches(session: Session) -> tuple[set[int], set[str]]:
         if pending:
             runnable_ids.add(pending[key])
     session.commit()
+    manager = session.info.get("memory")
+    if manager:
+        for port in release_ports:
+            manager.release(session, port)
     return reserved_ports, runnable_ids
 
 
@@ -780,13 +796,17 @@ def start_worker() -> tuple[Event, Thread]:
 
     def run() -> None:
         archive_worker = Thread(target=archive, name="shot-media-archive", daemon=True)
+        manager = comfy_memory.MemoryManager(open_connection)
         archive_worker.start()
         try:
             while not stop.is_set():
                 scheduler_ready.clear()
                 delay = 1.0
                 try:
+                    with Session(engine) as monitor_session:
+                        manager.tick(monitor_session)
                     with Session(engine) as session:
+                        session.info["memory"] = manager
                         if process_next(session, archive_ready):
                             continue
                         next_poll = session.exec(select(func.min(ShotImageJob.next_check)).where(

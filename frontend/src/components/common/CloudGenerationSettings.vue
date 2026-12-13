@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import ComfyResources from './ComfyResources.vue'
 import ShotImageWorkflowPicker from './ShotImageWorkflowPicker.vue'
 import {
   checkShotImageConnection, getDefaultShotConnection, listShotImageConnections, saveDefaultShotConnection,
@@ -284,6 +285,7 @@ function onImageWorkflowSaved(chosenPort: number, saved: SavedImageWorkflow) {
           </span>
         </div>
       </div>
+      <ComfyResources v-if="savedConnection" :key="port" :port="port" />
       <details class="cloud-disclosure" :open="!ports.length">
         <summary>SSH 隧道</summary>
         <form @submit.prevent="check">

@@ -2065,10 +2065,16 @@ def test_reuse_shot_batch_and_single_video_generation(setup, monkeypatch, tmp_pa
     monkeypatch.setattr(queue, "_download", fake_download)
     monkeypatch.setattr(comfyui, "upload_reference", lambda http, filename, data: filename)
 
+    from unittest.mock import Mock
+    manager = Mock()
     with Session(engine) as session:
+        session.info["memory"] = manager
         assert queue.process_next(session) is True  # starts batch and dispatches s1 image
+        manager.release.assert_not_called()
         assert queue.process_archive(session) is True  # archives s1 image
         assert queue.process_next(session) is False  # advances batch to videos
+        manager.release.assert_called_once_with(session, session.get(ShotMediaBatch, batch_id).port)
+        manager.release.reset_mock()
         assert queue.process_next(session) is True  # dispatches s1 video
 
     detail = api.get(f"/api/shot-books/book/media-batches/{batch_id}").json()["data"]
@@ -2078,10 +2084,13 @@ def test_reuse_shot_batch_and_single_video_generation(setup, monkeypatch, tmp_pa
 
     # Finish s1 video and s2 video.
     with Session(engine) as session:
+        session.info["memory"] = manager
         assert queue.process_archive(session) is True  # archives s1 video
         assert queue.process_next(session) is True  # dispatches s2 video using s1's image
         assert queue.process_archive(session) is True  # archives s2 video
+        manager.release.assert_not_called()
         assert queue.process_next(session) is False  # advances batch to merge_pending
+        manager.release.assert_called_once_with(session, session.get(ShotMediaBatch, batch_id).port)
 
     assert dispatched == [("s1", "image"), ("s1", "video"), ("s2", "video")]
     assert len(uploaded_sources) == 2

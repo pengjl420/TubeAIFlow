@@ -272,3 +272,16 @@ export const updateShotImageJob = async (book: string, subject: string, id: stri
   unwrap<ShotImageJob>(await apiClient.post(`${imageJobs(book, subject, asset)}/${encodeURIComponent(id)}/${action}`))
 export const shotImageUrl = (book: string, subject: string, id: string, filename: string, asset: boolean) =>
   `${API_BASE_URL}${imageJobs(book, subject, asset)}/${encodeURIComponent(id)}/images/${encodeURIComponent(filename)}`
+
+export interface ComfyResources {
+  used: number | null
+  total: number | null
+  container: boolean
+  running: number
+  pending: number
+  requested_at: string | null
+  devices: { name: string; vram_total: number | null; vram_free: number | null }[]
+}
+
+export const getComfyResources = async (port: number) =>
+  unwrap<ComfyResources>(await apiClient.get(`/shot-image-connections/${port}/resources`))

@@ -25,6 +25,18 @@ class TunnelManager:
         self._processes: dict[int, tuple[Target, subprocess.Popen]] = {}
         self._password_tunnels: dict[int, tuple[Target, ssh_password.PasswordTunnel]] = {}
 
+    def container_memory(self, port: int) -> tuple[int, int] | None:
+        with self._lock:
+            active = self._password_tunnels.get(port)
+        if not active:
+            return None
+        with active[1].transport.open_session(timeout=2) as channel:
+            channel.settimeout(2)
+            channel.exec_command("cd /sys/fs/cgroup && cat memory.current memory.max")
+            with channel.makefile("rb") as stream:
+                used, limit = (int(stream.readline(32)) for _ in range(2))
+            return (used, limit) if 0 <= used <= limit else None
+
     def ensure(self, local_port: int, target: Target, *, password: str | None = None,
                verify_password: bool = False) -> bool:
         with self._lock:

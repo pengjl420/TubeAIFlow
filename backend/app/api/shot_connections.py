@@ -459,3 +459,14 @@ def _save_image_workflow(port: int, raw: str, path: str, payload: ImageNodeMappi
     connection.image_workflow_json = spec.model_dump_json()
     session.commit()
     return {"success": True, "data": _public_image_workflow(connection)}
+
+
+@router.get(CONNECTIONS + "/{port}/resources")
+def connection_resources(port: int, session: Session = Depends(get_session)):
+    from app.services.comfy_memory import snapshot
+    generation_connection(session, port)
+    try:
+        with shot_image_queue.open_connection(session, port) as http:
+            return {"success": True, "data": snapshot(http, port)}
+    except (comfyui.ComfyError, httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError):
+        raise HTTPException(502, "无法读取 ComfyUI 资源，请检查实例和隧道连接。") from None

@@ -3,6 +3,7 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { onBeforeRouteLeave, onBeforeRouteUpdate, useRoute } from 'vue-router'
 import { AlertTriangle, AudioLines, CheckCircle2, ChevronDown, ChevronRight, Copy, Download, FolderOpen, LockKeyhole, RefreshCw, Save, Terminal } from 'lucide-vue-next'
 
+import { usePolling } from '../../composables/usePolling'
 import { rememberApiAddress } from '../../api/client'
 import {
   getCleanupStatus,
@@ -41,7 +42,6 @@ const savedSnapshot = ref('')
 const lastSavedAt = ref<Date | null>(null)
 const cleanupStatus = ref<CleanupStatus | null>(null)
 const cleanupStatusError = ref('')
-let cleanupTimer: ReturnType<typeof setInterval> | undefined
 async function refreshCleanupStatus() {
   try {
     cleanupStatus.value = await getCleanupStatus()
@@ -203,8 +203,7 @@ onBeforeRouteUpdate(canLeaveSettings)
 watch(section, (value) => { if (value === 'diagnostics' && settings.value) void refreshEnvironment() })
 onMounted(() => { window.addEventListener('beforeunload', handleBeforeUnload); void load() })
 onBeforeUnmount(() => window.removeEventListener('beforeunload', handleBeforeUnload))
-onMounted(() => { cleanupTimer = setInterval(() => { void refreshCleanupStatus() }, 15000) })
-onBeforeUnmount(() => { if (cleanupTimer) clearInterval(cleanupTimer) })
+usePolling(refreshCleanupStatus, 15000, { immediate: false })
 </script>
 
 <template>
@@ -342,6 +341,9 @@ onBeforeUnmount(() => { if (cleanupTimer) clearInterval(cleanupTimer) })
           <p>{{ detecting ? '正在检测…' : ffmpegStatus?.installed ? ffmpegStatus.version : 'FFmpeg 或 ffprobe 未就绪' }}</p>
           <p>FFmpeg · {{ ffmpegStatus?.ffmpeg_path || settings.ffmpeg_path }}</p>
           <p>ffprobe · {{ ffmpegStatus?.ffprobe_path || settings.ffprobe_path }}</p>
+          <p v-if="ffmpegStatus?.movie_timescale_supported === false" class="warn">
+            当前 FFmpeg 不支持 movie_timescale。视频合并将仅设置视频轨道时间基，并校验成片帧数和时长。
+          </p>
           <button v-if="ffmpegStatus?.platform_supported && !ffmpegStatus.installed" :disabled="saving || detecting" @click="downloadFfmpeg">自动安装 FFmpeg</button>
           <p v-if="hardwareStatus?.os.name === 'Darwin' && !ffmpegStatus?.installed">在终端执行 <code>brew install ffmpeg</code> 后重新检测，或在路径设置中分别指定两个工具。</p>
           <p v-if="hardwareStatus?.hardware_encoders.length">可用硬件编码器 · {{ hardwareStatus.hardware_encoders.join('、') }}</p>

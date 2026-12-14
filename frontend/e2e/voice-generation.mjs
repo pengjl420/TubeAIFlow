@@ -12,6 +12,8 @@ const frontend = fileURLToPath(new URL('../', import.meta.url))
 const backend = resolve(frontend, '../backend')
 const testRoot = join(backend, '.test-tmp')
 const inferenceTimeout = 10 * 60_000
+const frontendPort = Number(process.env.TUBEAIFOLW_E2E_PORT || 15173)
+assert(Number.isInteger(frontendPort) && frontendPort > 0 && frontendPort <= 65535)
 const reference = process.argv[2]
 assert(reference, 'Usage: npm run test:e2e -- <reference-audio-path>')
 await access(resolve(reference))
@@ -20,7 +22,7 @@ const python = process.env.TUBEAIFOLW_E2E_PYTHON || join(backend, '.venv', 'Scri
 await mkdir(testRoot, { recursive: true })
 const workspace = await mkdtemp(join(testRoot, 'browser-voice-'))
 const backendLog = createWriteStream(join(workspace, 'backend.log'))
-const engine = spawn(python, [join(frontend, 'e2e', 'voice_generation_backend.py'), workspace], {
+const engine = spawn(python, [join(frontend, 'e2e', 'voice_generation_backend.py'), workspace, String(frontendPort)], {
   cwd: backend,
   windowsHide: true,
   stdio: ['ignore', 'pipe', 'pipe'],
@@ -159,7 +161,7 @@ try {
   server = await createServer({
     root: frontend,
     cacheDir: join(workspace, 'vite-cache'),
-    server: { port: 15173, strictPort: false },
+    server: { port: frontendPort, strictPort: true },
   })
   await server.listen()
   const { port } = server.httpServer.address()

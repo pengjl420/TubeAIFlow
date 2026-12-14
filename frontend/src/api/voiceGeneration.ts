@@ -1,4 +1,4 @@
-import { API_BASE_URL, apiClient, unwrap } from './client'
+import { API_BASE_URL, apiClient, unwrap, withApiAuthUrl } from './client'
 
 export type VoiceGenerationStatus = 'queued' | 'running' | 'paused' | 'completed' | 'failed'
 
@@ -103,16 +103,16 @@ export function voiceGenerationAudioUrl(task: VoiceGenerationTask, download = fa
 
   const url = new URL(task.audio_url, `${API_BASE_URL}/`)
   if (download) url.searchParams.set('download', 'true')
-  return url.toString()
+  return withApiAuthUrl(url)
 }
 
 export function voiceGenerationSubtitleUrl(task: VoiceGenerationTask) {
-  return task.subtitle_url ? new URL(task.subtitle_url, `${API_BASE_URL}/`).toString() : ''
+  return task.subtitle_url ? withApiAuthUrl(new URL(task.subtitle_url, `${API_BASE_URL}/`)) : ''
 }
 
 export function voiceGenerationSegmentAudioUrl(segment: VoiceGenerationSegment, download = false) {
   if (!segment.audio_url) return ''
   const url = new URL(segment.audio_url, `${API_BASE_URL}/`)
   if (download) url.searchParams.set('download', 'true')
-  return url.toString()
+  return withApiAuthUrl(url)
 }

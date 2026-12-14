@@ -1,14 +1,14 @@
 from app.infrastructure.platform_support import reveal_file
 from pathlib import Path
 from typing import Annotated, Literal
-from urllib.parse import urlsplit
+from app.shared.local_access import is_local_request
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 from sqlmodel import Session, select
 
 from app.config import get_settings
-from app.database import get_session
+from app.database import begin_immediate, get_session
 from app.infrastructure import process_runner
 from app.models.youtube_download import YouTubeDownloadTask
 from app.services import youtube_download as downloads
@@ -17,10 +17,7 @@ from app.shared.time import elapsed_seconds
 
 
 def require_local(request: Request) -> None:
-    local_hosts = {"127.0.0.1", "::1", "localhost"}
-    origin = request.headers.get("origin")
-    if (request.url.hostname not in local_hosts or not request.client or request.client.host not in local_hosts
-            or (origin and urlsplit(origin).hostname not in local_hosts)):
+    if not is_local_request(request):
         raise _error(403, "YOUTUBE_LOCAL_ONLY", "请通过本机 TubeAiFolw 页面使用下载工具")
 
 
@@ -76,7 +73,7 @@ class DownloadSessionOptions(BaseModel):
 
 @router.put("/browser-session")
 def configure_browser_session(payload: DownloadSessionOptions, session: Session = Depends(get_session)) -> dict:
-    session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+    begin_immediate(session)
     save_settings(session, {"youtube_firefox_session": payload.enabled})
     return {"success": True, "data": payload.enabled}
 
@@ -94,7 +91,7 @@ def configure_tools(payload: ToolPaths, session: Session = Depends(get_session))
         for configured, path in ((payload.yt_dlp_path, yt_dlp), (payload.deno_path, deno)):
             if configured.strip() and not Path(path).is_file():
                 raise ValueError("指定的工具文件不存在")
-        session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+        begin_immediate(session)
         save_settings(session, {"yt_dlp_path": yt_dlp if payload.yt_dlp_path.strip() else "",
                                 "youtube_deno_path": deno if payload.deno_path.strip() else ""})
     except (ValueError, OSError) as exc:
@@ -142,7 +139,7 @@ def _create_tasks(session: Session, urls: list[str], quality: int) -> list[dict]
 
 @router.post("/tasks/{task_id}/cancel")
 def cancel_task(task_id: str, session: Session = Depends(get_session)) -> dict:
-    session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+    begin_immediate(session)
     task = _task(session, task_id)
     if task.status == "running":
         task.status = "cancelling"
@@ -159,7 +156,7 @@ def cancel_task(task_id: str, session: Session = Depends(get_session)) -> dict:
 
 @router.post("/tasks/{task_id}/retry")
 def retry_task(task_id: str, session: Session = Depends(get_session)) -> dict:
-    session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+    begin_immediate(session)
     task = _task(session, task_id)
     if task.status not in downloads.RETRYABLE:
         raise _error(409, "YOUTUBE_RETRY_CONFLICT", "当前任务无法重试")

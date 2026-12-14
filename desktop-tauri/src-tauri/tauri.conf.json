@@ -1,0 +1,28 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "TubeAiFolw",
+  "version": "0.2.0",
+  "identifier": "com.tubeaifolw.desktop",
+  "build": {
+    "beforeDevCommand": "npm --prefix ../frontend run dev",
+    "devUrl": "http://127.0.0.1:5173",
+    "beforeBuildCommand": "npm --prefix ../frontend run build && uv run --no-project --managed-python --python 3.12 prepare_engine.py",
+    "frontendDist": "../../frontend/dist"
+  },
+  "app": {
+    "windows": [],
+    "security": {
+      "csp": "default-src 'self'; connect-src 'self' ipc: http://ipc.localhost http://127.0.0.1:*; img-src 'self' data: blob: http://127.0.0.1:*; media-src 'self' blob: http://127.0.0.1:*; style-src 'self' 'unsafe-inline'"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["nsis", "dmg", "app"],
+    "resources": {"engine/": "engine/"},
+    "icon": [
+      "icons/icon.icns",
+      "../../frontend/public/brand/tubeaifolw.ico",
+      "../../frontend/public/brand/tubeaifolw-logo.png"
+    ]
+  }
+}

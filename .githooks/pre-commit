@@ -1,2 +1,13 @@
 #!/bin/sh
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/check_git_artifacts.ps1
+# Some machines still have Python 3.6 first on PATH.
+for python_bin in backend/.venv/Scripts/python.exe backend/.venv-mac/bin/python python3 python; do
+  if command -v "$python_bin" >/dev/null 2>&1 &&
+     "$python_bin" -c 'import sys; sys.exit(sys.version_info < (3, 8))' >/dev/null 2>&1; then
+    exec "$python_bin" scripts/check_git_artifacts.py
+  fi
+done
+if command -v powershell.exe >/dev/null 2>&1; then
+  exec powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/check_git_artifacts.ps1
+fi
+echo 'Git artifact check requires Python 3.8+ or Windows PowerShell.' >&2
+exit 1

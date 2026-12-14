@@ -16,7 +16,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import aliased
 from sqlmodel import Session, select
 
-from app.database import engine
+from app.database import begin_immediate, engine
 from app.infrastructure import credential_store, process_runner
 from app.infrastructure.atomic_files import atomic_output_path
 from app.infrastructure.file_storage import ensure_inside_workspace
@@ -610,7 +610,7 @@ def _start_queued_batches(session: Session) -> None:
 
 
 def _advance_batches(session: Session) -> tuple[set[int], set[str]]:
-    session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+    begin_immediate(session)
     _start_queued_batches(session)
     release_ports = set()
     reserved_ports, runnable_ids = set(), set()
@@ -820,6 +820,8 @@ def start_worker() -> tuple[Event, Thread]:
                 scheduler_ready.wait(delay)
         finally:
             archive_ready.set()
+            # The parent must remain alive until its archive child stops. The
+            # application lifecycle applies a single deadline to the whole tree.
             archive_worker.join()
 
     worker = Thread(target=run, name="shot-image-queue", daemon=True)

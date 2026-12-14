@@ -164,6 +164,14 @@ def register_cancel_callback(project_id: str, callback: Callable[[], None] | Non
             state.cancel_callback = callback
 
 
+def cancel_local_workers() -> None:
+    """Stop supervised subprocesses. Cloud submissions use their own reconciliation."""
+    with _lock:
+        ids = [key for key, state in _states.items() if state.stage in {"tts", "shot_media_merge"}]
+    for key in ids:
+        cancel(key)
+
+
 def cancel(project_id: str) -> dict:
     with _lock:
         state = _states.get(project_id)
@@ -207,6 +215,7 @@ def _terminate_process_tree(process: subprocess.Popen) -> None:
                 capture_output=True,
                 check=False,
                 timeout=10,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
             if result.returncode == 0:
                 return

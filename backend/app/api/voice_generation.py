@@ -9,9 +9,10 @@ from pydantic import BaseModel, StringConstraints
 from sqlalchemy import case
 from sqlmodel import Session, select
 
-from app.api.video_productions import ReleaseDateInput, set_production_release_date
-from app.database import get_session
+from app.services.video_production_service import ReleaseDateInput, set_production_release_date
+from app.database import begin_immediate, get_session
 from app.config import get_settings
+from app.infrastructure.file_storage import ensure_inside_workspace
 from app.services.narration.output_paths import voice_output_directory
 from app.services.narration.tts_checkpoint import checkpoint_audio_path
 from app.models.video_plan import VoiceSegmentCount
@@ -58,14 +59,14 @@ def active_progress(session: Session = Depends(get_session), include_waiting: bo
     condition = task.status == "running"
     if include_waiting:
         condition |= task.status.in_(("queued", "paused")) & (task.attempt_count > 0)
-    rows = session.exec(select(task.id, task.output_filename, task.started_at, count,
+    rows = session.exec(select(task.id, task.output_filename, task.workspace, task.started_at, count,
                                case((task.plan_id.is_(None), task.text), else_=""))
                         .where(condition, task.cloud_config_json == "")).all()
     progress = {}
-    for key, filename, started, total, legacy in rows:
+    for key, filename, workspace, started, total, legacy in rows:
         if legacy:
             total = len(voice_generation_queue.split_transcript_lines(legacy))
-        directory = voice_output_directory(get_settings().workspace_dir, key, filename)
+        directory = voice_output_directory(Path(workspace) if workspace else get_settings().workspace_dir, key, filename)
         durations = voice_generation_queue.checkpoint_durations(directory, total)
         if durations is not None:
             progress[key] = len(durations)
@@ -89,7 +90,7 @@ def get_task(task_id: str, session: Session = Depends(get_session)) -> dict:
 
 @router.patch("/tasks/{task_id}")
 def rename_task(task_id: str, payload: TaskRename, session: Session = Depends(get_session)) -> dict:
-    session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+    begin_immediate(session)
     task = _get_task_or_404(session, task_id)
     task.display_name = payload.display_name
     session.commit()
@@ -98,7 +99,7 @@ def rename_task(task_id: str, payload: TaskRename, session: Session = Depends(ge
 
 @router.patch("/tasks/{task_id}/release-date")
 def update_task_release_date(task_id: str, payload: ReleaseDateInput, session: Session = Depends(get_session)) -> dict:
-    session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+    begin_immediate(session)
     task = _get_task_or_404(session, task_id)
     production = session.exec(select(VideoProduction).where(VideoProduction.voice_task_id == task.id)).one_or_none()
     if production is None:
@@ -115,7 +116,16 @@ def download_task_subtitles(task_id: str, session: Session = Depends(get_session
     path = voice_generation_queue.spoken_subtitle_path(task)
     if not path or not path.is_file():
         raise HTTPException(status_code=404, detail={"success": False, "error": "口播字幕文件不存在"})
-    return FileResponse(path, media_type="application/x-subrip", filename=path.name)
+    try:
+        safe_path = ensure_inside_workspace(path, voice_generation_queue.task_workspace(task))
+    except ValueError as exc:
+        raise HTTPException(status_code=403, detail={"success": False, "error": "字幕文件路径超出工作目录"}) from exc
+    return FileResponse(
+        safe_path,
+        media_type="application/x-subrip",
+        filename=safe_path.name,
+        headers={"X-Content-Type-Options": "nosniff"},
+    )
 
 
 @router.post("/tasks/{task_id}/subtitles")
@@ -194,12 +204,17 @@ def get_audio(task_id: str, download: bool = False, session: Session = Depends(g
         raise HTTPException(
             status_code=404, detail={"success": False, "error": "配音文件已被移动或删除"}
         )
+    try:
+        safe_path = ensure_inside_workspace(path, voice_generation_queue.task_workspace(task))
+    except ValueError as exc:
+        raise HTTPException(status_code=403, detail={"success": False, "error": "配音文件路径超出工作目录"}) from exc
     disposition = "attachment" if download else "inline"
     return FileResponse(
-        path,
+        safe_path,
         media_type="audio/wav",
         filename=task.output_filename,
         content_disposition_type=disposition,
+        headers={"X-Content-Type-Options": "nosniff"},
     )
 
 
@@ -221,11 +236,19 @@ def get_segment_audio(
     if not task.plan_id or (not task.cloud_config_json and path.parent.name != "aligned-segments"):
         path = Path(task.output_path).parent / "segments" / filename if task.output_path else Path()
     if task.status != "completed" and not task.cloud_config_json:
-        directory = voice_output_directory(get_settings().workspace_dir, task.id, task.output_filename)
+        directory = voice_output_directory(voice_generation_queue.task_workspace(task), task.id, task.output_filename)
         path = checkpoint_audio_path(directory, Path(filename).stem)
     if not path or not path.is_file():
         raise HTTPException(status_code=404, detail={"success": False, "error": "分段音频不存在"})
+    try:
+        safe_path = ensure_inside_workspace(path, voice_generation_queue.task_workspace(task))
+    except ValueError as exc:
+        raise HTTPException(status_code=403, detail={"success": False, "error": "分段音频路径超出工作目录"}) from exc
     disposition = "attachment" if download else "inline"
     return FileResponse(
-        path, media_type="audio/wav", filename=filename, content_disposition_type=disposition
+        safe_path,
+        media_type="audio/wav",
+        filename=filename,
+        content_disposition_type=disposition,
+        headers={"X-Content-Type-Options": "nosniff"},
     )

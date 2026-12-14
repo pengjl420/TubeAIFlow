@@ -26,7 +26,7 @@ if ($trackedProcessIds.Count -and (Test-Path -LiteralPath $lockPath)) {
     if ($engineId -gt 0 -and (Get-Process -Id $engineId -ErrorAction SilentlyContinue)) {
         $stopPath = Join-Path $root "backend\workspace\stop-$engineId"
         New-Item -ItemType File -Path $stopPath -Force | Out-Null
-        Wait-Process -Id $engineId -Timeout 5 -ErrorAction SilentlyContinue
+        Wait-Process -Id $engineId -Timeout 35 -ErrorAction SilentlyContinue
     }
 }
 

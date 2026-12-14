@@ -13,6 +13,21 @@ from app.infrastructure import process_runner as task_control
 logger = logging.getLogger(__name__)
 
 
+def supports_movie_timescale(executable: str | Path) -> bool | None:
+    """Inspect the MOV muxer directly, including builds without a version number."""
+    try:
+        result = subprocess.run(
+            [str(executable), "-hide_banner", "-h", "muxer=mov"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=5, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if result.returncode or "-video_track_timescale" not in result.stdout:
+        return None
+    return "-movie_timescale" in result.stdout
+
+
 def run_ffmpeg(args: list[str], project_id: str | None = None) -> None:
     settings = get_settings()
     command = [_resolve_tool(settings.ffmpeg_path), *args]
@@ -356,7 +371,9 @@ def ensure_ffmpeg_available() -> None:
 
 
 def ffmpeg_executable() -> str:
-    return str(Path(_resolve_tool(get_settings().ffmpeg_path)).resolve())
+    resolved = _resolve_tool(get_settings().ffmpeg_path)
+    path = Path(resolved)
+    return str(path.resolve()) if path.is_absolute() or _path_is_file(path) else resolved
 
 
 def _path_is_file(path: Path) -> bool:

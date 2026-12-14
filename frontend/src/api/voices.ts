@@ -40,15 +40,15 @@ export async function createVoice(input: SaveVoiceInput): Promise<VoiceProfile> 
 
 export async function updateVoice(id: string, input: SaveVoiceInput): Promise<VoiceProfile> {
   const form = toFormData(input)
-  return unwrap<VoiceProfile>(await apiClient.put(`/voices/${id}`, form))
+  return unwrap<VoiceProfile>(await apiClient.put(`/voices/${encodeURIComponent(id)}`, form))
 }
 
 export async function deleteVoice(id: string): Promise<void> {
-  await apiClient.delete(`/voices/${id}`)
+  unwrap(await apiClient.delete(`/voices/${encodeURIComponent(id)}`))
 }
 
 export async function duplicateVoice(id: string): Promise<VoiceProfile> {
-  return unwrap<VoiceProfile>(await apiClient.post(`/voices/${id}/duplicate`))
+  return unwrap<VoiceProfile>(await apiClient.post(`/voices/${encodeURIComponent(id)}/duplicate`))
 }
 
 function toFormData(input: SaveVoiceInput): FormData {

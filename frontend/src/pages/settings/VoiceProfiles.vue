@@ -15,7 +15,7 @@ import {
   X,
 } from 'lucide-vue-next'
 
-import { API_BASE_URL } from '../../api/client'
+import { API_BASE_URL, withApiAuthUrl } from '../../api/client'
 import {
   createVoice,
   deleteVoice,
@@ -159,7 +159,7 @@ function languageLabel(value: VoiceLanguage) {
 }
 
 function audioUrl(voice: VoiceProfile) {
-  return `${API_BASE_URL}/voices/${voice.id}/audio?v=${encodeURIComponent(voice.updated_at)}`
+  return withApiAuthUrl(`${API_BASE_URL}/voices/${encodeURIComponent(voice.id)}/audio?v=${encodeURIComponent(voice.updated_at)}`)
 }
 
 function formatDate(value: string) {

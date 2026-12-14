@@ -59,7 +59,7 @@ class TrustTests(TestCase):
                         transport.add_server_key(key)
                         try:
                             transport.start_server(server=Server())
-                        except EOFError:
+                        except (EOFError, ConnectionResetError):
                             continue
                         transport.join(3)
 

@@ -9,11 +9,11 @@ from threading import Event, Thread
 from sqlalchemy import update
 from sqlmodel import Session, select
 
-from app.database import engine
+from app.database import begin_immediate, engine
 from app.infrastructure import process_runner
 from app.infrastructure.atomic_files import atomic_output_path
 from app.infrastructure.file_storage import ensure_inside_workspace
-from app.infrastructure.ffmpeg import probe_media, run_ffmpeg
+from app.infrastructure.ffmpeg import ffmpeg_executable, probe_media, run_ffmpeg, supports_movie_timescale
 from app.integrations.tts.runner_io import sha256_file
 from app.models.shot_book import BookShot
 from app.services.shot_output_paths import book_archive_path
@@ -87,6 +87,10 @@ def _merge_clips(paths: list[Path], output: Path, process_id: str, *, items: lis
     if narration is not None:
         validate_narration(narration, items)
     first = video_record(paths[0])
+    # Older MOV muxers only expose the video track clock. Keep exact frame validation below.
+    timescale = ["-video_track_timescale", "90000"]
+    if supports_movie_timescale(ffmpeg_executable()) is not False:
+        timescale.extend(["-movie_timescale", "90000"])
     width, height = ((first[axis] + 1) // 2 * 2 for axis in ("width", "height"))
     scale = (f"scale={width}:{height}:force_original_aspect_ratio=decrease:force_divisible_by=2,"
              f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps={MERGE_FPS}")
@@ -103,7 +107,7 @@ def _merge_clips(paths: list[Path], output: Path, process_id: str, *, items: lis
             clip = directory / name
             args += ["-map", "0:v:0", "-an", "-vf", video_filter, "-c:v", "libx264", "-bf", "0",
                      "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p",
-                     "-video_track_timescale", "90000", "-movie_timescale", "90000", str(clip)]
+                     *timescale, str(clip)]
             run_ffmpeg(args, project_id=process_id)
             if probe_media(clip)["frame_count"] != count:
                 raise ValueError(f"镜头 {item['shot_id']} 的归档视频偏短，目标 {count} 帧。请重新生成该镜头的视频。")
@@ -138,8 +142,8 @@ def merge_process_id(batch_id: str) -> str:
     return f"shot-media-merge:{batch_id}"
 
 
-def _process_merge(session: Session) -> bool:
-    session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+def _process_merge(session: Session, stop: Event | None = None) -> bool:
+    begin_immediate(session)
     batch = session.exec(select(ShotMediaBatch).where(
         ShotMediaBatch.status.in_(("merge_pending", "merging")), ShotMediaBatch.paused.is_(False),
     ).order_by(ShotMediaBatch.created_at)).first()
@@ -152,6 +156,9 @@ def _process_merge(session: Session) -> bool:
     batch.merge_started_at = time.time()
     process_runner.begin(process_id, "shot_media_merge")
     try:
+        if stop and stop.is_set():
+            session.rollback()
+            return False
         items = batch_timing(session, batch.book_id, json.loads(batch.items_json))
         output = batch_video_path(batch)
         narration_hash = batch.voice_audio_sha256
@@ -194,7 +201,7 @@ def start_worker() -> tuple[Event, Thread]:
         while not stop.is_set():
             try:
                 with Session(engine) as session:
-                    if _process_merge(session):
+                    if _process_merge(session, stop):
                         continue
             except Exception:
                 logger.exception("Shot video merge worker iteration failed")

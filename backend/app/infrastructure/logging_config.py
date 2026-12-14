@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import logging
 import re
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from logging.handlers import RotatingFileHandler
@@ -41,16 +41,44 @@ class TaskLogFormatter(logging.Formatter):
         return format_task_log(super().format(record), getattr(record, "task_id", None))
 
 
+_SECRET_NAME = (
+    r"authorization|x-api-key|api[_-]?key|(?:api|media|access|refresh)[_-]?token|"
+    r"private[_-]?key|public[_-]?key|signature|password|cookie|secret"
+)
+_SECRET_KEY = re.compile(rf"(?:^|[_-])(?:{_SECRET_NAME}|token)$", re.I)
 _REDACTIONS = (
+    # JSON and repr(dict) may already have been embedded in a message or traceback.
+    re.compile(
+        rf"""(["'](?:[\w-]+[_-])?(?:{_SECRET_NAME}|token)["']\s*:\s*)"""
+        r"""(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')""", re.I,
+    ),
     re.compile(r"(?i)(authorization\s*[:=]\s*bearer\s+)[^\s,;]+"),
     re.compile(r"(?i)(bearer\s+)[A-Za-z0-9._~+/=-]+"),
-    re.compile(r"(?i)((?:api[_-]?key|access[_-]?token|password|cookie)\s*[:=]\s*)[^\s,;]+"),
+    re.compile(r"(?i)([?&]api_token=)[^&\s#]+"),
+    re.compile(
+        rf"((?:{_SECRET_NAME})\s*[:=]\s*)[^\s,;&]+", re.I,
+    ),
+    re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----"),
     re.compile(r"\bsk-[A-Za-z0-9_-]{8,}\b"),
 )
 
 
+def _mask_fields(value: object, depth: int = 0) -> object:
+    if depth >= 16:
+        return "[REDACTED]"
+    if isinstance(value, Mapping):
+        return {
+            key: "[REDACTED]" if _SECRET_KEY.search(str(key)) else _mask_fields(item, depth + 1)
+            for key, item in value.items()
+        }
+    if isinstance(value, (list, tuple)):
+        items = [_mask_fields(item, depth + 1) for item in value]
+        return tuple(items) if isinstance(value, tuple) else items
+    return value
+
+
 def redact_sensitive(value: object) -> str:
-    text = str(value)
+    text = str(_mask_fields(value))
     for pattern in _REDACTIONS:
         text = pattern.sub(
             lambda match: f"{match.group(1) if match.lastindex else ''}[REDACTED]",
@@ -63,17 +91,12 @@ class SensitiveDataFilter(logging.Filter):
     def filter(self, record: logging.LogRecord) -> bool:
         if not hasattr(record, "task_id"):
             record.task_id = current_task_id()
-        record.msg = redact_sensitive(record.msg)
+        # Format first so that masking "password=%s" doesn't remove a placeholder.
         if record.args:
-            if isinstance(record.args, dict):
-                record.args = {key: _redact_argument(value) for key, value in record.args.items()}
-            else:
-                record.args = tuple(_redact_argument(value) for value in record.args)
+            record.args = _mask_fields(record.args)
+        record.msg = redact_sensitive(record.getMessage() if record.args else record.msg)
+        record.args = ()
         return True
-
-
-def _redact_argument(value: object) -> object:
-    return redact_sensitive(value) if isinstance(value, str) else value
 
 
 def configure_logging(workspace_dir: Path, *, level: int = logging.INFO) -> Path:

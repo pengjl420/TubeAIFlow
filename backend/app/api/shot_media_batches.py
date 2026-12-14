@@ -13,7 +13,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session, select
 
 from app.config import get_settings
-from app.database import get_session
+from app.database import begin_immediate, get_session
 from app.infrastructure.atomic_files import atomic_output_path
 from app.infrastructure.file_storage import ensure_inside_workspace
 from app.infrastructure.output_names import new_record_id
@@ -25,12 +25,18 @@ from app.models.shot_image import (
 from app.models.video_production import VideoProduction, VideoProductionEvent
 from app.models.voice_generation import VoiceGenerationTask
 from app.services import shot_image_queue, shot_media_delivery
+from app.services.narration.voice_generation_queue import task_workspace
 
-from app.api.shot_books import shot_book_release_dates
-from app.api.shot_connections import generation_connection
-from app.api.shot_images import _new_video_job, enqueue, latest_shot_image_job
+from app.services.video_production_service import shot_book_release_dates
+from app.services.shot_generation_service import (
+    enqueue,
+    generation_connection,
+    latest_shot_image_job,
+    new_video_job as _new_video_job,
+)
 from app.services.shot_output_paths import book_archive_name
 from app.services.shot_workflows import ImageRequest
+from app.shared.errors import AppError
 from app.shared.time import utc_now_iso
 
 router = APIRouter(tags=["shot-media-batches"])
@@ -113,7 +119,7 @@ def get_production_link(book_id: str, session: Session = Depends(get_session)):
 
 @router.post(BATCHES, status_code=202)
 def create_media_batch(book_id: str, payload: MediaBatchRequest, session: Session = Depends(get_session)):
-    session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+    begin_immediate(session)
     request_id = payload.request_id.hex
     existing = _batch_for_request(session, request_id)
     if existing is not None:
@@ -194,6 +200,13 @@ def create_media_batch(book_id: str, payload: MediaBatchRequest, session: Sessio
             })
             try:
                 image_id = enqueue(book_id, "shots", shot.shot_id, image_payload, session, batch=batch)["data"]["id"]
+            except AppError as exc:
+                raise AppError(
+                    exc.code,
+                    f"{shot.shot_id} · {exc.message}",
+                    status_code=exc.status_code,
+                    details=exc.details,
+                ) from exc
             except HTTPException as exc:
                 raise HTTPException(exc.status_code, f"{shot.shot_id} · {exc.detail}") from exc
             image = session.get(ShotImageJob, image_id)
@@ -210,7 +223,9 @@ def create_media_batch(book_id: str, payload: MediaBatchRequest, session: Sessio
             if not voice or voice.status != "completed" or not voice.output_path:
                 raise HTTPException(422, "请先完成该分镜关联的配音任务。")
             try:
-                source = ensure_inside_workspace(Path(voice.output_path), Path(batch.workspace) / "voice_generations")
+                voice_root = task_workspace(voice)
+                source = ensure_inside_workspace(Path(voice.output_path), voice_root / "voice_generations")
+                ensure_inside_workspace(source, voice_root)
                 narration = shot_media_delivery.batch_narration_path(batch)
                 with atomic_output_path(narration) as staging:
                     shutil.copyfile(source, staging)
@@ -234,7 +249,7 @@ def create_media_batch(book_id: str, payload: MediaBatchRequest, session: Sessio
             batch = _require_batch(session, book_id, existing.id)
             return {"success": True, "data": _batch_summary(batch, _batch_position(session, batch))}
         raise HTTPException(409, "无法保存批量任务，请刷新后重试。") from exc
-    except HTTPException:
+    except (HTTPException, AppError):
         session.rollback()
         raise
     finally:
@@ -265,7 +280,7 @@ def list_media_batch_queue(session: Session = Depends(get_session)):
 
 @router.put("/shot-books/media-batches/queue")
 def save_media_batch_queue(payload: QueueOrderRequest, session: Session = Depends(get_session)):
-    session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+    begin_immediate(session)
     queued = {batch.id: batch for batch in session.exec(
         select(ShotMediaBatch).where(ShotMediaBatch.status == "queued")
         .order_by(*shot_image_queue.queued_batch_order())
@@ -347,7 +362,7 @@ def get_media_batch(book_id: str, batch_id: str, session: Session = Depends(get_
 @router.patch(BATCHES + "/{batch_id}/queue-position")
 def move_media_batch(book_id: str, batch_id: str, payload: QueuePositionRequest,
                      session: Session = Depends(get_session)):
-    session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+    begin_immediate(session)
     batch = _require_batch(session, book_id, batch_id)
     if batch.status != "queued":
         raise HTTPException(409, "此批次已离开待启动队列。")
@@ -381,7 +396,7 @@ def pause_media_batch(book_id: str, batch_id: str, session: Session = Depends(ge
 
 @router.post(BATCHES + "/{batch_id}/resume")
 def resume_media_batch(book_id: str, batch_id: str, session: Session = Depends(get_session)):
-    session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+    begin_immediate(session)
     try:
         batch = _require_batch(session, book_id, batch_id)
         if batch.status == "failed":
@@ -397,7 +412,7 @@ def resume_media_batch(book_id: str, batch_id: str, session: Session = Depends(g
             batch.error = ""
         batch.paused = False
         session.commit()
-    except HTTPException:
+    except (HTTPException, AppError):
         session.rollback()
         raise
     except IntegrityError as exc:
@@ -456,7 +471,7 @@ def _restore_failed_batch(session: Session, batch: ShotMediaBatch) -> None:
 @router.post(BATCHES + "/{batch_id}/merge")
 def retry_media_merge(book_id: str, batch_id: str, payload: MediaMergeRequest | None = None,
                       session: Session = Depends(get_session)):
-    session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+    begin_immediate(session)
     batch = _require_batch(session, book_id, batch_id)
     try:
         if batch.status not in ("succeeded", "merge_failed"):
@@ -482,7 +497,7 @@ def retry_media_merge(book_id: str, batch_id: str, payload: MediaMergeRequest | 
     except ValueError as exc:
         session.rollback()
         raise HTTPException(422, str(exc)) from exc
-    except HTTPException:
+    except (HTTPException, AppError):
         session.rollback()
         raise
     except IntegrityError as exc:

@@ -4,6 +4,7 @@ import logging
 import io
 import os
 import subprocess
+from threading import Event
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -371,6 +372,36 @@ class VoiceGenerationQueueTests(unittest.TestCase):
         with Session(self.engine) as session:
             self.assertEqual(session.get(VoiceGenerationTask, "first").status, "completed")
             self.assertEqual(session.get(VoiceGenerationTask, "second").duration, 2.5)
+
+    def test_shutdown_requeues_interrupted_voice_and_resumes_once(self) -> None:
+        stop = Event()
+        with Session(self.engine) as session:
+            session.add(VoiceProfile(id="voice", name="Narrator", reference_audio_path=str(self.reference_audio)))
+            session.commit()
+            task_id = voice_generation_queue.enqueue(
+                session, voice_profile_id="voice", text="text", output_filename="voice.wav",
+            ).id
+
+        def shutdown(*_args):
+            stop.set()
+            voice_generation_queue.task_control.cancel_local_workers()
+            voice_generation_queue.task_control.check_cancelled(f"voice-generation-{task_id}")
+
+        with patch.object(tts_service, "generate_segmented_audio", side_effect=shutdown):
+            self.assertTrue(voice_generation_queue.process_next_task(stop))
+        with Session(self.engine) as session:
+            task = session.get(VoiceGenerationTask, task_id)
+            self.assertEqual(task.status, "queued")
+            self.assertIsNone(task.started_at)
+            self.assertIsNone(task.finished_at)
+            self.assertEqual(voice_generation_queue.recover_interrupted_tasks(session), 0)
+        result = {"output_path": str(Path(self.temp_dir.name) / "voice.wav"), "duration": 1.0, "segments": []}
+        with patch.object(tts_service, "generate_segmented_audio", return_value=result) as generate:
+            self.assertTrue(voice_generation_queue.process_next_task(Event()))
+            self.assertFalse(voice_generation_queue.process_next_task(Event()))
+            generate.assert_called_once()
+        with Session(self.engine) as session:
+            self.assertEqual(session.get(VoiceGenerationTask, task_id).status, "completed")
 
     def test_pausing_running_task_keeps_paused_status(self) -> None:
         with Session(self.engine) as session:

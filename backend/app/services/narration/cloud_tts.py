@@ -130,20 +130,12 @@ def _submit(session: Session, http: httpx.Client, task: CloudTTSTest) -> None:
     task.status = "remote"
 
 
-def _find_prompt(http: httpx.Client, request_id: str) -> str:
-    # Query history first so a running prompt that just finished can still be
-    # found in the next queue/history poll.
-    history = http.get("/history", params={"max_items": 100})
-    history.raise_for_status()
-    queue = http.get("/queue")
-    queue.raise_for_status()
-    queues = queue.json()
-    rows = [*queues["queue_pending"], *queues["queue_running"]]
-    rows.extend(record.get("prompt") for record in history.json().values())
-    ids = {row[1] for row in rows if isinstance(row, list) and len(row) >= 4
-           and isinstance(row[1], str) and isinstance(row[3], dict)
-           and row[3].get("client_id") == request_id and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", row[1])}
-    return ids.pop() if len(ids) == 1 else ""
+def find_prompt(http: httpx.Client, request_id: str) -> str:
+    """Resolve a ComfyUI prompt_id from its submitted client_id via shared client helper."""
+    return comfyui.find_prompt_by_client_id(http, request_id) or ""
+
+
+_find_prompt = find_prompt
 
 
 def _receive(http: httpx.Client, task: CloudTTSTest) -> None:

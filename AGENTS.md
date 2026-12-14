@@ -29,9 +29,13 @@
 
 ---
 
-# 0. 当前实现状态快照（2026-11-25）
+# 0. 当前实现状态快照（2026-12-14）
 
-主应用入口包括配音生成、分镜管理、音色中心、标准提示词、系统设置。首页进入配音生成。项目和批量生产的前端页面已删除，FastAPI 主应用已撤下项目流水线 API，启动时不恢复或领取历史项目任务。历史项目和工程文件保留。旧项目、风格和工程交付的后端执行实现及专属测试已移除，旧库升级测试留存。下文 0.1–0.6 为停用前的历史快照，本节的现行范围优先。
+主应用入口包括制作管理、配音生成、分镜管理、音色中心、标准提示词、YouTube 下载和系统设置。首页进入配音生成。项目和批量生产的前端页面已删除，FastAPI 主应用已撤下项目流水线 API，启动时不恢复或领取历史项目任务。历史项目和工程文件保留。旧项目、风格和工程交付的后端执行实现及专属测试已移除。下文 0.1–0.6 为停用前的历史快照，本节的现行范围优先。
+
+- [Tauri 2 桌面端](desktop-tauri/README.md) 使用独立的本地 Python 引擎、动态端口和单次启动令牌。引擎接收令牌后从环境变量移除，外部工具不继承。正式包使用应用数据目录存放工作区、模型和运行环境。保留原 Web 启动方式。Windows 安装及 WebView2 交互仍需实机验收。
+- 当前 Schema 为 v67，支持 v43 及以上数据库。配音任务保存创建时的工作目录。分镜批次可以从关联任务自己的目录读取旁白，并在批次工作目录保存副本。YouTube 下载重试时按 SHA-256 校验中断前发布的文件，避免误用同名视频。
+- CompShare 已接入 Provider 注册表。通用 RemoteExecutor 仅定义协议。License 已定义等级和功能开关，默认全部开放，尚未接入正式授权校验、账号、支付或设备激活。
 
 - Schema v43 从运行库移除停用的项目、风格、数字人、旧素材库及独立视频合并表，以及未上线的配音计划分镜表。历史数据保留在迁移前的 SQLite 备份中。新库直接建立现行表，音色用量按配音计划统计，配音队列和 ComfyUI 轮询、归档使用联合索引。升级在事务内校验完整性，失败时自动回滚。
 - Schema v44 将新配音任务的逐字稿、完整音频、分段和字幕归到以视频文件名命名的目录。新分镜文档原始 Excel、参考图、逐镜图片和视频、旁白与批次成片使用同一个计划目录。新建计划、文档、生成任务和批次使用 10 位内部 ID，历史路径和 ID 继续可读。
@@ -86,7 +90,7 @@ FastAPI + Python Local Engine
 SQLite + Project Directory + FFmpeg + Local AI
 ```
 
-当前仍是开发期 Web 壳，通过 BAT / PowerShell 启动并打开浏览器；尚未接入 Tauri 或 Electron Desktop Shell。
+历史版本通过 BAT / PowerShell 启动并打开浏览器。当前桌面端状态见第 0 节。
 
 2026-09-16 验证基线：
 
@@ -351,7 +355,7 @@ backend\.venv\Scripts\python.exe scripts\verify_long_form_delivery.py --qa-repor
 
 以下内容不要误判为已有功能：
 
-- Tauri / Electron Desktop Shell
+- Electron Desktop Shell
 - 正式 Windows EXE Installer、Auto Updater 和 Code Signing 流程
 - Account、Login、License、Device Activation、Signed License、Offline Lease、Grace Period
 - License Server、Version API、Payment Webhook

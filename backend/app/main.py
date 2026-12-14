@@ -1,7 +1,7 @@
-import logging
-from time import perf_counter
 import asyncio
 from contextlib import asynccontextmanager
+import logging
+from time import perf_counter
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
@@ -26,9 +26,13 @@ from app.api import (
     youtube_downloads,
 )
 from app.database import create_db_and_tables, engine, mark_shutdown
+from app.infrastructure import process_runner
 from app.integrations.ssh_tunnel import tunnels
-from app.services import compute_power_scheduler, shot_image_queue, shot_media_delivery
+from app.providers.bootstrap import bootstrap_providers
+from app.services import compute_power_scheduler, compute_service, shot_image_queue, shot_media_delivery
 from app.services import youtube_download
+from app.shared.errors import AppError
+from app.shared.local_access import LOCAL_ORIGINS, STARTUP_ID, authenticated, is_local_request
 from app.services.narration import voice_generation_queue, voice_profile_service
 from app.services.narration import cloud_tts as cloud_tts_worker
 from app.services.narration import cloud_voice
@@ -42,6 +46,7 @@ logger = logging.getLogger(__name__)
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     start = perf_counter()
+    bootstrap_providers()
     create_db_and_tables()
     mark_shutdown(False)
     database_ready = perf_counter()
@@ -57,7 +62,7 @@ async def lifespan(_app: FastAPI):
         workers.append(cloud_tts_worker.start_worker())
         workers.append(cloud_voice.start_worker())
         workers.append(cleanup_service.start_worker())
-        workers.append(compute_power_scheduler.start_worker(compute.execute_schedule))
+        workers.append(compute_power_scheduler.start_worker(compute_service.execute_schedule))
         workers.append(shot_image_queue.start_worker())
         workers.append(shot_media_delivery.start_worker())
         workers.append(youtube_download.start_worker())
@@ -65,24 +70,45 @@ async def lifespan(_app: FastAPI):
                     (database_ready-start)*1000, (recovered-database_ready)*1000, (perf_counter()-recovered)*1000)
         yield
     finally:
-        for stop, _ in workers:
-            stop.set()
-        voice_generation_queue.wake_worker()
-        await asyncio.to_thread(youtube_download.stop_worker)
-        await asyncio.gather(*(asyncio.to_thread(thread.join) for _, thread in workers))
-        await asyncio.to_thread(tunnels.stop)
-    mark_shutdown(True)
+        clean = await _stop_workers(workers)
+    if clean:
+        mark_shutdown(True)
+
+
+async def _stop_workers(workers) -> bool:
+    for stop, _ in workers:
+        stop.set()
+    voice_generation_queue.wake_worker()
+    await asyncio.gather(
+        asyncio.to_thread(youtube_download.stop_worker),
+        asyncio.to_thread(process_runner.cancel_local_workers),
+    )
+    await asyncio.gather(*(asyncio.to_thread(thread.join, timeout=8.0) for _, thread in workers))
+    pending = [thread.name for _, thread in workers if thread.is_alive()]
+    await asyncio.to_thread(tunnels.stop)
+    if pending:
+        logger.warning("Unclean shutdown, workers still active: %s", ", ".join(pending))
+    return not pending
 
 
 app = FastAPI(title="TubeAiFolw Engine", version="0.2.0", lifespan=lifespan)
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["http://127.0.0.1:5173", "http://localhost:5173"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+
+@app.middleware("http")
+async def local_security_guard(request: Request, call_next):
+    if not request.url.path.startswith("/api/") or request.method == "OPTIONS":
+        return await call_next(request)
+    if not is_local_request(request):
+        return JSONResponse(
+            status_code=403,
+            content={"success": False, "error": "仅允许本机 TubeAiFolw 访问此接口", "code": "LOCAL_ACCESS_REQUIRED"},
+        )
+    if not authenticated(request):
+        return JSONResponse(
+            status_code=401,
+            content={"success": False, "error": "缺少有效的本地访问令牌", "code": "AUTH_TOKEN_REQUIRED"},
+        )
+    return await call_next(request)
 
 
 @app.middleware("http")
@@ -93,6 +119,17 @@ async def measure_lists(request: Request, call_next):
     response = await call_next(request)
     response.headers["Server-Timing"] = f"app;dur={(perf_counter()-start)*1000:.1f}"
     return response
+
+
+# Register CORSMiddleware after @app.middleware("http") so it wraps outermost
+# and attaches CORS headers even when local_security_guard returns 401/403.
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=LOCAL_ORIGINS,
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 
 @app.get("/api/list-state")
@@ -116,9 +153,18 @@ def health() -> dict:
             "status": "ok",
             "product": "TubeAiFolw",
             "engine_version": app.version,
-            "mode": "local-web-development",
+            "mode": "desktop" if STARTUP_ID else "local-web-development",
+            "startup_id": STARTUP_ID,
         },
     }
+
+
+@app.exception_handler(AppError)
+async def app_error_handler(_request: Request, exc: AppError) -> JSONResponse:
+    content = {"success": False, "error": exc.message, "code": exc.code}
+    if exc.details is not None:
+        content["details"] = exc.details
+    return JSONResponse(status_code=exc.status_code, content=content)
 
 
 @app.exception_handler(HTTPException)

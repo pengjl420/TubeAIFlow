@@ -27,7 +27,7 @@ from app.models.video_plan import VideoPlan, VideoTranscriptSegment
 from app.models.voice_generation import VoiceGenerationTask
 from app.services import cloud_gpu
 from app.services.narration import cloud_tts, forced_subtitles, tts_service, voice_profile_service
-from app.services.narration.output_paths import voice_output_directory
+from app.services.narration.output_paths import resolve_task_workspace, voice_output_directory
 from app.services.narration.transcript_segments import MAX_CHARS, character_count
 from app.shared.time import utc_now_iso
 
@@ -37,7 +37,7 @@ logger = logging.getLogger(__name__)
 
 
 def directory(task: VoiceGenerationTask) -> Path:
-    workspace = get_settings().workspace_dir
+    workspace = resolve_task_workspace(task, get_settings().workspace_dir)
     return ensure_inside_workspace(voice_output_directory(workspace, task.id, task.output_filename), workspace)
 
 
@@ -342,7 +342,7 @@ def reconcile_missing_submission(session: Session, task: VoiceGenerationTask) ->
         with cloud_tts.open_connection(session, batch.port, config["local_port"]) as http:
             prompt = cloud_tts._find_prompt(http, batch_id)
             if not prompt:
-                cloud_gpu._require_empty_queue(http)
+                cloud_gpu.require_empty_queue(http)
     except (httpx.HTTPError, ValueError, comfyui.ComfyError, ssh_tunnel.TunnelError, cloud_gpu.InstanceBusy):
         batch.next_check = time.time() + 5
         session.commit()

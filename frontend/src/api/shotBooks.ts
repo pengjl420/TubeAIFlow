@@ -1,4 +1,4 @@
-import { API_BASE_URL, apiClient, unwrap } from './client'
+import { API_BASE_URL, apiClient, unwrap, withApiAuthUrl } from './client'
 
 export interface ProductionAssociation {
   id: string
@@ -115,7 +115,7 @@ export const saveShot = async (id: string, shot: string, fields: ShotFields) =>
 export const listBookAssets = async (book: string) =>
   unwrap<AssetWithDependencies[]>(await apiClient.get(assetsPath(book)))
 export const referenceImageUrl = (book: string, asset: BookAsset) =>
-  `${API_BASE_URL}${assetPath(book, asset.asset_id)}/image/${encodeURIComponent(asset.image_sha256)}`
+  withApiAuthUrl(`${API_BASE_URL}${assetPath(book, asset.asset_id)}/image/${encodeURIComponent(asset.image_sha256)}`)
 export const uploadReference = async (book: string, asset: string, file: File) => {
   const form = new FormData()
   form.append('file', file)
@@ -202,7 +202,7 @@ export const updateMediaBatch = async (book: string, id: string, action: 'pause'
   input?: { use_latest_videos?: boolean }) =>
   unwrap<MediaBatch>(await apiClient.post(`${mediaBatches(book)}/${encodeURIComponent(id)}/${action}`, input))
 export const mediaBatchVideoUrl = (book: string, id: string) =>
-  `${API_BASE_URL}${mediaBatches(book)}/${encodeURIComponent(id)}/video`
+  withApiAuthUrl(`${API_BASE_URL}${mediaBatches(book)}/${encodeURIComponent(id)}/video`)
 export interface ShotImageConnection extends Partial<SavedImageWorkflow & SavedVideoWorkflow> {
   port: number
   ssh_host: string
@@ -259,7 +259,7 @@ export const saveShotVideoWorkflow = async (port: number, input: VideoNodeMappin
 export const createShotVideoJob = async (book: string, shot: string, input: { request_id: string }) =>
   unwrap<ShotImageJob>(await apiClient.post(`${imageJobs(book, shot, false)}/video`, input))
 export const shotVideoUrl = (book: string, shot: string, id: string, filename: string) =>
-  `${API_BASE_URL}${imageJobs(book, shot, false)}/${encodeURIComponent(id)}/videos/${encodeURIComponent(filename)}`
+  withApiAuthUrl(`${API_BASE_URL}${imageJobs(book, shot, false)}/${encodeURIComponent(id)}/videos/${encodeURIComponent(filename)}`)
 type HostCheck = { trusted: true } | {
   trusted: false
   algorithm: string
@@ -284,7 +284,7 @@ export const createShotImageJob = async (book: string, subject: string, input: S
 export const updateShotImageJob = async (book: string, subject: string, id: string, action: 'resume' | 'resolve-unknown', asset: boolean) =>
   unwrap<ShotImageJob>(await apiClient.post(`${imageJobs(book, subject, asset)}/${encodeURIComponent(id)}/${action}`))
 export const shotImageUrl = (book: string, subject: string, id: string, filename: string, asset: boolean) =>
-  `${API_BASE_URL}${imageJobs(book, subject, asset)}/${encodeURIComponent(id)}/images/${encodeURIComponent(filename)}`
+  withApiAuthUrl(`${API_BASE_URL}${imageJobs(book, subject, asset)}/${encodeURIComponent(id)}/images/${encodeURIComponent(filename)}`)
 
 export interface ComfyResources {
   used: number | null

@@ -17,7 +17,7 @@ from app.database import engine
 from app.infrastructure import process_runner
 from app.models.voice_generation import VoiceGenerationTask
 from app.services.narration import voice_generation_queue
-from app.services.narration.output_paths import voice_output_directory
+from app.services.narration.output_paths import resolve_task_workspace, voice_output_directory
 
 
 logger = logging.getLogger(__name__)
@@ -140,6 +140,7 @@ def run_cleanup(session: Session, settings, now: datetime) -> dict:
                 session.refresh(task)
                 if (
                     task.status != "completed"
+                    or resolve_task_workspace(task, root) != root
                     or process_runner.status(voice_generation_queue._runtime_id(task.id))["running"]
                 ):
                     continue

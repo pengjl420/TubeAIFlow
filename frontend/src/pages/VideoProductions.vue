@@ -1,19 +1,23 @@
 <script setup lang="ts">
-import { ListChecks as EmptyIcon } from 'lucide-vue-next'
-import ListEmpty from '../components/common/ListEmpty.vue'
 import { computed, nextTick, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue'
-import { ArrowUpRight, Check, ChevronLeft, ChevronRight, Link2, Plus, RefreshCw, X } from 'lucide-vue-next'
-import { deleteProduction, getProduction, listProductions, publishProduction, saveProductionLinks, saveProductionProgress, saveProductionReleaseDate, undoProductionPublication } from '../api/videoProductions'
-import type { Production, ProductionDetail, ProductionLinks, ProductionStatus, Stage } from '../api/videoProductions'
+import { ArrowUpRight, Check, ChevronLeft, ChevronRight, Link2, ListChecks as EmptyIcon, Plus, RefreshCw, X } from 'lucide-vue-next'
+import {
+  deleteProduction, getProduction, listProductions, publishProduction, saveProductionLinks,
+  saveProductionProgress, saveProductionReleaseDate, undoProductionPublication,
+  type Production, type ProductionDetail, type ProductionLinks, type ProductionStatus, type Stage,
+} from '../api/videoProductions'
 import { listBooks, listMediaBatches, listShotBookVoiceTasks } from '../api/shotBooks'
 import { listReader } from '../api/listCache'
+import ListEmpty from '../components/common/ListEmpty.vue'
 import ListSkeleton from '../components/common/ListSkeleton.vue'
 import ListPagination from '../components/common/ListPagination.vue'
 import ListStatusTabs from '../components/common/ListStatusTabs.vue'
 import ReleaseDateFilter from '../components/common/ReleaseDateFilter.vue'
 import ReleaseDateInput from '../components/common/ReleaseDateInput.vue'
 import SearchField from '../components/common/SearchField.vue'
+import { usePagination } from '../composables/usePagination'
 import { ApiError } from '../api/client'
+import { confirmAction } from '../services/feedback'
 import { formatDateTime, formatDuration } from '../utils/time'
 import { isDrawerBackdropClick } from '../utils/dialog'
 import { compareByReleaseDate, matchesReleaseDate, productionReleaseTone, releaseDateFromToday, shiftReleaseDate } from '../utils/releaseDate'
@@ -49,8 +53,6 @@ type StatusFilter = keyof typeof filters
 const filter = ref<StatusFilter>('all')
 const tabId = (id: StatusFilter) => 'production-results-status-' + id
 const hasFilters = computed(() => !!query.value || !!stageFilter.value || !!releaseDateFilter.value || filter.value !== 'all')
-const page = ref(1)
-const pageSize = ref(10)
 const listViewport = ref<HTMLElement>()
 const loading = ref(false)
 const error = ref('')
@@ -101,8 +103,12 @@ const filtered = computed(() => {
       .some(value => value?.toLowerCase().includes(term))))
     .sort(compareProductions)
 })
-const pages = computed(() => Math.max(1, Math.ceil(filtered.value.length / pageSize.value)))
-const paged = computed(() => filtered.value.slice((page.value - 1) * pageSize.value, page.value * pageSize.value))
+const {
+  page,
+  pageSize,
+  totalPages: pages,
+  pagedItems: paged,
+} = usePagination(filtered, { initialPageSize: 10, resetOn: [query, filter, stageFilter, releaseDateFilter] })
 const editable = computed(() => stages.filter(stage =>
   stage !== 'edit' && stage !== 'upload' && detail.value?.stages[stage].source === 'manual',
 ))
@@ -113,10 +119,6 @@ const drawerTitle = computed(() => ({
 
 watch(() => detail.value?.release_date, value => { releaseDateDraft.value = value ?? null })
 watch(() => detail.value?.youtube_url, value => { youtube.value = value ?? '' })
-watch([query, filter, stageFilter, releaseDateFilter, pageSize], () => {
-  page.value = 1
-})
-watch(pages, value => { page.value = Math.min(page.value, value) })
 watch([query, filter, stageFilter, releaseDateFilter, pageSize, page], () => { listViewport.value?.scrollTo(0, 0) }, { flush: 'post' })
 watch(progressStage, fillProgress)
 watch([() => links.value.book_id, mode, batchOptionsRetry], async ([id, view], _, onCleanup) => {
@@ -190,7 +192,14 @@ const bookLink = (row: Production, batch = false) => ({
 
 const deleting = ref(false)
 async function removeRecord(row: Production) {
-  if (deleting.value || !window.confirm(`删除「${row.title}」的制作记录及进度历史？关联任务和本地文件将保留。`)) return
+  if (deleting.value) return
+  const confirmed = await confirmAction({
+    title: '删除制作记录',
+    description: `删除「${row.title}」的制作记录及进度历史？关联任务和本地文件将保留。`,
+    confirmText: '删除',
+    tone: 'danger',
+  })
+  if (!confirmed) return
   deleting.value = true
   try {
     await deleteProduction(row.id)

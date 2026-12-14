@@ -191,3 +191,110 @@ def test_running_download_can_be_cancelled(tmp_path, monkeypatch, download_db):
         if worker.is_alive():
             downloads.stop_worker()
             worker.join(10)
+
+
+@pytest.mark.parametrize("action", ["success", "collision", "cancel"])
+def test_publish_copy_releases_writer_and_never_replaces_another_file(
+    tmp_path, monkeypatch, download_db, action,
+):
+    import errno
+    from pathlib import Path
+
+    source = tmp_path / "source.mp4"
+    source.write_bytes(b"download")
+    destination = tmp_path / "youtube-downloads" / "title.mp4"
+    with Session(download_db) as session:
+        session.add(YouTubeDownloadTask(id="copy", video_id=VIDEO_ID, quality=720,
+                                        workspace=str(tmp_path), title="title", status="running"))
+        session.commit()
+
+    def cross_device(*_):
+        raise OSError(errno.EXDEV, "different volumes")
+
+    def copy_file(src, temp):
+        with Session(download_db) as writer:
+            writer.connection().exec_driver_sql("PRAGMA busy_timeout=1")
+            database.begin_immediate(writer)
+            if action == "cancel":
+                writer.get(YouTubeDownloadTask, "copy").status = "cancelling"
+            writer.commit()
+        temp.write_bytes(src.read_bytes())
+        if action == "collision":
+            destination.write_bytes(b"other")
+
+    args = dict(source=source, media={"width": 1280, "height": 720})
+    with monkeypatch.context() as copy_patch:
+        if sys.platform == "win32":
+            rename = Path.rename
+            copy_patch.setattr(Path, "rename", lambda path, target: (
+                cross_device() if path == source else rename(path, target)
+            ))
+        else:
+            copy_patch.setattr(Path, "hardlink_to", cross_device)
+        copy_patch.setattr(downloads.shutil, "copy2", copy_file)
+        if action == "collision":
+            with pytest.raises(ValueError, match="同名"):
+                downloads._finish("copy", threading.Event(), **args)
+        else:
+            downloads._finish("copy", threading.Event(), **args)
+    if action == "collision":
+        assert destination.read_bytes() == b"other"
+    elif action == "success":
+        assert destination.read_bytes() == b"download"
+    else:
+        assert not destination.exists()
+        destination.write_bytes(b"other")
+        with Session(download_db) as session:
+            task = session.get(YouTubeDownloadTask, "copy")
+            assert task.status == "cancelled" and task.published_filename is None
+            api.retry_task(task.id, session)
+        _retry_with_fake_video(monkeypatch, download_db, "copy", b"new download")
+        assert destination.read_bytes() == b"other"
+        assert destination.with_name("title (2).mp4").read_bytes() == b"new download"
+    assert source.exists() == (action != "success")
+    assert not list(destination.parent.glob("*.tmp"))
+
+
+def _retry_with_fake_video(monkeypatch, engine, task_id, expected):
+    def download(task, staging):
+        path = staging / f"{task.video_id}.mp4"
+        path.write_bytes(b"new download")
+        return path.name
+
+    monkeypatch.setattr(downloads, "_run_download", download)
+    monkeypatch.setattr(downloads, "_probe", lambda *_: {"width": 1280, "height": 720})
+    assert downloads.process_next(threading.Event())
+    with Session(engine) as session:
+        task = session.get(YouTubeDownloadTask, task_id)
+        assert task.status == "completed"
+        assert downloads.output_file(task).read_bytes() == expected
+
+
+@pytest.mark.parametrize("replace", [False, True])
+def test_retry_verifies_file_after_crash_before_completion(tmp_path, monkeypatch, download_db, replace):
+    with Session(download_db) as session:
+        session.add(YouTubeDownloadTask(id="crash", video_id=VIDEO_ID, quality=720,
+                                        workspace=str(tmp_path), title="title", status="running"))
+        session.commit()
+
+    source = tmp_path / "source.mp4"
+    source.write_bytes(b"original")
+    publish = downloads._publish
+
+    def publish_then_crash(*args):
+        publish(*args)
+        raise RuntimeError("crash")
+
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(downloads, "_publish", publish_then_crash)
+        with pytest.raises(RuntimeError, match="crash"):
+            downloads._finish("crash", threading.Event(), source=source, media={"width": 1280, "height": 720})
+    final = tmp_path / "youtube-downloads" / "title.mp4"
+    assert final.read_bytes() == b"original"
+    if replace:
+        final.write_bytes(b"replaced")
+    with Session(download_db) as session:
+        downloads.recover_tasks(session)
+        api.retry_task("crash", session)
+    _retry_with_fake_video(monkeypatch, download_db, "crash", b"new download" if replace else b"original")
+    assert final.read_bytes() == (b"replaced" if replace else b"original")

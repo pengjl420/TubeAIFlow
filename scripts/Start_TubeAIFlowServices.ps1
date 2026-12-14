@@ -37,6 +37,7 @@ function Stop-StartedProcess($Process) {
 function Wait-ServiceReady([int]$ApiPort, [int]$WebPort) {
     $deadline = (Get-Date).AddSeconds(90)
     Write-Host 'Waiting for TubeAiFolw services...'
+    [System.Net.WebRequest]::DefaultWebProxy = New-Object System.Net.WebProxy
     do {
         try {
             $health = Invoke-RestMethod "http://127.0.0.1:$ApiPort/api/health" -TimeoutSec 2

@@ -1,12 +1,16 @@
 import json
+import os
+import re
 from pathlib import Path
 import uuid
 
+from sqlalchemy import update
 from sqlmodel import Session
 
 from app.config import TTS_MODEL_PATHS, Settings, clear_settings_cache, get_settings
 from app.infrastructure.credential_store import delete_secret, store_secret
 from app.models.settings import SystemSetting
+from app.models.voice_generation import VoiceGenerationTask
 from app.shared.time import utc_now_iso
 
 
@@ -48,6 +52,12 @@ def save_settings(session: Session, values: dict) -> dict:
             created_ids.append(credential_id)
             if previous_id:
                 replaced_ids.append(previous_id)
+        # Never reassign existing WAVs to a root that may not contain them.
+        previous_root = get_settings().workspace_dir
+        if settings.workspace_dir != previous_root:
+            session.exec(update(VoiceGenerationTask).where(
+                VoiceGenerationTask.workspace.is_(None), VoiceGenerationTask.output_path.is_(None)
+            ).values(workspace=str(previous_root)))
         serialized = _serialize_settings(settings, record, credential_refs)
         if record:
             record.config_json = serialized
@@ -119,16 +129,44 @@ def _validate_paths(settings: Settings) -> None:
         path: Path | None = getattr(settings, field_name)
         if path is not None and not path.is_dir():
             raise ValueError(f"{field_name} must be an existing directory")
-    if settings.premiere_pro_path is not None and not settings.premiere_pro_path.is_file():
-        raise ValueError("premiere_pro_path must be an existing file")
-    if settings.qwen_tts_python is not None and not settings.qwen_tts_python.is_file():
-        raise ValueError("qwen_tts_python must be an existing file")
-    if settings.cosyvoice_python is not None and not settings.cosyvoice_python.is_file():
-        raise ValueError("cosyvoice_python must be an existing file")
-    if settings.index_tts_python is not None and not settings.index_tts_python.is_file():
-        raise ValueError("index_tts_python must be an existing file")
-    if settings.moss_tts_python is not None and not settings.moss_tts_python.is_file():
-        raise ValueError("moss_tts_python must be an existing file")
+    if settings.premiere_pro_path is not None:
+        _reject_unc_path("premiere_pro_path", settings.premiere_pro_path)
+        if not settings.premiere_pro_path.is_file():
+            raise ValueError("premiere_pro_path must be an existing file")
+    for field_name in (
+        "qwen_tts_python",
+        "cosyvoice_python",
+        "index_tts_python",
+        "moss_tts_python",
+    ):
+        python_path: Path | None = getattr(settings, field_name)
+        if python_path is not None:
+            _reject_unc_path(field_name, python_path)
+            if not python_path.is_file():
+                raise ValueError(f"{field_name} must be an existing file")
+            if not python_path.name.lower().startswith("python"):
+                raise ValueError(f"{field_name} must point to a Python executable")
+    for field_name, expected in (("ffmpeg_path", "ffmpeg"), ("ffprobe_path", "ffprobe")):
+        raw = getattr(settings, field_name, "").strip()
+        if raw:
+            _reject_unc_path(field_name, raw)
+            if raw.lower() in {expected, f"{expected}.exe"}:
+                continue
+            path = Path(raw)
+            name = path.name.lower().removesuffix(".exe")
+            # Accept named builds such as ffmpeg-7.1-full_build.exe or ffprobe6.
+            if not re.fullmatch(rf"{expected}(?:[-_.]?[0-9][a-z0-9._+-]*)?", name):
+                raise ValueError(f"{field_name} must point to {expected}")
+            if (not path.is_file() or not os.access(path, os.X_OK)
+                    or (os.name == "nt" and path.suffix.lower() != ".exe")
+                    or path.suffix.lower() in {".bat", ".cmd", ".ps1", ".sh"}):
+                raise ValueError(f"{field_name} must be an existing executable")
+
+
+def _reject_unc_path(field_name: str, value: Path | str) -> None:
+    text = str(value).strip()
+    if text.startswith("\\\\") or text.startswith("//"):
+        raise ValueError(f"{field_name} cannot use a network UNC path")
 
 
 def _serialize_settings(

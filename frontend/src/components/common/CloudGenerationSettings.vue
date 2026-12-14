@@ -7,6 +7,7 @@ import {
   listComfyWorkflows, previewComfyVideoWorkflow, saveShotVideoWorkflow, selectComfyVideoWorkflow,
   type ShotImageConnection, type SavedImageWorkflow, type VideoWorkflowPreview,
 } from '../../api/shotBooks'
+import { confirmAction } from '../../services/feedback'
 
 const port = ref(8189)
 const defaultPort = ref<number>()
@@ -217,7 +218,12 @@ async function check() {
         if (changed) {
           if (window.prompt(message + '\n确认实例变更后，输入当前指纹最后 8 位以替换应用记录。')
               !== result.fingerprint.slice(-8)) throw new Error('未替换 SSH 指纹，连接已取消。')
-        } else if (!window.confirm(message + '\n确认信任并继续连接？')) {
+        } else if (!(await confirmAction({
+          title,
+          description: message + '\n确认信任并继续连接？',
+          confirmText: '信任并继续',
+          tone: 'warning',
+        }))) {
           throw new Error('未信任 SSH 主机，连接已取消。')
         }
         if (!(await checkHostKey(ssh_host, ssh_port, result.approval)).trusted) {

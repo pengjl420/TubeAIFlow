@@ -1,3 +1,4 @@
+import os
 from select import select
 from socket import SHUT_WR
 from socketserver import BaseRequestHandler, ThreadingTCPServer
@@ -73,8 +74,11 @@ class PasswordTunnel:
                 except (OSError, EOFError, paramiko.SSHException):
                     return
 
+        class ReusableTCPServer(ThreadingTCPServer):
+            allow_reuse_address = os.name != "nt"
+
         try:
-            self.server = ThreadingTCPServer(("127.0.0.1", local_port), Forwarder)
+            self.server = ReusableTCPServer(("127.0.0.1", local_port), Forwarder)
         except OSError:
             raise PasswordTunnelError("无法监听本地 SSH 转发端口，请检查端口是否已占用。") from None
         self.server.daemon_threads = True

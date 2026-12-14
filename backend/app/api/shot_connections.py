@@ -21,6 +21,7 @@ from app.integrations.comfyui import output_dependencies as _output_dependencies
 from app.models.cloud_gpu import CloudGPUInstance
 from app.models.shot_image import ShotGenerationDefaults, ShotImageConnection
 from app.services import shot_image_queue
+from app.services.shot_generation_service import default_shot_connection, generation_connection
 from app.services.shot_references import MAX_REFERENCES
 from app.services.shot_workflows import (
     ImageNodeMapping, ImageSampling, SavedImageWorkflow, VideoWorkflow,
@@ -86,14 +87,9 @@ def _public_connection(row: ShotImageConnection) -> dict:
     }
 
 
-def _default_connection(session: Session) -> ShotImageConnection | None:
-    defaults = session.get(ShotGenerationDefaults, 1)
-    return session.get(ShotImageConnection, defaults.port) if defaults else None
-
-
 @router.get(CONNECTIONS + "/default")
 def get_default_connection(session: Session = Depends(get_session)):
-    connection = _default_connection(session)
+    connection = default_shot_connection(session)
     return {"success": True, "data": _public_connection(connection) if connection else None}
 
 
@@ -106,13 +102,6 @@ def save_default_connection(payload: DefaultConnectionRequest, session: Session 
                     .on_conflict_do_update(index_elements=["id"], set_={"port": connection.port}))
     session.commit()
     return {"success": True, "data": _public_connection(connection)}
-
-
-def generation_connection(session: Session, port: int | None) -> ShotImageConnection:
-    connection = session.get(ShotImageConnection, port) if port is not None else _default_connection(session)
-    if connection is None:
-        raise HTTPException(422, "请在云 GPU 平台保存默认 ComfyUI 连接。")
-    return connection
 
 
 class HostCheck(BaseModel):

@@ -8,6 +8,8 @@ from sqlalchemy.pool import StaticPool
 from app.api import compute
 from app.integrations.compshare import CompShareClient, sign_parameters
 from app.providers.compute import ComputeError
+from app.services import compute_service
+from app.shared.errors import AppError
 
 
 def test_official_signature_vector():
@@ -71,14 +73,18 @@ def test_connection_persistence_binding_and_read_only_check(monkeypatch):
     SQLModel.metadata.create_all(engine)
     secrets = {}
     monkeypatch.setattr(compute.credential_store, "store_secret", lambda key, value: secrets.update({key: value}))
-    monkeypatch.setattr(compute.credential_store, "load_secret", lambda key: secrets[key])
+    monkeypatch.setattr(compute_service.credential_store, "load_secret", lambda key: secrets[key])
     calls = []
     def handler(request):
         calls.append(json.loads(request.content))
         return httpx.Response(200, json={"RetCode": 0, "TotalCount": 1, "UHostSet": [
             {"UHostId": "host-1", "State": "Stopped", "Password": "SECRET"}]})
-    monkeypatch.setattr(compute, "CompShareClient", lambda public, private: CompShareClient(
-        public, private, transport=httpx.MockTransport(handler)))
+    def fake_build_client(row):
+        value = json.loads(compute_service.credential_store.load_secret(row.credential_id))
+        return CompShareClient(
+            value["public_key"], value["private_key"], transport=httpx.MockTransport(handler)
+        )
+    monkeypatch.setattr(compute_service, "build_client", fake_build_client)
     with Session(engine) as session:
         created = compute.create_connection(compute.ConnectionCreate(
             name="test", public_key="PUBLIC_SECRET", private_key="PRIVATE_SECRET"), session)
@@ -142,25 +148,25 @@ def test_power_checks_live_resource_without_binding(monkeypatch, start, state, s
     from app.models.compute import ComputeConnection
     from app.providers.compute import ComputeInstance, InstancePage
     row = ComputeConnection(id="connection", credential_id="secret", instance_id="unrelated")
-    monkeypatch.setattr(compute, "_connection", lambda *args: row)
-    monkeypatch.setattr(compute.cloud_gpu, "instance_binding", lambda *_: None)
-    monkeypatch.setattr(compute, "_query", lambda *args, **kwargs: InstancePage(total=1, instances=[
+    monkeypatch.setattr(compute_service, "get_connection", lambda *args: row)
+    monkeypatch.setattr(compute_service.cloud_gpu, "instance_binding", lambda *_: None)
+    monkeypatch.setattr(compute_service.cloud_gpu, "reserve_shutdown", lambda *_: None)
+    monkeypatch.setattr(compute_service, "query_instances", lambda *args, **kwargs: InstancePage(total=1, instances=[
         ComputeInstance(instance_id="host-1", state=state, is_spot=spot, region="r", zone="z")]))
     calls = []
     class Client:
         def start_instance(self, **kwargs): calls.append(("start", kwargs))
         def stop_instance(self, **kwargs): calls.append(("stop", kwargs))
-    monkeypatch.setattr(compute, "_client", lambda row: Client())
-    payload = compute.InstanceBinding(instance_id="host-1")
+    monkeypatch.setattr(compute_service, "build_client", lambda row: Client())
     if allowed:
-        result = compute._power_connection("connection", payload, None, start=start)
+        result = compute_service.power_instance("connection", "host-1", None, start=start)
         assert result["data"]["accepted"] is True
         assert calls[0][1]["region"] == "r"
     else:
-        with pytest.raises(compute.HTTPException) as error:
-            compute._power_connection("connection", payload, None, start=start)
+        with pytest.raises(AppError) as error:
+            compute_service.power_instance("connection", "host-1", None, start=start)
         assert error.value.status_code == 409
         assert not calls
-    with pytest.raises(compute.HTTPException) as error:
-        compute._power_connection("connection", compute.InstanceBinding(instance_id="stale"), None, start=start)
+    with pytest.raises(AppError) as error:
+        compute_service.power_instance("connection", "stale", None, start=start)
     assert error.value.status_code == 404

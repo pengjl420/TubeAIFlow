@@ -1,3 +1,4 @@
+import json
 import logging
 import tempfile
 import unittest
@@ -15,6 +16,28 @@ from app.infrastructure.logging_config import (
 
 
 class LoggingConfigTests(unittest.TestCase):
+    def test_masks_nested_fields_without_modifying_the_payload(self) -> None:
+        payload = {"items": [{"private_key": "private-value", "password": 'a "secret", with spaces',
+                              "api_token": "api-value", "name": "visible"}]}
+        for value in (payload, repr(payload), json.dumps(payload), ValueError(payload)):
+            text = redact_sensitive(value)
+            self.assertIn("visible", text)
+            self.assertNotIn("private-value", text)
+            self.assertNotIn("with spaces", text)
+            self.assertNotIn("api-value", text)
+        self.assertEqual(payload["items"][0]["api_token"], "api-value")
+
+    def test_masks_formatted_credentials_and_keeps_nonsecret_arguments(self) -> None:
+        for fmt, args in [
+            ("password=%s count=%d", ("hidden", 7)),
+            ("%(media_token)s count=%(count)d", ({"media_token": "hidden", "count": 7},)),
+            ("payload=%s count=%d", ([{"TUBE_API_TOKEN": "hidden"}], 7)),
+        ]:
+            record = logging.LogRecord("test", logging.INFO, __file__, 1, fmt, args, None)
+            SensitiveDataFilter().filter(record)
+            self.assertIn("count=7", record.getMessage())
+            self.assertNotIn("hidden", record.getMessage())
+
     def test_redacts_common_secret_formats(self) -> None:
         text = redact_sensitive(
             "Authorization: Bearer abc.def api_key=secret-value password=hunter2 sk-exampletoken"

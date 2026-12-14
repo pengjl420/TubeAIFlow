@@ -7,6 +7,7 @@ from uuid import uuid4
 import httpx
 from sqlmodel import Session, select
 
+from app.database import begin_immediate
 from app.integrations import comfyui, ssh_tunnel
 from app.models.cloud_gpu import CloudGPUInstance
 from app.models.cloud_tts import CloudTTSTest
@@ -26,7 +27,7 @@ class InstanceBusy(Exception):
 
 
 def lock_database(session: Session) -> None:
-    session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+    begin_immediate(session)
 
 
 def _has(session, model, *criteria) -> bool:
@@ -101,7 +102,7 @@ def services(session: Session, instance: CloudGPUInstance):
         yield {"visual": visual, "narration": narration}
 
 
-def _require_empty_queue(http: httpx.Client) -> None:
+def require_empty_queue(http: httpx.Client) -> None:
     response = http.get("/queue")
     response.raise_for_status()
     queue = response.json()
@@ -110,6 +111,9 @@ def _require_empty_queue(http: httpx.Client) -> None:
         raise ValueError("ComfyUI 返回的队列状态无效。")
     if queue["queue_pending"] or queue["queue_running"]:
         raise InstanceBusy("云端还有排队或运行中的任务，等待队列排空。")
+
+
+_require_empty_queue = require_empty_queue
 
 
 def _cuda_device(stats: dict) -> dict:

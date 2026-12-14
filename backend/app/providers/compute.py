@@ -1,7 +1,9 @@
 """Compute control contract; image execution remains a separate provider."""
-from typing import Protocol
+from typing import Any, Callable, Protocol
 
 from pydantic import BaseModel
+
+from app.providers.runtime import ProviderRuntime
 
 
 class ComputeError(RuntimeError):
@@ -33,3 +35,18 @@ class ComputeProvider(Protocol):
 
     def start_instance(self, *, region: str, zone: str, project_id: str = "", instance_id: str) -> None: ...
     def stop_instance(self, *, region: str, zone: str, project_id: str = "", instance_id: str) -> None: ...
+
+
+class ComputeProviderRuntime(ProviderRuntime):
+    """Factory adapter registered in ProviderRegistry for cloud compute providers."""
+
+    def __init__(
+        self,
+        provider_id: str,
+        factory: Callable[[dict[str, Any]], ComputeProvider],
+    ) -> None:
+        self.provider_id = provider_id
+        self._factory = factory
+
+    def create_client(self, credentials: dict[str, Any]) -> ComputeProvider:
+        return self._factory(credentials)

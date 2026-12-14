@@ -49,5 +49,27 @@ class ProviderRegistryTests(unittest.TestCase):
         self.assertEqual(estimate.estimated_usd, 0)
         self.assertEqual(estimate.usage, {"characters": 1234})
 
+    def test_compute_and_visual_providers_are_registered_and_bootstrapped(self) -> None:
+        from app.providers.bootstrap import bootstrap_providers
+        from app.providers.compute import ComputeProviderRuntime
+
+        bootstrap_providers()
+        self.assertTrue(provider_registry.is_executable("compute.compshare"))
+        runtime = provider_registry.runtime("compute.compshare", ComputeProviderRuntime)
+        self.assertEqual(runtime.provider_id, "compute.compshare")
+        self.assertEqual(provider_registry.get("image.comfyui").category, ProviderCategory.IMAGE)
+        self.assertEqual(provider_registry.get("video.comfyui").category, ProviderCategory.VIDEO)
+
+    def test_remote_executor_and_license_contracts(self) -> None:
+        from app.providers.remote_executor import RemoteJobSpec, RemoteJobState
+        from app.services.license_service import FeatureFlag, get_license_service, require_feature
+
+        spec = RemoteJobSpec(job_id="j1", idempotency_key="idem-1", capability="image.generate")
+        self.assertEqual(spec.job_id, "j1")
+        self.assertEqual(RemoteJobState.SUBMISSION_UNKNOWN.value, "submission_unknown")
+        self.assertTrue(get_license_service().is_enabled(FeatureFlag.LOCAL_TTS))
+        require_feature(FeatureFlag.STORYBOARD_CLOUD)
+
+
 if __name__ == "__main__":
     unittest.main()

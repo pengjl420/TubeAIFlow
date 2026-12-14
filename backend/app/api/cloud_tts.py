@@ -10,7 +10,7 @@ from pydantic import BaseModel, Field, field_validator
 from sqlmodel import Session, select
 
 from app.config import get_settings
-from app.database import get_session
+from app.database import begin_immediate, get_session
 from app.infrastructure.output_names import new_record_id
 from app.integrations import comfyui, ssh_tunnel
 from app.models.cloud_gpu import CloudGPUInstance
@@ -68,7 +68,7 @@ def list_tests(session: Session = Depends(get_session)):
 
 @router.post("", status_code=202)
 def create_test(payload: CreateTest, session: Session = Depends(get_session)):
-    session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+    begin_immediate(session)
     existing = session.exec(select(CloudTTSTest).where(CloudTTSTest.request_id == payload.request_id.hex)).first()
     if existing:
         if any(getattr(existing, field) != value for field, value in payload.model_dump(exclude={"request_id"}).items()):
@@ -107,7 +107,8 @@ def create_test(payload: CreateTest, session: Session = Depends(get_session)):
     task = CloudTTSTest(
         **payload.model_dump(exclude={"request_id"}), id=new_record_id(session, CloudTTSTest),
         request_id=payload.request_id.hex, voice_name=voice["name"], engine=engine, language=voice["language"],
-        reference_text=reference_text, speed=voice["cosyvoice_speed"], reference_extension=source.suffix.lower(),
+        reference_text=reference_text, speed=voice["qwen_speed"] if engine == "Qwen3-TTS" else voice["cosyvoice_speed"],
+        reference_extension=source.suffix.lower(),
         workspace=str(get_settings().workspace_dir.resolve()), created_at=now, updated_at=now,
     )
     directory = cloud_tts.task_directory(task)

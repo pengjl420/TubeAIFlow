@@ -16,7 +16,7 @@ mkdir -p "$HOME" "$XDG_CACHE_HOME" "$TMPDIR"
 
 device=(--cpu)
 export CUDA_VISIBLE_DEVICES=""
-unset NARRATION_MANAGED_GPU_UUID
+unset NARRATION_MANAGED_GPU_UUID NARRATION_DEDICATED_GPU
 if [[ $# -eq 1 && ( "$1" == "--dedicated-gpu" || "$1" == "--managed-gpu" ) ]]; then
     : "${NARRATION_GPU_UUID:?Set the UUID of a GPU reserved for narration}"
     gpus="$(nvidia-smi --query-gpu=uuid --format=csv,noheader)"
@@ -29,6 +29,8 @@ if [[ $# -eq 1 && ( "$1" == "--dedicated-gpu" || "$1" == "--managed-gpu" ) ]]; t
     elif [[ "$(wc -l <<< "$gpus")" -lt 2 ]]; then
         printf 'GPU launch requires a separate GPU on this server.\n' >&2
         exit 1
+    else
+        export NARRATION_DEDICATED_GPU=1
     fi
     grep -Fx -- "$NARRATION_GPU_UUID" <<< "$gpus" >/dev/null
     export CUDA_VISIBLE_DEVICES="$NARRATION_GPU_UUID"

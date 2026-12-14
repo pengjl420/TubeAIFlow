@@ -1,4 +1,3 @@
-import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
@@ -6,95 +5,53 @@ from unittest.mock import patch
 
 from sqlalchemy import create_engine as create_sqlalchemy_engine, event, inspect
 from sqlalchemy.exc import IntegrityError
+from sqlmodel import Session
 
 from app import database
+from app.models.cloud_gpu import CloudGPUInstance
+from app.models.compute import ComputeConnection
+from app.models.voice_generation import VoiceGenerationTask
+from app.models.narration import VoiceProfile
 from app.models.shot_book import ShotBook
 from app.models.shot_image import ShotImageConnection
 
 
-class HistoricalDatabaseMigrationTests(unittest.TestCase):
-    def test_existing_database_adds_task_table_once(self) -> None:
+class DatabaseSchemaTests(unittest.TestCase):
+    def test_fresh_database_creates_current_baseline_idempotently(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
-            engine = create_sqlalchemy_engine(f"sqlite:///{Path(directory) / 'legacy.db'}")
-            with engine.begin() as connection:
-                connection.exec_driver_sql(
-                    "CREATE TABLE projects (id VARCHAR PRIMARY KEY, name VARCHAR NOT NULL)"
+            engine = create_sqlalchemy_engine(f"sqlite:///{Path(directory) / 'app.db'}")
+            event.listen(engine, "connect", database._enable_sqlite_foreign_keys)
+            try:
+                with patch.object(database, "engine", engine):
+                    database.create_db_and_tables()
+                    database.create_db_and_tables()
+                self.assertEqual(
+                    set(inspect(engine).get_table_names()),
+                    set(database.SQLModel.metadata.tables) | {"schema_migrations", "list_state"},
                 )
-            with patch.object(database, "engine", engine):
-                database._apply_migrations(target_version=42)
-                database._apply_migrations(target_version=42)
-                table_names = set(inspect(engine).get_table_names())
-                columns = {column["name"] for column in inspect(engine).get_columns("task_runs")}
-                indexes = {index["name"] for index in inspect(engine).get_indexes("task_runs")}
-                media_indexes = {
-                    index["name"] for index in inspect(engine).get_indexes("media_files")
-                }
-                assignment_columns = {
-                    column["name"] for column in inspect(engine).get_columns("scene_assignments")
-                }
-                variant_columns = {
-                    column["name"]
-                    for column in inspect(engine).get_columns("generated_image_variants")
-                }
-                style_test_columns = {
-                    column["name"] for column in inspect(engine).get_columns("style_test_runs")
-                }
-                style_test_indexes = {
-                    index["name"] for index in inspect(engine).get_indexes("style_test_runs")
-                }
-                shot_job_columns = {column["name"] for column in inspect(engine).get_columns("shot_image_jobs")}
                 with engine.connect() as connection:
-                    versions = connection.exec_driver_sql(
-                        "SELECT version FROM schema_migrations ORDER BY version"
-                    ).fetchall()
-            engine.dispose()
+                    version = connection.exec_driver_sql(
+                        "SELECT MAX(version) FROM schema_migrations"
+                    ).scalar()
+                    self.assertEqual(version, database.LATEST_SCHEMA_VERSION)
+                    prompts = connection.exec_driver_sql(
+                        "SELECT COUNT(*) FROM standard_prompts"
+                    ).scalar()
+                    self.assertGreaterEqual(prompts, 1)
+                    categories = connection.exec_driver_sql(
+                        "SELECT COUNT(*) FROM standard_prompt_categories"
+                    ).scalar()
+                    self.assertEqual(categories, 3)
 
-        self.assertIn("task_runs", table_names)
-        self.assertIn("checkpoint_json", columns)
-        self.assertIn("compensation_count", columns)
-        self.assertIn("job_type", columns)
-        self.assertIn("scene_id", columns)
-        self.assertIn("resource_class", columns)
-        self.assertIn("result_json", columns)
-        self.assertIn("request_json", columns)
-        self.assertIn("uq_task_runs_active_project", indexes)
-        self.assertNotIn("uq_task_runs_single_running", indexes)
-        self.assertNotIn("uq_media_files_hash", media_indexes)
-        self.assertIn("ix_media_files_hash", media_indexes)
-        self.assertIn("visual_beat_id", assignment_columns)
-        self.assertIn("visual_beat_id", variant_columns)
-        self.assertIn("subtitle_cues", table_names)
-        self.assertIn("visual_scenes", table_names)
-        self.assertIn("scene_revisions", table_names)
-        self.assertIn("media_files", table_names)
-        self.assertIn("media_shots", table_names)
-        self.assertIn("media_keyframes", table_names)
-        self.assertIn("scene_candidates", table_names)
-        self.assertIn("scene_assignments", table_names)
-        self.assertIn("media_provider_states", table_names)
-        self.assertIn("media_query_cache", table_names)
-        self.assertIn("local_video_merge_tasks", table_names)
-        self.assertIn("avatar_profiles", table_names)
-        self.assertIn("avatar_generation_tasks", table_names)
-        self.assertIn("avatar_clips", table_names)
-        self.assertIn("visual_style_profiles", table_names)
-        self.assertIn("visual_style_revisions", table_names)
-        self.assertIn("style_test_runs", table_names)
-        self.assertIn("compute_power_schedules", table_names)
-        self.assertIn("shot_image_connections", table_names)
-        self.assertIn("shot_image_jobs", table_names)
-        self.assertIn("shot_media_batches", table_names)
-        self.assertTrue({"batch_id", "started_at", "finished_at"} <= shot_job_columns)
-        self.assertIn("book_asset_images", table_names)
-        self.assertIn("client_request_id", style_test_columns)
-        self.assertIn("candidate_count", style_test_columns)
-        self.assertIn("started_at", style_test_columns)
-        self.assertIn("updated_at", style_test_columns)
-        self.assertIn("uq_style_test_runs_client_request_id", style_test_indexes)
-        self.assertEqual(
-            versions,
-            [(version,) for version in range(1, 43)],
-        )
+                with self.assertRaises(IntegrityError):
+                    with engine.begin() as connection:
+                        connection.exec_driver_sql(
+                            "INSERT INTO voice_generation_tasks "
+                            "(id, voice_profile_id, voice_profile_name, text, output_filename) "
+                            "VALUES ('t1', 'missing-voice', 'missing', 'hello', 'out.wav')"
+                        )
+            finally:
+                engine.dispose()
 
     def test_v63_preserves_the_previous_fifo_order_for_queued_batches(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -104,10 +61,21 @@ class HistoricalDatabaseMigrationTests(unittest.TestCase):
                     database._apply_migrations(target_version=62)
                     with engine.begin() as connection:
                         connection.exec_driver_sql("DROP INDEX ix_shot_media_batch_queue")
-                        connection.exec_driver_sql("ALTER TABLE shot_media_batches DROP COLUMN queue_sequence")
-                        book = ShotBook(id="book", workbook_name="shots.xlsx", project_title="Example", schema_version="1",
-                                        source_kind="srt", source_name="Example", source_sha256="sha", aspect_ratio="16:9",
-                                        style_prompt="", style_negative_prompt="")
+                        connection.exec_driver_sql(
+                            "ALTER TABLE shot_media_batches DROP COLUMN queue_sequence"
+                        )
+                        book = ShotBook(
+                            id="book",
+                            workbook_name="shots.xlsx",
+                            project_title="Example",
+                            schema_version="1",
+                            source_kind="srt",
+                            source_name="Example",
+                            source_sha256="sha",
+                            aspect_ratio="16:9",
+                            style_prompt="",
+                            style_negative_prompt="",
+                        )
                         connection.execute(ShotBook.__table__.insert(), book.model_dump())
                         tunnel = ShotImageConnection(port=8189, credential_id="test")
                         connection.execute(ShotImageConnection.__table__.insert(), tunnel.model_dump())
@@ -123,186 +91,120 @@ class HistoricalDatabaseMigrationTests(unittest.TestCase):
                     database._apply_migrations()
                     with engine.connect() as connection:
                         rows = connection.exec_driver_sql("""
-                            SELECT id, queue_sequence, paused FROM shot_media_batches ORDER BY queue_sequence
+                            SELECT id, queue_sequence, paused
+                            FROM shot_media_batches
+                            ORDER BY queue_sequence
                         """).all()
                 self.assertEqual(rows, [("done", 0, 0), ("a", 1, 0), ("b", 2, 1), ("c", 3, 0)])
             finally:
                 engine.dispose()
 
-    def test_scene_revision_migration_installs_referential_integrity_triggers(self) -> None:
+    def test_upgrade_failure_rolls_back_schema_and_version(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
-            engine = create_sqlalchemy_engine(f"sqlite:///{Path(directory) / 'revisions.db'}")
+            engine = create_sqlalchemy_engine(f"sqlite:///{Path(directory) / 'rollback.db'}")
             try:
-                with engine.begin() as connection:
-                    connection.exec_driver_sql(
-                        "CREATE TABLE projects (id VARCHAR PRIMARY KEY, name VARCHAR NOT NULL)"
-                    )
                 with patch.object(database, "engine", engine):
-                    database._apply_migrations(target_version=42)
-                with self.assertRaises(IntegrityError):
-                    with engine.begin() as connection:
-                        connection.exec_driver_sql(
-                            "INSERT INTO scene_revisions "
-                            "(id, project_id, scene_id, version, change_type, snapshot_json, created_at) "
-                            "VALUES ('revision', 'missing', 'scene', 1, 'test', '{}', 'now')"
-                        )
-            finally:
-                engine.dispose()
-
-    def test_migration_rejects_new_orphaned_project_records(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            engine = create_sqlalchemy_engine(f"sqlite:///{Path(directory) / 'integrity.db'}")
-            try:
-                with engine.begin() as connection:
-                    connection.exec_driver_sql(
-                        "CREATE TABLE projects (id VARCHAR PRIMARY KEY, name VARCHAR NOT NULL)"
-                    )
-                with patch.object(database, "engine", engine):
-                    database._apply_migrations(target_version=42)
-                with self.assertRaises(IntegrityError):
-                    with engine.begin() as connection:
-                        connection.exec_driver_sql(
-                            "INSERT INTO subtitle_cues "
-                            "(id, project_id, source_segment_id, cue_index, start_ms, end_ms, text, created_at, updated_at) "
-                            "VALUES ('cue', 'missing', 'segment', 0, 0, 1000, 'text', 'now', 'now')"
-                        )
-            finally:
-                engine.dispose()
-
-    def test_source_subtitle_migration_removes_bilingual_schema_and_config(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            engine = create_sqlalchemy_engine(
-                f"sqlite:///{Path(directory) / 'legacy-subtitles.db'}"
-            )
-            with engine.begin() as connection:
-                connection.exec_driver_sql(
-                    "CREATE TABLE projects (id VARCHAR PRIMARY KEY, status VARCHAR, config_json VARCHAR)"
-                )
-                connection.exec_driver_sql(
-                    "INSERT INTO projects (id, status, config_json) VALUES "
-                    "('p1', 'zh_subtitle_created', "
-                    '\'{"include_translation": false, "include_video": true}\')'
-                )
-                connection.exec_driver_sql(
-                    """
-                    CREATE TABLE segments (
-                        id VARCHAR PRIMARY KEY,
-                        segment_id VARCHAR NOT NULL,
-                        project_id VARCHAR NOT NULL,
-                        segment_index INTEGER NOT NULL,
-                        text_zh VARCHAR NOT NULL,
-                        text_en VARCHAR,
-                        audio_path VARCHAR,
-                        duration FLOAT,
-                        start_time FLOAT,
-                        end_time FLOAT,
-                        status VARCHAR NOT NULL,
-                        error_message VARCHAR,
-                        created_at VARCHAR NOT NULL,
-                        updated_at VARCHAR NOT NULL
-                    )
-                    """
-                )
-                connection.exec_driver_sql(
-                    """
-                    INSERT INTO segments (
-                        id, segment_id, project_id, segment_index, text_zh, text_en,
-                        status, created_at, updated_at
-                    ) VALUES ('s1', '0001', 'p1', 1, '原文', 'translation', 'pending', 'now', 'now')
-                    """
-                )
-                connection.exec_driver_sql(
-                    "CREATE TABLE subtitle_templates "
-                    "(id VARCHAR PRIMARY KEY, name VARCHAR, language VARCHAR, config_json VARCHAR)"
-                )
-
-            with patch.object(database, "engine", engine):
-                database._apply_migrations(target_version=42)
-                columns = {column["name"] for column in inspect(engine).get_columns("segments")}
-                tables = set(inspect(engine).get_table_names())
+                    database._apply_migrations(target_version=62)
+                    with patch.object(
+                        database, "_validate_database", side_effect=RuntimeError("validation failed")
+                    ):
+                        with self.assertRaisesRegex(RuntimeError, "validation failed"):
+                            database.create_db_and_tables()
                 with engine.connect() as connection:
-                    segment_text = connection.exec_driver_sql(
-                        "SELECT text FROM segments WHERE id = 's1'"
-                    ).scalar_one()
-                    config_json = connection.exec_driver_sql(
-                        "SELECT config_json FROM projects WHERE id = 'p1'"
-                    ).scalar_one()
-                    project_status = connection.exec_driver_sql(
-                        "SELECT status FROM projects WHERE id = 'p1'"
-                    ).scalar_one()
-            engine.dispose()
+                    version = connection.exec_driver_sql(
+                        "SELECT MAX(version) FROM schema_migrations"
+                    ).scalar()
+                    self.assertEqual(version, 62)
+            finally:
+                engine.dispose()
 
-        self.assertEqual(segment_text, "原文")
-        self.assertEqual(
-            columns,
-            {
-                "id",
-                "segment_id",
-                "project_id",
-                "segment_index",
-                "text",
-                "audio_path",
-                "duration",
-                "start_time",
-                "end_time",
-                "status",
-                "error_message",
-                "created_at",
-                "updated_at",
-            },
-        )
-        self.assertNotIn("subtitle_templates", tables)
-        self.assertNotIn("include_translation", config_json)
-        self.assertEqual(project_status, "narration_ready")
+    def test_legacy_targets_below_baseline_are_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            engine = create_sqlalchemy_engine(f"sqlite:///{Path(directory) / 'legacy.db'}")
+            try:
+                with patch.object(database, "engine", engine):
+                    with self.assertRaisesRegex(ValueError, "no longer supported"):
+                        database._apply_migrations(target_version=42)
+            finally:
+                engine.dispose()
+
+    def test_existing_legacy_database_below_baseline_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            engine = create_sqlalchemy_engine(f"sqlite:///{Path(directory) / 'legacy_existing.db'}")
+            try:
+                with engine.begin() as connection:
+                    connection.exec_driver_sql(
+                        "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at VARCHAR NOT NULL)"
+                    )
+                    connection.exec_driver_sql(
+                        "INSERT INTO schema_migrations (version, applied_at) VALUES (42, '2026-01-01T00:00:00Z')"
+                    )
+                with patch.object(database, "engine", engine):
+                    with self.assertRaisesRegex(RuntimeError, "below the supported baseline"):
+                        database.create_db_and_tables()
+            finally:
+                engine.dispose()
+
+    def test_immediate_transaction_commits_and_rolls_back(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            engine = create_sqlalchemy_engine(f"sqlite:///{Path(directory) / 'tx.db'}")
+            try:
+                with patch.object(database, "engine", engine):
+                    database.create_db_and_tables()
+                with Session(engine) as session:
+                    with database.immediate_transaction(session):
+                        session.add(
+                            VoiceProfile(id="v1", name="Voice 1", reference_audio_path="ref.wav")
+                        )
+                with Session(engine) as session:
+                    with self.assertRaisesRegex(RuntimeError, "boom"):
+                        with database.immediate_transaction(session):
+                            session.add(
+                                VoiceProfile(id="v2", name="Voice 2", reference_audio_path="ref2.wav")
+                            )
+                            raise RuntimeError("boom")
+                with Session(engine) as session:
+                    self.assertIsNotNone(session.get(VoiceProfile, "v1"))
+                    self.assertIsNone(session.get(VoiceProfile, "v2"))
+            finally:
+                engine.dispose()
+
+    def test_voice_batch_migration_preserves_remote_prompt_and_rolls_back(self):
+        engine = create_sqlalchemy_engine("sqlite://")
+        event.listen(engine, "connect", database._enable_sqlite_foreign_keys)
+        with patch.object(database, "engine", engine):
+            database._apply_migrations(target_version=68)
+            with Session(engine) as session:
+                session.add(ShotImageConnection(port=8189, credential_id="fixture"))
+                session.add(ComputeConnection(id="c", name="test", credential_id="fixture"))
+                session.add(VoiceGenerationTask(id="t", voice_profile_id="v", voice_profile_name="Voice",
+                                                text="test", output_filename="test.wav", queue_sequence=1))
+                session.commit()
+                session.add(CloudGPUInstance(visual_port=8189, compute_connection_id="c", instance_id="i",
+                                             gpu_uuid="gpu", narration_local_port=18191))
+                session.commit()
+            with engine.begin() as conn:
+                sql = conn.exec_driver_sql
+                sql("DROP TABLE cloud_voice_batches")
+                sql("""CREATE TABLE cloud_voice_batches(
+                    id TEXT PRIMARY KEY, task_id TEXT, port INTEGER, kind TEXT, items_json TEXT,
+                    status TEXT, prompt_id TEXT, results_json TEXT, next_check REAL, missing_since REAL, error TEXT,
+                    FOREIGN KEY(task_id) REFERENCES voice_generation_tasks(id) ON DELETE CASCADE,
+                    FOREIGN KEY(port) REFERENCES cloud_gpu_instances(visual_port))""")
+                sql("INSERT INTO cloud_voice_batches VALUES('b','t',8189,'tts','[]','remote','prompt','',0,0,'')")
+            with patch.object(database, "_validate_database", side_effect=RuntimeError("rollback")):
+                with self.assertRaisesRegex(RuntimeError, "rollback"):
+                    database._apply_migrations()
+            with engine.connect() as conn:
+                self.assertEqual(conn.exec_driver_sql("SELECT max(version) FROM schema_migrations").scalar(), 68)
+                self.assertIn("cloud_gpu_instances", {fk["referred_table"] for fk in inspect(conn).get_foreign_keys("cloud_voice_batches")})
+            database._apply_migrations()
+            with engine.connect() as conn:
+                self.assertEqual(conn.exec_driver_sql("SELECT status,prompt_id FROM cloud_voice_batches").one(),
+                                 ("remote", "prompt"))
+                self.assertFalse(conn.exec_driver_sql("PRAGMA foreign_key_check").all())
+                self.assertIn("shot_image_connections", {fk["referred_table"] for fk in inspect(conn).get_foreign_keys("cloud_voice_batches")})
 
 
-def test_v43_removes_retired_schema_and_preserves_existing_records(tmp_path):
-    path = tmp_path / "app.db"
-    engine = create_sqlalchemy_engine(f"sqlite:///{path}")
-    event.listen(engine, "connect", database._enable_sqlite_foreign_keys)
-    with patch.object(database, "engine", engine):
-        database._apply_migrations(target_version=42)
-        with engine.begin() as connection:
-            connection.exec_driver_sql("CREATE TABLE projects (id VARCHAR PRIMARY KEY)")
-            connection.exec_driver_sql("INSERT INTO projects VALUES ('old-project')")
-            connection.exec_driver_sql(
-                "UPDATE standard_prompts SET content = 'custom prompt'"
-            )
-            connection.exec_driver_sql(
-                "INSERT INTO compute_connections (id, name, provider, credential_id, created_at) "
-                "VALUES ('compute', 'name', 'compute.compshare', 'credential', 'now')"
-            )
-        database.create_db_and_tables()
-        database.create_db_and_tables()
-
-    assert set(inspect(engine).get_table_names()) == (
-        set(database.SQLModel.metadata.tables) | {"schema_migrations", "list_state"}
-    )
-    assert "management_mode" not in {
-        column["name"] for column in inspect(engine).get_columns("compute_connections")
-    }
-    with engine.connect() as connection:
-        assert connection.exec_driver_sql("SELECT content FROM standard_prompts").scalar() == "custom prompt"
-        assert connection.exec_driver_sql("SELECT credential_id FROM compute_connections").scalar() == "credential"
-    engine.dispose()
-
-    backup, = (tmp_path / ".backup").glob("app-schema-42-*.db")
-    with sqlite3.connect(backup) as archived:
-        assert archived.execute("SELECT id FROM projects").fetchone() == ("old-project",)
-
-
-def test_v43_failure_rolls_back_schema_and_version(tmp_path):
-    engine = create_sqlalchemy_engine(f"sqlite:///{tmp_path / 'app.db'}")
-    with patch.object(database, "engine", engine):
-        database._apply_migrations(target_version=42)
-        with patch.object(database, "_validate_database", side_effect=RuntimeError("validation failed")):
-            with unittest.TestCase().assertRaisesRegex(RuntimeError, "validation failed"):
-                database.create_db_and_tables()
-
-    assert "video_shots" in inspect(engine).get_table_names()
-    assert "management_mode" in {
-        column["name"] for column in inspect(engine).get_columns("compute_connections")
-    }
-    with engine.connect() as connection:
-        assert connection.exec_driver_sql("SELECT MAX(version) FROM schema_migrations").scalar() == 42
-    engine.dispose()
+if __name__ == "__main__":
+    unittest.main()

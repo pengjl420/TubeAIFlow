@@ -15,8 +15,10 @@ from app.infrastructure.platform_support import MAC, foreign_path
 
 
 BASE_DIR = Path(__file__).resolve().parents[1]
-PROJECT_MODELS_DIR = BASE_DIR.parent / "models"
-PROJECT_RUNTIMES_DIR = BASE_DIR.parent / "runtimes"
+# Desktop installs keep the engine read-only and store user files outside the bundle.
+DATA_ROOT = Path(os.environ.get("TUBE_DATA_ROOT") or BASE_DIR.parent).expanduser().resolve()
+PROJECT_MODELS_DIR = DATA_ROOT / "models"
+PROJECT_RUNTIMES_DIR = DATA_ROOT / "runtimes"
 TTS_RUNTIME_LAYOUT = {
     "qwen_tts": (
         "qwen3-tts",
@@ -50,7 +52,9 @@ TTS_MODEL_PATHS = {
     "cosyvoice_model_dir": PROJECT_MODELS_DIR / "Cosyvoice2-Yue-ZoengJyutGaai",
     "qwen_tts_model_dir": PROJECT_MODELS_DIR / "Qwen3-TTS-12Hz-1.7B-Base",
 }
-DEFAULT_WORKSPACE_DIR = (BASE_DIR / "workspace").resolve()
+DEFAULT_WORKSPACE_DIR = (
+    DATA_ROOT / "workspace" if os.environ.get("TUBE_DATA_ROOT") else BASE_DIR / "workspace"
+).resolve()
 DATABASE_PATH = DEFAULT_WORKSPACE_DIR / "app.db"
 _SETTINGS_OVERRIDE: ContextVar[dict | None] = ContextVar(
     "tubeaifolw_settings_override", default=None
@@ -295,7 +299,9 @@ def _normalize_paths(settings: Settings) -> Settings:
     for engine, (directory, entrypoint, legacy_root, legacy_python) in TTS_RUNTIME_LAYOUT.items():
         root_field = f"{engine}_root"
         python_field = f"{engine}_python"
-        if MAC and (getattr(settings, root_field), getattr(settings, python_field)) == (legacy_root, legacy_python):
+        legacy_pair = (getattr(settings, root_field), getattr(settings, python_field)) == (legacy_root, legacy_python)
+        if legacy_pair and (MAC or (os.environ.get("TUBE_DATA_ROOT") and
+                                    not (legacy_root.is_dir() and legacy_python.is_file()))):
             setattr(settings, root_field, None)
             setattr(settings, python_field, None)
         if MAC:

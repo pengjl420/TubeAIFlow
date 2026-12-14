@@ -13,7 +13,7 @@ class CloudVoiceBatch(SQLModel, table=True):
 
     id: str = Field(primary_key=True)
     task_id: str = Field(foreign_key="voice_generation_tasks.id", ondelete="CASCADE", index=True)
-    port: int = Field(foreign_key="cloud_gpu_instances.visual_port", index=True)
+    port: int = Field(foreign_key="shot_image_connections.port", index=True)
     kind: str
     items_json: str
     status: str = "queued"

@@ -9,19 +9,22 @@ from threading import Thread
 from time import sleep
 
 import uvicorn
-from fastapi.middleware.cors import CORSMiddleware
 from sqlmodel import Session
 
 
 BACKEND = Path(__file__).resolve().parents[2] / "backend"
 
 
-def main(workspace: Path) -> None:
+def main(workspace: Path, frontend_port: int) -> None:
     sys.path.insert(0, str(BACKEND))
     from app import config
 
     config.DATABASE_PATH = workspace / "app.db"
     from app import database
+    from app.shared import local_access
+
+    # Both CORS and the request guard must recognize this test server only.
+    local_access.LOCAL_ORIGINS += (f"http://127.0.0.1:{frontend_port}",)
     from app.main import app
     from app.models.settings import SystemSetting
     from app.run import configure_event_loop
@@ -36,12 +39,6 @@ def main(workspace: Path) -> None:
         session.add(SystemSetting(config_json=json.dumps(settings)))
         session.commit()
     config.clear_settings_cache()
-    app.add_middleware(
-        CORSMiddleware,
-        allow_origin_regex=r"http://127\.0\.0\.1:[0-9]+",
-        allow_methods=["*"],
-        allow_headers=["*"],
-    )
 
     with socket() as listener:
         listener.bind(("127.0.0.1", 0))
@@ -59,4 +56,4 @@ def main(workspace: Path) -> None:
 
 
 if __name__ == "__main__":
-    main(Path(sys.argv[1]).resolve())
+    main(Path(sys.argv[1]).resolve(), int(sys.argv[2]))

@@ -7,6 +7,16 @@ from app.infrastructure import ffmpeg
 
 
 class FfmpegUtilsTests(unittest.TestCase):
+    @patch("app.infrastructure.ffmpeg.subprocess.run")
+    def test_movie_timescale_probes_mov_muxer_capabilities(self, run_mock) -> None:
+        for output, expected in [
+            ("-video_track_timescale", False),
+            ("-video_track_timescale -movie_timescale", True),
+            ("unknown muxer", None),
+        ]:
+            run_mock.return_value = subprocess.CompletedProcess([], 0, output, "")
+            self.assertIs(ffmpeg.supports_movie_timescale("ffmpeg"), expected)
+
     @patch("app.infrastructure.ffmpeg._resolve_tool", return_value="ffmpeg")
     @patch("app.infrastructure.ffmpeg.subprocess.run")
     def test_run_ffmpeg_uses_stable_output_decoding(self, run_mock, _resolve_mock) -> None:

@@ -1,0 +1,23 @@
+[package]
+name = "tubeaifolw-desktop"
+version = "0.2.0"
+description = "TubeAiFolw Desktop Shell (Tauri v2)"
+authors = ["TubeAiFolw"]
+edition = "2021"
+
+[lib]
+name = "tubeaifolw_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+uuid = { version = "1", features = ["v4"] }
+
+[features]
+custom-protocol = ["tauri/custom-protocol"]

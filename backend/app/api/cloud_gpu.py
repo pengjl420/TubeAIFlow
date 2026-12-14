@@ -64,12 +64,12 @@ def list_instances(session: Session = Depends(get_session)):
 
 @router.put("/{visual_port}")
 def save_instance(visual_port: int, payload: InstanceConfig, session: Session = Depends(get_session)):
-    from app.api.compute import _instance
+    from app.services.compute_service import get_instance
 
     compute = session.get(ComputeConnection, payload.compute_connection_id)
     if compute is None:
         raise HTTPException(404, "云平台连接不存在。")
-    platform_instance = _instance(compute, payload.instance_id)
+    platform_instance = get_instance(compute, payload.instance_id)
     if platform_instance.gpu_count > 1:
         raise HTTPException(422, "当前共享调度只支持单卡实例。")
     cloud_gpu.lock_database(session)
@@ -139,7 +139,7 @@ def check_instance(visual_port: int, session: Session = Depends(get_session)):
 
 @router.post("/{visual_port}/resume")
 def resume_instance(visual_port: int, session: Session = Depends(get_session)):
-    from app.api.compute import _instance
+    from app.services.compute_service import get_instance
 
     row = session.get(CloudGPUInstance, visual_port)
     if row is None:
@@ -150,7 +150,7 @@ def resume_instance(visual_port: int, session: Session = Depends(get_session)):
     if time.time() < requested + INTERRUPTED_SECONDS:
         raise HTTPException(409, "关机结果仍待确认。请等待平台状态稳定后重试。")
     connection = session.get(ComputeConnection, row.compute_connection_id)
-    if _instance(connection, row.instance_id).state != "Running":
+    if get_instance(connection, row.instance_id).state != "Running":
         raise HTTPException(409, "云平台尚未确认实例运行。")
     check_instance(visual_port, session)
     cloud_gpu.lock_database(session)

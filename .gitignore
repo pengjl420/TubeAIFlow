@@ -18,6 +18,10 @@ dist/
 /.downloads/
 /models/
 /desktop/
+/desktop-tauri/src-tauri/target/
+/desktop-tauri/src-tauri/gen/
+/desktop-tauri/src-tauri/engine/
+/desktop-tauri/src-tauri/.engine-*/
 /reports/
 /backend/workspace/
 /workspace/

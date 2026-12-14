@@ -11,7 +11,6 @@
     "preview": "vite preview --host 127.0.0.1 --port 5173"
   },
   "dependencies": {
-    "@vitejs/plugin-vue": "^5.2.1",
     "axios": "^1.7.9",
     "dompurify": "^3.5.1",
     "lucide-vue-next": "^0.577.0",
@@ -21,6 +20,7 @@
   },
   "devDependencies": {
     "@types/dompurify": "^3.0.5",
+    "@vitejs/plugin-vue": "^5.2.1",
     "playwright": "1.62.1",
     "typescript": "^5.7.2",
     "vite": "^6.0.5",

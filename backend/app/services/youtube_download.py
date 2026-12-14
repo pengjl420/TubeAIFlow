@@ -1,19 +1,26 @@
+import errno
+import hashlib
 import json
 import logging
 import os
 import re
-from app.infrastructure.platform_support import find_tool
+import shutil
 import subprocess
 import threading
+import sys
+import tempfile
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
+
+from app.infrastructure.platform_support import find_tool
 
 from sqlalchemy import update
 from sqlmodel import Session, select
 
 from app.config import DEFAULT_WORKSPACE_DIR, get_settings
-from app.database import engine
+from app.database import begin_immediate, engine
 from app.infrastructure import ffmpeg, process_runner
+from app.infrastructure.atomic_files import write_text_atomic
 from app.infrastructure.file_storage import ensure_inside_workspace
 from app.infrastructure.output_names import safe_file_stem
 from app.models.youtube_download import YouTubeDownloadTask
@@ -156,6 +163,22 @@ def _staging_directory(task: YouTubeDownloadTask) -> Path:
     return ensure_inside_workspace(workspace / ".youtube-download-staging" / task.id / str(task.staging_generation), workspace)
 
 
+def _publication_digest(task: YouTubeDownloadTask) -> Path:
+    # Keep the receipt across staging generations until the completion commit.
+    workspace = Path(task.workspace)
+    directory = ensure_inside_workspace(workspace / ".youtube-download-staging" / task.id, workspace)
+    return directory / "publish.sha256"
+
+
+def _video_digest(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            process_runner.check_cancelled(PROCESS_KEY)
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def wake_worker() -> None:
     _wake.set()
 
@@ -165,6 +188,7 @@ def recover_tasks(session: Session) -> None:
     for old, new in (("running", "interrupted"), ("cancelling", "cancelled")):
         session.execute(update(YouTubeDownloadTask).where(YouTubeDownloadTask.status == old).values(
             status=new, stage=None, progress=None,
+            published_filename=None if old == "cancelling" else YouTubeDownloadTask.published_filename,
             staging_generation=YouTubeDownloadTask.staging_generation + 1,
         ))
     session.commit()
@@ -195,7 +219,7 @@ def _worker(stop: threading.Event) -> None:
 
 def _claim_task(stop: threading.Event) -> YouTubeDownloadTask | None:
     with Session(engine, expire_on_commit=False) as session:
-        session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+        begin_immediate(session)
         if stop.is_set() or session.exec(select(YouTubeDownloadTask.id).where(
             YouTubeDownloadTask.status.in_(ACTIVE)
         )).first():
@@ -232,35 +256,81 @@ def process_next(stop: threading.Event) -> bool:
     return True
 
 
+def _publish_copy(temporary: Path, destination: Path) -> None:
+    """Atomically publish on the destination volume without overwriting another file."""
+    if sys.platform == "darwin":
+        import ctypes
+
+        rename = ctypes.CDLL(None, use_errno=True).renamex_np
+        rename.argtypes = (ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint)
+        if rename(os.fsencode(temporary), os.fsencode(destination), 0x00000004):  # RENAME_EXCL
+            code = ctypes.get_errno()
+            raise OSError(code, os.strerror(code), str(destination))
+    elif os.name == "nt":
+        temporary.rename(destination)  # Windows rename fails if destination exists.
+    else:
+        os.link(temporary, destination)
+
+
+def _publish(session: Session, task: YouTubeDownloadTask, source: Path,
+             destination: Path, stop: threading.Event) -> None:
+    try:
+        if os.name == "nt":
+            source.rename(destination)
+            return
+        destination.hardlink_to(source)
+    except OSError as exc:
+        if exc.errno not in {errno.EXDEV, errno.EPERM, errno.EOPNOTSUPP} and getattr(exc, "winerror", None) != 17:
+            raise
+        # The filename reservation is durable. Do not hold SQLite's only writer
+        # while copying a large file. Re-check cancellation before publishing.
+        session.commit()
+        with tempfile.NamedTemporaryFile(dir=destination.parent, suffix=".tmp", delete=False) as file:
+            temporary = Path(file.name)
+        try:
+            shutil.copy2(source, temporary)
+            begin_immediate(session)
+            session.refresh(task)
+            if stop.is_set() or task.status != "running":
+                task.published_filename = None
+                return
+            _publish_copy(temporary, destination)
+        finally:
+            temporary.unlink(missing_ok=True)
+    source.unlink()
+
+
 def _finish(task_id: str, stop: threading.Event, *, source: Path | None = None,
             media: dict | None = None, error: str | None = None) -> None:
-    with Session(engine) as session:
-        session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+    with Session(engine, expire_on_commit=False) as session:
+        begin_immediate(session)
         task = session.get(YouTubeDownloadTask, task_id)
         if (task.status == "running" and not stop.is_set() and source is not None
                 and media is not None and not task.published_filename):
-            # Save the destination before moving the file so a retry can recover it after a crash.
+            # Hash outside SQLite's write lock. A filename alone cannot prove ownership.
+            receipt = _publication_digest(task)
             task.published_filename = _reserve_filename(session, task)
             session.commit()
-            session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+            write_text_atomic(receipt, _video_digest(source))
+            begin_immediate(session)
             session.refresh(task)
-        if task.status == "cancelling":
-            task.status = "cancelled"
-        elif stop.is_set():
-            task.status = "interrupted"
-        elif source is not None and media is not None:
+            if stop.is_set() or task.status != "running":
+                task.published_filename = None
+        if task.status == "running" and not stop.is_set() and source is not None and media is not None:
             destination = output_file(task)
             if source != destination:
                 try:
-                    if os.name == "nt":
-                        source.rename(destination)
-                    else:
-                        destination.hardlink_to(source)
-                        source.unlink()
+                    _publish(session, task, source, destination, stop)
                 except FileExistsError:
                     task.published_filename = None
                     session.commit()
                     raise ValueError("保存时出现同名文件，请重试") from None
+        if task.status == "cancelling":
+            task.published_filename = None
+            task.status = "cancelled"
+        elif stop.is_set():
+            task.status = "interrupted"
+        elif source is not None and media is not None:
             task.status = "completed"
             task.width = media["width"]
             task.height = media["height"]
@@ -272,10 +342,17 @@ def _finish(task_id: str, stop: threading.Event, *, source: Path | None = None,
         task.finished_at = utc_now_iso()
         staging = _staging_directory(task) if task.status == "completed" else None
         session.commit()
+    if staging is not None or not task.published_filename:
+        try:
+            _publication_digest(task).unlink(missing_ok=True)
+        except (OSError, ValueError):
+            logger.warning("Could not remove download receipt for %s", task_id)
     if staging is not None:
         for directory in (staging, staging.parent):
             try:
                 directory.rmdir()
+            except FileNotFoundError:
+                continue
             except OSError:
                 break
 
@@ -294,10 +371,23 @@ def _progress(task_id: str, stage: str, progress: float | None = None, title: st
 def _prepare_output(task: YouTubeDownloadTask) -> tuple[Path, dict]:
     process_runner.check_cancelled(PROCESS_KEY)
     # Publishing can succeed just before the application loses its database transaction.
+    if task.published_filename:
+        final = output_file(task)
+        receipt = _publication_digest(task)
+        if final.is_file() and not receipt.is_symlink() and receipt.is_file() and receipt.stat().st_size == 64:
+            if receipt.read_bytes() == _video_digest(final).encode("ascii"):
+                return final, _probe(final, task.quality)
+        # Leave unverified files untouched and reserve a fresh name when ready.
+        with Session(engine) as session:
+            session.execute(update(YouTubeDownloadTask).where(
+                YouTubeDownloadTask.id == task.id, YouTubeDownloadTask.status == "running",
+            ).values(published_filename=None))
+            session.commit()
+        task.published_filename = None
     legacy = _legacy_directory(task)
     legacy_title = ensure_inside_workspace(legacy / f"{_title_stem(task)}.mp4", legacy)
     legacy_video = ensure_inside_workspace(legacy / (task.output_filename or f"{task.video_id}.mp4"), legacy)
-    for final in (output_file(task), legacy_title, legacy_video):
+    for final in (legacy_title, legacy_video):
         if final.is_file():
             return final, _probe(final, task.quality)
     staging = _staging_directory(task)

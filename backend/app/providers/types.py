@@ -9,6 +9,7 @@ class ProviderCategory(StrEnum):
     VIDEO = "video"
     LLM = "llm"
     STOCK = "stock"
+    COMPUTE = "compute"
 
 
 class ProviderCapability(StrEnum):
@@ -17,6 +18,8 @@ class ProviderCapability(StrEnum):
     REFERENCE_TEXT = "reference_text"
     SPEED = "speed"
     LOCAL_INFERENCE = "local_inference"
+    REMOTE_WORKER = "remote_worker"
+    CLOUD_API = "cloud_api"
     NEGATIVE_PROMPT = "negative_prompt"
     SEED = "seed"
     ASYNC_TASK = "async_task"

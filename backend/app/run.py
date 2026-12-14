@@ -5,11 +5,12 @@ from typing import BinaryIO
 
 import uvicorn
 
-from app.config import BASE_DIR, get_settings
+from app.config import DEFAULT_WORKSPACE_DIR, get_settings
 from app.infrastructure.logging_config import configure_logging
+from app.shared.local_access import STARTUP_ID
 
 
-LOCK_PATH = BASE_DIR / "workspace" / "backend.lock"
+LOCK_PATH = DEFAULT_WORKSPACE_DIR / "backend.lock"
 
 
 class DesktopServer(uvicorn.Server):
@@ -28,14 +29,14 @@ def main() -> None:
     try:
         configure_event_loop()
         settings = get_settings()
-        log_path = configure_logging(getattr(settings, "workspace_dir", BASE_DIR / "workspace"))
+        log_path = configure_logging(getattr(settings, "workspace_dir", DEFAULT_WORKSPACE_DIR))
         print(f"TubeAiFolw Engine log: {log_path}")
         port = int(os.environ.get("APP_PORT_OVERRIDE") or settings.app_port)
-        if os.name == "nt" and os.environ.get("APP_PORT_OVERRIDE"):
+        if os.environ.get("APP_PORT_OVERRIDE") and (os.name == "nt" or STARTUP_ID):
             stop = LOCK_PATH.with_name(f"stop-{os.getpid()}")
             stop.unlink(missing_ok=True)
             try:
-                DesktopServer(uvicorn.Config("app.main:app", host=settings.app_host, port=port, reload=False)).run()
+                DesktopServer(uvicorn.Config("app.main:app", host=settings.app_host, port=port, access_log=False, reload=False)).run()
             finally:
                 stop.unlink(missing_ok=True)
             return
@@ -45,6 +46,7 @@ def main() -> None:
             port=port,
             # The launcher must own one stable process. Developers can run
             # uvicorn with --reload manually when hot reload is required.
+            access_log=False,
             reload=False,
         )
     finally:

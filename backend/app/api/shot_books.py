@@ -13,9 +13,14 @@ from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.orm import aliased
 from sqlmodel import Session, select
 
-from app.api.video_productions import ReleaseDateInput, set_production_release_date
+from app.services.video_resolution import parse_resolution
+from app.services.video_production_service import (
+    ReleaseDateInput,
+    set_production_release_date,
+    shot_book_release_dates,
+)
 from app.config import get_settings
-from app.database import get_session
+from app.database import begin_immediate, get_session
 from app.infrastructure import process_runner
 from app.infrastructure.atomic_files import atomic_output_path
 from app.infrastructure.output_names import new_record_id, safe_file_stem
@@ -115,7 +120,7 @@ def import_book(
     book, tables, data = _read(file)
     digest = book.id
     if voice_task_id:
-        session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+        begin_immediate(session)
     existing = _imported_book(session, digest)
     if existing:
         return {"success": True, "data": existing}
@@ -150,25 +155,6 @@ def import_book(
         raise HTTPException(500, "无法归档原始工作簿，请检查工作目录。") from exc
     session.commit()
     return {"success": True, "data": _require(session, book.id)}
-
-
-def shot_book_release_dates():
-    book_production = aliased(VideoProduction)
-    voice_production = aliased(VideoProduction)
-    release_date = case(
-        (book_production.id.is_not(None), book_production.release_date),
-        (voice_production.id.is_not(None), voice_production.release_date),
-        (VoiceGenerationTask.id.is_not(None), VoiceGenerationTask.release_date),
-        else_=ShotBook.release_date,
-    )
-    return (
-        select(ShotBook.id.label("book_id"), release_date.label("release_date"))
-        .select_from(ShotBook)
-        .outerjoin(book_production, book_production.book_id == ShotBook.id)
-        .outerjoin(voice_production, voice_production.voice_task_id == ShotBook.voice_task_id)
-        .outerjoin(VoiceGenerationTask, VoiceGenerationTask.id == ShotBook.voice_task_id)
-        .subquery()
-    )
 
 
 @router.get("")
@@ -238,9 +224,27 @@ def get_book(book_id: str, session: Session = Depends(get_session)):
     }}
 
 
+class VideoResolutionInput(BaseModel):
+    video_resolution: str = Field(max_length=9)
+
+
+@router.patch("/{book_id}/video-resolution")
+def set_video_resolution(book_id: str, payload: VideoResolutionInput, session: Session = Depends(get_session)):
+    try:
+        parse_resolution(payload.video_resolution)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    begin_immediate(session)
+    book = _require(session, book_id)
+    book.video_resolution = payload.video_resolution
+    session.commit()
+    session.refresh(book)
+    return {"success": True, "data": book}
+
+
 @router.patch("/{book_id}")
 def rename_book(book_id: str, payload: BookRename, session: Session = Depends(get_session)):
-    session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+    begin_immediate(session)
     book = _require(session, book_id)
     book.archive_name = book_archive_name(book)
     book.project_title = payload.project_title
@@ -251,7 +255,7 @@ def rename_book(book_id: str, payload: BookRename, session: Session = Depends(ge
 
 @router.patch("/{book_id}/release-date")
 def update_book_release_date(book_id: str, payload: ReleaseDateInput, session: Session = Depends(get_session)):
-    session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+    begin_immediate(session)
     book = _require(session, book_id)
     production = session.exec(select(VideoProduction).where(VideoProduction.book_id == book.id)).one_or_none()
     if production is None and book.voice_task_id:
@@ -280,7 +284,7 @@ def delete_shot(book_id: str, shot_id: str, terminate_tasks: bool = False, sessi
 
 def _delete_book_content(session: Session, book_id: str, shot_id: str | None = None, *, terminate_tasks: bool):
     # Serialize the dependency checks and deletion with queue writes.
-    session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+    begin_immediate(session)
     target = _require(session, book_id, shot_id)
     if shot_id is not None:
         reused_by = session.exec(select(BookShot.shot_id).where(

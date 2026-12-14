@@ -63,6 +63,7 @@ class ProcessRunnerDeferredTests(unittest.TestCase):
                     capture_output=True,
                     check=False,
                     timeout=10,
+                    creationflags=getattr(process_runner.subprocess, "CREATE_NO_WINDOW", 0),
                 )
                 process.kill.assert_not_called()
 

@@ -5,6 +5,8 @@ import {
   createShotImageJob, createShotVideoJob, getDefaultShotConnection, listShotImageJobs,
   shotImageUrl, shotVideoUrl, updateShotImageJob, type Reference, type ShotImageConnection, type ShotImageJob,
 } from '../../api/shotBooks'
+import { usePolling } from '../../composables/usePolling'
+import { confirmAction } from '../../services/feedback'
 
 const props = defineProps<{
   bookId: string; shotId: string; disabled: boolean; references?: Reference[]; asset?: boolean; visible?: boolean
@@ -52,7 +54,6 @@ const preview = ref<{ kind: 'image' | 'video'; url: string } | null>(null)
 const canSubmit = computed(() => !busy.value && !props.disabled && !active.value && ready.value &&
   !refreshError.value && !configLoading.value && !configError.value && !!savedConnection.value)
 const requestIds: Partial<Record<'sequence' | 'image' | 'video', string>> = {}
-let timer: number | undefined
 let disposed = false
 let refreshSequence = 0
 let referenceVersion: string | undefined
@@ -98,19 +99,14 @@ async function refreshJobs() {
   }
 }
 
-async function poll() {
-  await refreshJobs()
-  if (!disposed) timer = window.setTimeout(() => void poll(), 3000)
-}
+usePolling(refreshJobs, 3000)
 
 onMounted(() => {
-  void poll()
   if (!props.asset || props.referenceGeneratable) void refreshConfig()
 })
 
 onBeforeUnmount(() => {
   disposed = true
-  window.clearTimeout(timer)
 })
 
 function submitImageForm(event: SubmitEvent) {
@@ -151,8 +147,15 @@ async function submit(mode: 'sequence' | 'image' | 'video') {
 
 async function update(job: ShotImageJob, action: 'resume' | 'resolve-unknown') {
   if (busy.value) return
-  if (action === 'resolve-unknown' &&
-    !window.confirm('请先确认云端队列中此任务已结束或未接收。人工结束只更新本地状态。')) return
+  if (action === 'resolve-unknown') {
+    const confirmed = await confirmAction({
+      title: '确认人工结束任务',
+      description: '请先确认云端队列中此任务已结束或未接收。人工结束只更新本地状态。',
+      confirmText: '确认结束',
+      tone: 'warning',
+    })
+    if (!confirmed) return
+  }
   busy.value = true
   error.value = ''
   try {

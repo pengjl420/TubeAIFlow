@@ -20,7 +20,7 @@ import { ApiError } from '../api/client'
 import { confirmAction, showToast } from '../services/feedback'
 import {
   deleteBook, deleteShot, getBook, getBookProduction, getShot, listBookAssets, listBooks,
-  mediaBatchVideoUrl, referenceImageUrl, renameBook, saveBookReleaseDate,
+  mediaBatchVideoUrl, referenceImageUrl, renameBook, saveBookResolution, saveBookReleaseDate,
   saveShot, selectGeneratedReference, setReferenceRequirement, uploadReference, type AssetWithDependencies, type BookAsset,
   type BookDetails, type ProductionAssociation, type Reference, type ShotBook,
   type ShotDetails, type ShotFields,
@@ -109,6 +109,46 @@ function clearBookFilters() {
   bookQuery.value = ''
   bookStatusFilter.value = 'all'
   releaseDateFilter.value = ''
+}
+
+const resolutions = ['640x360', '854x480', '1280x720', '1920x1080', '2560x1440', '3840x2160']
+const resolutionLabels: Record<string, string> = { '2560x1440': '（2K）', '3840x2160': '（4K UHD）' }
+const resolutionDialog = ref<HTMLDialogElement>()
+const preset = ref('')
+const width = ref(1280)
+const height = ref(720)
+const savingResolution = ref(false)
+const resolutionError = ref('')
+
+function openResolution() {
+  const current = book.value?.book.video_resolution || ''
+  preset.value = !current || resolutions.includes(current) ? current : 'custom'
+  const dimensions = (current || '1280x720').split('x').map(Number)
+  width.value = dimensions[0]
+  height.value = dimensions[1]
+  resolutionError.value = ''
+  resolutionDialog.value?.showModal()
+}
+
+async function saveResolution() {
+  const id = book.value?.book.id
+  if (!id || savingResolution.value) return
+  const value = preset.value === 'custom' ? width.value + 'x' + height.value : preset.value
+  if (preset.value === 'custom' && width.value <= height.value) {
+    resolutionError.value = '横屏视频的宽度须大于高度。'
+    return
+  }
+  savingResolution.value = true
+  try {
+    const updated = await saveBookResolution(id, value)
+    if (book.value?.book.id === id) book.value.book.video_resolution = updated.video_resolution
+    resolutionDialog.value?.close()
+    showToast({ title: '项目视频分辨率已更新', tone: 'success' })
+  } catch (reason) {
+    resolutionError.value = (reason as Error).message
+  } finally {
+    savingResolution.value = false
+  }
 }
 
 const renameDialog = ref<HTMLDialogElement>()
@@ -838,6 +878,9 @@ async function remove(shotId?: string) {
             <span v-if="book.voice_title">关联配音 · {{ book.voice_title }}</span>
             <span>配音时长 · {{ formatDuration(book.voice_duration, '—') }}</span>
             <span>{{ book.shots.length }} 镜</span>
+            <button class="resolution-link" type="button" @click="openResolution">
+              视频分辨率 · {{ book.book.video_resolution?.replace('x', ' × ') || '跟随工作流' }} ▾
+            </button>
           </p>
         </div>
       </div>
@@ -911,6 +954,28 @@ async function remove(shotId?: string) {
     <ShotBookImportDrawer v-if="importOpen && !bookId" @close="closeImport" @imported="openImportedBook" />
     <ShotBatchQueueDialog v-if="queueDialogOpen && !bookId" :release-calendar="releaseCalendar"
       @close="queueDialogOpen = false" @saved="queuePositionSaved" @refresh="refreshLibraryStatus" />
+    <dialog v-if="book" :key="book.book.id" ref="resolutionDialog" class="rename-dialog" aria-labelledby="resolution-title" @cancel="savingResolution && $event.preventDefault()">
+      <form @submit.prevent="saveResolution" @input="resolutionError = ''">
+        <h2 id="resolution-title">项目视频分辨率</h2>
+        <select v-model="preset" aria-label="视频分辨率" autofocus>
+          <option value="">跟随工作流</option>
+          <option v-for="size in resolutions" :key="size" :value="size">{{ size.replace('x', ' × ') }}{{ resolutionLabels[size] }}</option>
+          <option value="custom">自定义横屏尺寸</option>
+        </select>
+        <div v-if="preset === 'custom'" class="resolution-size">
+          <label>宽度（像素）<input v-model.number="width" type="number" min="128" max="4096" step="2" required></label>
+          <label>高度（像素）<input v-model.number="height" type="number" min="128" max="4096" step="2" required></label>
+        </div>
+        <small>仅影响本项目新建的视频任务和批次，已排队任务和已有视频保持不变。</small>
+        <small v-if="preset">宽高须为 128 至 4096 的偶数。自定义工作流需在云 GPU 设置中绑定宽高节点。</small>
+        <small v-if="resolutionLabels[preset]">高分辨率输出需要更多显存，建议先试生成一个镜头，再创建批次。</small>
+        <p v-if="resolutionError" class="shot-error" role="alert">{{ resolutionError }}</p>
+        <div class="rename-actions">
+          <button type="button" :disabled="savingResolution" @click="resolutionDialog?.close()">取消</button>
+          <button type="submit" class="shot-primary" :disabled="savingResolution">{{ savingResolution ? '保存中…' : '保存' }}</button>
+        </div>
+      </form>
+    </dialog>
     <dialog ref="renameDialog" class="rename-dialog" aria-labelledby="rename-book-title" @cancel.prevent="closeRename">
       <form @submit.prevent="saveBookName">
         <h2 id="rename-book-title">修改分镜文档名称</h2>
@@ -1360,6 +1425,9 @@ button:disabled { opacity: .52; cursor: default; }
 .shot-primary:hover:not(:disabled) { background: var(--primary-hover); border-color: var(--primary-hover); color: #fff; }
 .shot-danger { color: #a42335; }
 .document-actions { position: relative; }
+.resolution-link { font: inherit; color: var(--ink); background: var(--surface); border: 1px solid var(--line); border-radius: 6px; padding: 3px 8px; cursor: pointer; }
+.resolution-size { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.resolution-size input, .rename-dialog select { box-sizing: border-box; width: 100%; padding: 8px; }
 .rename-dialog { width: min(420px, calc(100% - 32px)); box-sizing: border-box; padding: 24px; border: 1px solid var(--line); border-radius: 12px; background: var(--surface); color: var(--ink); }
 .rename-dialog::backdrop { background: #19253745; }
 .rename-dialog form { display: grid; gap: 12px; }

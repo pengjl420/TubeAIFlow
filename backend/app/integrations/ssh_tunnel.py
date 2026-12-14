@@ -1,5 +1,4 @@
 import os
-import sys
 import time
 import shutil
 import subprocess
@@ -53,14 +52,12 @@ class TunnelManager:
             with self._lock:
                 generation = self._generation
                 password_tunnel = self._password_tunnels.get(local_port)
-                # A Mac may wake with a half-open TCP connection. Paramiko can still
+                # A laptop may wake with a half-open TCP connection. Paramiko can still
                 # report it as active. Check once per tunnel after a clock gap.
-                check_transport = False
-                if sys.platform == "darwin":
-                    offset = time.time() - time.monotonic()
-                    previous = self._clock_offsets.get(local_port, offset)
-                    self._clock_offsets[local_port] = offset
-                    check_transport = abs(offset - previous) > 10
+                offset = time.time() - time.monotonic()
+                previous = self._clock_offsets.get(local_port, offset)
+                self._clock_offsets[local_port] = offset
+                check_transport = abs(offset - previous) > 10
             if password_tunnel and (not password_tunnel[1].is_active() or
                                     (check_transport and not password_tunnel[1].responsive())):
                 with self._lock:
@@ -169,7 +166,6 @@ class TunnelManager:
             tunnel_to_close = None
             process_to_stop = None
             with self._lock:
-                generation = self._generation
                 password_tunnel = self._password_tunnels.get(local_port)
                 if password_tunnel and password_tunnel[0] == target:
                     tunnel_to_close = password_tunnel[1]

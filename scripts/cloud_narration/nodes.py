@@ -1,5 +1,6 @@
 """ComfyUI nodes for the isolated TubeAiFolw narration instance."""
 
+import ast
 import asyncio
 import json
 import os
@@ -45,6 +46,17 @@ async def gpu(_request):
     return web.json_response(await asyncio.to_thread(managed_gpu_status))
 
 
+def compatible_runner(name):
+    # Inspect isolated scripts without importing their model dependencies.
+    try:
+        tree = ast.parse((ROOT / "runners" / name).read_text(encoding="utf-8"))
+    except (OSError, SyntaxError, ValueError):
+        return False
+    return any(isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name)
+               and node.targets[0].id == "BATCH_RUNNER_PROTOCOL"
+               and isinstance(node.value, ast.Constant) and node.value.value == 2 for node in tree.body)
+
+
 @PromptServer.instance.routes.get("/tubeaifolw/narration/readiness")
 async def readiness(_request):
     def files_present(engine, model_dir, weights, *required):
@@ -52,11 +64,17 @@ async def readiness(_request):
                 and all(path.is_file() for path in required)
                 and all((MODELS / model_dir / name).is_file() for name in weights))
 
+    shared = compatible_runner("runner_io.py")
+    align = shared and compatible_runner("align.py")
+    qwen = shared and compatible_runner("qwen3_tts_runner.py")
     return web.json_response({
         "protocol": 1,
         "batch_protocol": 1,
+        "long_batch": align and qwen,
+        "dedicated_gpu": os.getenv("NARRATION_DEDICATED_GPU") == "1",
+        "qwen_speed": supports_tempo(),
         "engines": {
-            "Qwen3-TTS": files_present("align", QWEN_MODEL,
+            "Qwen3-TTS": qwen and files_present("align", QWEN_MODEL,
                                        ("config.json", "model.safetensors", "speech_tokenizer/model.safetensors",
                                         "speech_tokenizer/config.json", "vocab.json", "merges.txt"),
                                        ROOT / "runners/qwen3_tts_runner.py", ROOT / "runners/runner_io.py",
@@ -72,24 +90,69 @@ async def readiness(_request):
                                         ROOT / "runners/cantonese_qc.py", ROOT / "runners/runner_io.py",
                                         ROOT / "engines/cosyvoice/cosyvoice/cli/cosyvoice.py"),
         },
-        "alignment": files_present("align", "Qwen3-ForcedAligner-0.6B",
+        "alignment": align and files_present("align", "Qwen3-ForcedAligner-0.6B",
                                    ("config.json", "model.safetensors"), ROOT / "runners/align.py"),
     })
 
 
-def run_engine(engine, args):
+def run_engine(engine, args, *, segments=1):
     executable = ENV_ROOT / engine / "bin" / "python"
     script = ROOT / "runners" / args[0]
     if not executable.is_file():
         raise RuntimeError(f"Missing isolated Python environment: {engine}")
-    subprocess.run([str(executable), str(script), *map(str, args[1:])], check=True, timeout=600)
+    subprocess.run([str(executable), str(script), *map(str, args[1:])], check=True, timeout=600 * ((segments + 3) // 4))
 
 
-def run_qwen(common, reference_text):
+def supports_tempo():
+    try:
+        import av
+        return "atempo" in av.filter.filters_available
+    except ImportError:
+        return False
+
+
+def adjust_tempo(path, speed):
+    """Change Qwen WAV duration before publishing and forced alignment."""
+    if speed == 1.0:
+        return
+    if not 0.7 <= speed <= 1.3:
+        raise ValueError("Qwen speed must be between 0.70 and 1.30")
+    import av
+
+    output = path.with_suffix(".tempo.wav")
+    with av.open(str(path)) as source:
+        stream = source.streams.audio[0]
+        graph = av.filter.Graph()
+        src = graph.add_abuffer(sample_rate=stream.rate, format=stream.format.name,
+                                layout=stream.layout.name, time_base=stream.time_base)
+        tempo = graph.add("atempo", str(speed))
+        fmt = graph.add("aformat", "sample_fmts=fltp")
+        sink = graph.add("abuffersink")
+        graph.link_nodes(src, tempo, fmt, sink)
+        graph.configure()
+        with soundfile.SoundFile(output, "w", stream.rate, stream.channels, subtype="PCM_16") as dest:
+            def drain():
+                while True:
+                    try:
+                        frame = sink.pull()
+                    except (av.error.BlockingIOError, av.error.EOFError):
+                        break
+                    dest.write(frame.to_ndarray().T)
+            for frame in source.decode(stream):
+                src.push(frame)
+                drain()
+            src.push(None)
+            drain()
+            if not dest.tell():
+                raise ValueError("Tempo filter produced empty audio")
+    output.replace(path)
+
+
+def run_qwen(common, reference_text, segments=1):
     # Use the compatible CUDA stack without installing into the alignment environment.
     run_engine("align", ["qwen3_tts_runner.py", "--qwen-root", ROOT / "engines/qwen",
                          "--model-dir", MODELS / QWEN_MODEL, "--language", "English",
-                         "--reference-text", reference_text, *common])
+                         "--reference-text", reference_text, *common], segments=segments)
 
 
 def save_audio(audio, path):
@@ -132,6 +195,7 @@ class NarrationTTS:
                 common.append("--require-gpu")
             if engine == "Qwen3-TTS":
                 run_qwen(common, reference_text)
+                adjust_tempo(target, speed)
             elif engine == "IndexTTS":
                 run_engine("index", ["index_tts_runner.py", "--index-root", ROOT / "engines/index",
                                      "--model-dir", MODELS / "IndexTTS", *common])
@@ -218,7 +282,8 @@ class NarrationBatch:
 
     def generate(self, manifest, job_key, engine, language, reference_audio=None, reference_text="", speed=1.0):
         rows = json.loads(manifest)
-        if not re.fullmatch(r"[0-9a-f]{32}", job_key) or not isinstance(rows, list) or not 1 <= len(rows) <= 4:
+        limit = 20 if engine in ("Qwen3-TTS", "alignment") else 4
+        if not re.fullmatch(r"[0-9a-f]{32}", job_key) or not isinstance(rows, list) or not 1 <= len(rows) <= limit:
             raise ValueError("Invalid narration batch")
         ids = set()
         for row in rows:
@@ -228,7 +293,9 @@ class NarrationBatch:
             ids.add(idx)
         with tempfile.TemporaryDirectory(dir=ROOT / "tmp") as directory:
             work = Path(directory)
-            device = self._synthesize(work, rows, engine, reference_audio, reference_text, speed) if engine != "alignment" else ""
+            device, failures = "", {}
+            if engine != "alignment":
+                device, failures = self._synthesize(work, rows, engine, reference_audio, reference_text, speed)
             align_inputs, results = [], []
             for row in rows:
                 idx = row["index"]
@@ -240,13 +307,20 @@ class NarrationBatch:
                 else:
                     wav = work / f"{idx}.wav"
                     if wav.is_file() and device.startswith("cuda:"):
+                        if engine == "Qwen3-TTS":
+                            adjust_tempo(wav, speed)
                         result["audio"] = self._publish(wav)
+                    else:
+                        result["failure"] = failures.get(str(idx), "inference")
                 if wav.is_file() and row["spoken"]:
                     align_inputs.append({"id": str(idx), "wav": str(wav), "text": row["spoken"]})
                 results.append(result)
             aligned = self._align(work, align_inputs, language)
             for row in results:
-                row["alignment"] = aligned.get(str(row["index"]), [])
+                value = aligned.get(str(row["index"]), [])
+                row["alignment"] = value if isinstance(value, list) else []
+                if engine == "alignment" and not row["alignment"]:
+                    row["failure"] = value.get("failure", "inference") if isinstance(value, dict) else "inference"
             return {"ui": {"segments": [json.dumps(results, ensure_ascii=False)], "device": [device]}}
 
     @staticmethod
@@ -259,9 +333,10 @@ class NarrationBatch:
         ]), encoding="utf-8")
         common = ["--batch-file", batch, "--voice", voice, "--device-report", device, "--require-gpu",
                   "--result-file", work / "results.json", "--progress-file", work / "progress.json"]
+        failures = {}
         try:
             if engine == "Qwen3-TTS":
-                run_qwen(common, reference_text)
+                run_qwen(common, reference_text, len(rows))
             elif engine == "IndexTTS":
                 run_engine("index", ["index_tts_runner.py", "--index-root", ROOT / "engines/index",
                                      "--model-dir", MODELS / "IndexTTS", *common])
@@ -269,10 +344,18 @@ class NarrationBatch:
                 run_engine("cosyvoice", ["cosyvoice_runner.py", "--cosyvoice-root", ROOT / "engines/cosyvoice",
                                          "--model-dir", MODELS / "Cosyvoice2-Yue-ZoengJyutGaai",
                                          "--reference-text", reference_text, "--speed", speed, *common])
-        except subprocess.SubprocessError:
+        except subprocess.SubprocessError as exc:
+            reason = "timeout" if isinstance(exc, subprocess.TimeoutExpired) else "process"
             if not device.is_file():
-                raise
-        return json.loads(device.read_text(encoding="utf-8"))
+                raise RuntimeError(f"Narration TTS {reason}") from None
+            failures = {str(row["index"]): reason for row in rows}
+            try:
+                for item in json.loads((work / "results.json").read_text(encoding="utf-8")):
+                    if isinstance(item, dict) and item.get("failure") in ("oom", "inference"):
+                        failures[str(item["segment_id"])] = item["failure"]
+            except (OSError, ValueError, TypeError, KeyError):
+                pass
+        return json.loads(device.read_text(encoding="utf-8")), failures
 
     @staticmethod
     def _align(work, rows, language):
@@ -280,11 +363,24 @@ class NarrationBatch:
             return {}
         manifest, result = work / "align-input.json", work / "align-result.json"
         manifest.write_text(json.dumps(rows, ensure_ascii=False), encoding="utf-8")
+        reason = "inference"
         try:
-            run_engine("align", ["align.py", MODELS / "Qwen3-ForcedAligner-0.6B", "--batch", manifest, language, result])
-            return json.loads(result.read_text(encoding="utf-8"))
-        except (subprocess.SubprocessError, OSError, ValueError, RuntimeError):
-            return {}
+            run_engine("align", ["align.py", MODELS / "Qwen3-ForcedAligner-0.6B", "--batch", manifest, language, result],
+                       segments=len(rows))
+        except (subprocess.SubprocessError, OSError, ValueError, RuntimeError) as exc:
+            reason = "timeout" if isinstance(exc, subprocess.TimeoutExpired) else "process"
+
+        def read_checkpoint(path):
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+                return data if isinstance(data, dict) else {}
+            except (OSError, ValueError):
+                return {}
+
+        aligned = read_checkpoint(result)
+        failures = read_checkpoint(work / "align-result.json.failures")
+        return {row["id"]: aligned.get(row["id"]) or failures.get(row["id"], {"failure": reason})
+                for row in rows}
 
     @staticmethod
     def _publish(wav):

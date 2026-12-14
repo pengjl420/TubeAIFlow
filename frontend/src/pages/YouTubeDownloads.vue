@@ -1,8 +1,7 @@
 <script setup lang="ts">
-import { Download as EmptyIcon } from 'lucide-vue-next'
-import ListEmpty from '../components/common/ListEmpty.vue'
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
-import { Download, FolderOpen, Plus, RefreshCw, X } from 'lucide-vue-next'
+import { Download, Download as EmptyIcon, FolderOpen, Plus, RefreshCw, X } from 'lucide-vue-next'
+import ListEmpty from '../components/common/ListEmpty.vue'
 import ListPagination from '../components/common/ListPagination.vue'
 import ListStatusTabs from '../components/common/ListStatusTabs.vue'
 import SearchField from '../components/common/SearchField.vue'
@@ -10,8 +9,10 @@ import {
   saveFirefoxSession, changeDownload, createDownloads, getDownloadTools, listDownloads, openDownloadFolder,
   type DownloadStage, type DownloadStatus, type DownloadTask, type DownloadTools, type Quality,
 } from '../api/youtubeDownloads'
+import { usePagination } from '../composables/usePagination'
 import { showToast } from '../services/feedback'
 import { isDrawerBackdropClick } from '../utils/dialog'
+import { getErrorMessage } from '../utils/errors'
 import { formatDateTime, formatDuration } from '../utils/time'
 
 const savingSession = ref(false)
@@ -32,8 +33,6 @@ const query = ref('')
 type StatusFilter = 'all' | DownloadStatus
 const statusFilter = ref<StatusFilter>('all')
 const hasFilters = computed(() => !!query.value || statusFilter.value !== 'all')
-const page = ref(1)
-const pageSize = ref(10)
 const listViewport = ref<HTMLElement>()
 const downloadDrawer = ref<HTMLDialogElement>()
 const recordsHeading = ref<HTMLHeadingElement>()
@@ -87,15 +86,14 @@ const matchingTasks = computed(() => {
     && (!term || task.title?.toLocaleLowerCase().includes(term)
       || task.video_id.toLocaleLowerCase().includes(term) || task.video_id === videoId))
 })
-const totalPages = computed(() => Math.max(1, Math.ceil(matchingTasks.value.length / pageSize.value)))
-const pagedTasks = computed(() => {
-  const start = (page.value - 1) * pageSize.value
-  return matchingTasks.value.slice(start, start + pageSize.value)
-})
+const {
+  page,
+  pageSize,
+  totalPages,
+  pagedItems: pagedTasks,
+} = usePagination(matchingTasks, { initialPageSize: 10, resetOn: [query, statusFilter] })
 
-watch([query, statusFilter, pageSize], () => { page.value = 1 })
 watch([query, statusFilter, pageSize, page], () => { listViewport.value?.scrollTo(0, 0) }, { flush: 'post' })
-watch(totalPages, count => { page.value = Math.min(page.value, count) })
 
 function openDownloadDrawer() {
   downloadDrawer.value?.showModal()
@@ -113,7 +111,7 @@ function clearFilters() {
 }
 
 function message(error: unknown) {
-  return error instanceof Error ? error.message : '操作失败，请重试'
+  return getErrorMessage(error, '操作失败，请重试')
 }
 
 async function refreshTasks() {

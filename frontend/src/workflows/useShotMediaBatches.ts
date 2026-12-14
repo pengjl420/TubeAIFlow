@@ -106,7 +106,7 @@ export function useShotMediaBatches({ book, batchMode, dirty, assetBusy, deletin
       window.clearTimeout(timer)
     })
     async function poll() {
-      await refreshBatches()
+      if (!document.hidden) await refreshBatches()
       if (!stopped && !disposed) timer = window.setTimeout(() => void poll(), 3000)
     }
     void poll()

@@ -55,6 +55,23 @@ class VoiceProfileTests(unittest.TestCase):
             self.assertTrue(new_path.is_file())
             self.assertFalse(old_path.exists())
 
+    def test_qwen_speed_is_per_voice_and_preserved_on_edit(self):
+        self.assertEqual(voice_profile_service.profile_qwen_speed({"cosyvoice_speed": 1.25}), 1)
+        with Session(self.engine) as session:
+            values = dict(tts_engine="qwen3_tts", language="en-US", reference_audio_text="")
+            voice = voice_profile_service.create_profile(
+                session, name="Slow", qwen_speed=0.85, source=io.BytesIO(b"audio"),
+                original_filename="voice.wav", **values)
+            copy = voice_profile_service.duplicate_profile(session, voice)
+            voice_profile_service.update_profile(session, copy, name="Copy", **values)
+            self.assertEqual(voice_profile_service.serialize_profile(copy)["qwen_speed"], 0.85)
+            voice_profile_service.update_profile(session, copy, name="Fast", qwen_speed=1.3, **values)
+            self.assertEqual(voice_profile_service.serialize_profile(copy)["qwen_speed"], 1.3)
+            self.assertEqual(voice_profile_service.serialize_profile(voice)["qwen_speed"], 0.85)
+            for speed in [0.65, 0.87, 1.35, float("nan")]:
+                with self.assertRaises(ValueError):
+                    voice_profile_service.update_profile(session, copy, name="Fast", qwen_speed=speed, **values)
+
     def test_cosyvoice_speed_is_stored_with_voice(self) -> None:
         with Session(self.engine) as session:
             voice = voice_profile_service.create_profile(

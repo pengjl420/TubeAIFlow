@@ -7,12 +7,12 @@ import pytest
 from fastapi import HTTPException
 from sqlmodel import Session, SQLModel, create_engine
 
-from app.api import cloud_gpu as api, compute
+from app.api import cloud_gpu as api
 from app.models.cloud_gpu import CloudGPUInstance
 from app.models.cloud_tts import CloudTTSTest
 from app.models.compute import ComputeConnection
 from app.models.shot_image import ShotImageConnection, ShotImageJob, ShotMediaBatch
-from app.services import cloud_gpu
+from app.services import cloud_gpu, compute_service
 
 
 @pytest.fixture
@@ -43,7 +43,7 @@ def database(tmp_path):
     (True, "pending", "", True, False),
 ])
 def test_first_binding_preserves_paused_visual_backlog(database, monkeypatch, paused, status, prompt, editing, allowed):
-    monkeypatch.setattr(compute, "_instance", lambda *_: SimpleNamespace(gpu_count=1))
+    monkeypatch.setattr(compute_service, "get_instance", lambda *_: SimpleNamespace(gpu_count=1))
     with Session(database) as session:
         session.add(ComputeConnection(id="platform", name="Platform", credential_id="mock"))
         session.add(ShotImageConnection(port=8189, credential_id="mock", ssh_host="example.net", ssh_user="root"))

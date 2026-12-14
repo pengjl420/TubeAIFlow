@@ -44,6 +44,7 @@ class BackendRunTests(unittest.TestCase):
             "app.main:app",
             host="127.0.0.1",
             port=18080,
+            access_log=False,
             reload=False,
         )
         configure_event_loop.assert_called_once_with()

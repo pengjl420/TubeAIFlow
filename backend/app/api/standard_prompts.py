@@ -2,7 +2,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 from sqlmodel import Session, func, select
 
-from app.database import get_session
+from app.database import begin_immediate, get_session
 from app.infrastructure.output_names import new_record_id
 from app.models.video_plan import StandardPrompt, StandardPromptCategory
 from app.shared.time import utc_now_iso
@@ -50,7 +50,7 @@ def list_categories(session: Session = Depends(get_session)) -> dict:
 
 @router.put("/categories")
 def update_categories(payload: CategoryUpdate, session: Session = Depends(get_session)) -> dict:
-    session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+    begin_immediate(session)
     current = _ordered_categories(session)
     if [(row.id, row.name) for row in current] != [(row.id, row.name) for row in payload.expected]:
         raise HTTPException(status_code=409, detail="分类已在其他窗口更新，请刷新页面后重试")
@@ -109,7 +109,7 @@ def list_prompts(session: Session = Depends(get_session)) -> dict:
 def update_prompt_order(payload: PromptOrderUpdate, session: Session = Depends(get_session)) -> dict:
     if payload.category_id is None:
         raise HTTPException(status_code=400, detail="请进入具体分类后调整提示词顺序")
-    session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+    begin_immediate(session)
     all_prompts = session.exec(
         select(StandardPrompt).order_by(StandardPrompt.position, StandardPrompt.key)
     ).all()
@@ -130,7 +130,7 @@ def update_prompt_order(payload: PromptOrderUpdate, session: Session = Depends(g
 
 @router.post("", status_code=201)
 def create_prompt(payload: PromptCreate, session: Session = Depends(get_session)) -> dict:
-    session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+    begin_immediate(session)
     last_position = session.exec(select(func.max(StandardPrompt.position))).one()
     prompt = StandardPrompt(
         key=new_record_id(session, StandardPrompt),
@@ -147,7 +147,7 @@ def create_prompt(payload: PromptCreate, session: Session = Depends(get_session)
 
 @router.put("/{key}")
 def update_prompt(key: str, payload: PromptUpdate, session: Session = Depends(get_session)) -> dict:
-    session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+    begin_immediate(session)
     prompt = session.get(StandardPrompt, key)
     if prompt is None:
         raise HTTPException(status_code=404, detail="标准提示词不存在")
@@ -159,7 +159,7 @@ def update_prompt(key: str, payload: PromptUpdate, session: Session = Depends(ge
 
 @router.delete("/{key}")
 def delete_prompt(key: str, session: Session = Depends(get_session)) -> dict:
-    session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+    begin_immediate(session)
     prompt = session.get(StandardPrompt, key)
     if prompt is None:
         raise HTTPException(status_code=404, detail="标准提示词不存在")

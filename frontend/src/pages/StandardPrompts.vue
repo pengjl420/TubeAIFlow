@@ -399,7 +399,7 @@ const tabId = (id: string | null) => `standard-prompt-tab-${id ?? 'all'}`
 
 <template>
   <section class="prompt-page taf-list-view">
-    <header v-if="loaded" class="taf-view-heading taf-compact-heading">
+    <header v-if="loaded" class="taf-view-heading taf-compact-heading taf-list-heading">
       <h1>标准提示词</h1>
       <div ref="tabList" class="prompt-tabs" role="tablist" aria-label="提示词分类">
         <button
@@ -411,7 +411,7 @@ const tabId = (id: string | null) => `standard-prompt-tab-${id ?? 'all'}`
           {{ tab.name }} <span>{{ tab.count }}</span>
         </button>
       </div>
-      <div class="taf-toolbar taf-header-toolbar">
+      <div class="taf-toolbar taf-list-toolbar">
         <button class="prompt-button" type="button" :disabled="saving" @click="openCategoryManager">
           <Settings2 :size="16" aria-hidden="true" />分类管理
         </button>
@@ -464,7 +464,7 @@ const tabId = (id: string | null) => `standard-prompt-tab-${id ?? 'all'}`
           <div class="prompt-actions">
             <input
               ref="markdownFileInput"
-              class="taf-visually-hidden"
+              hidden
               type="file"
               accept=".md,.markdown,.txt,text/markdown,text/plain"
               @change="onImportMarkdownFile"
@@ -580,7 +580,6 @@ const tabId = (id: string | null) => `standard-prompt-tab-${id ?? 'all'}`
 .prompt-button.accent { background: var(--primary); border-color: var(--primary); color: white; }
 .prompt-button.accent:hover:not(:disabled) { background: var(--primary-hover); border-color: var(--primary-hover); }
 .prompt-button.danger, .category-error { color: #b42737; }
-.prompt-page { overflow: hidden; }
 .prompt-page > .prompt-workspace { flex: 1 1 0; min-height: 0; display: grid; grid-template-columns: minmax(200px, 282px) minmax(0, 1fr); align-items: stretch; gap: 20px; overflow: hidden; }
 .prompt-panel { min-width: 0; min-height: 0; background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius-lg); }
 .panel-heading, .category-heading { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; }

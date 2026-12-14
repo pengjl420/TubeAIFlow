@@ -125,6 +125,44 @@ def _register_builtin_providers() -> None:
             capabilities=shared | {ProviderCapability.REFERENCE_TEXT, ProviderCapability.SPEED},
             configuration_fields=("cosyvoice_root", "cosyvoice_model_dir"),
         ),
+        ProviderMetadata(
+            id="compute.compshare",
+            category=ProviderCategory.COMPUTE,
+            display_name="优云智算 (CompShare)",
+            model_id="compshare-gpu",
+            local=False,
+            capabilities=frozenset({ProviderCapability.CLOUD_API, ProviderCapability.REMOTE_WORKER}),
+            configuration_fields=("region", "zone", "project_id"),
+        ),
+        ProviderMetadata(
+            id="image.comfyui",
+            category=ProviderCategory.IMAGE,
+            display_name="ComfyUI (SSH Tunnel)",
+            model_id="comfyui-workflow",
+            local=False,
+            capabilities=frozenset(
+                {
+                    ProviderCapability.REMOTE_WORKER,
+                    ProviderCapability.ASYNC_TASK,
+                    ProviderCapability.NEGATIVE_PROMPT,
+                    ProviderCapability.SEED,
+                }
+            ),
+        ),
+        ProviderMetadata(
+            id="video.comfyui",
+            category=ProviderCategory.VIDEO,
+            display_name="ComfyUI Image-to-Video",
+            model_id="comfyui-i2v-workflow",
+            local=False,
+            capabilities=frozenset(
+                {
+                    ProviderCapability.REMOTE_WORKER,
+                    ProviderCapability.ASYNC_TASK,
+                    ProviderCapability.SEED,
+                }
+            ),
+        ),
     )
     for provider in providers:
         provider_registry.register(provider)

@@ -83,6 +83,7 @@ export interface SystemSettings {
 
 export interface FfmpegStatus {
   installed: boolean
+  movie_timescale_supported: boolean | null
   ffmpeg_path: string | null
   ffprobe_path: string | null
   version: string | null

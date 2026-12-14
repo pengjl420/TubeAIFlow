@@ -140,7 +140,7 @@ def main() -> int:
         processes: list[subprocess.Popen] = []
         caffeinate: subprocess.Popen | None = None
         try:
-            with (RUNTIME / "backend.log").open("w") as backend_log, (RUNTIME / "frontend.log").open("w") as frontend_log:
+            with (RUNTIME / "backend.log").open("w", encoding="utf-8") as backend_log, (RUNTIME / "frontend.log").open("w", encoding="utf-8") as frontend_log:
                 env = {**os.environ, "APP_PORT_OVERRIDE": "18080", "VITE_API_PORT": "18080", "PYTHONUNBUFFERED": "1"}
                 processes.append(subprocess.Popen([str(python), "-m", "app.run"], cwd=BACKEND, env=env, stdin=subprocess.DEVNULL, stdout=backend_log, stderr=subprocess.STDOUT, start_new_session=True))
                 print("正在启动后端……", flush=True)

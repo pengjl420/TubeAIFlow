@@ -44,7 +44,14 @@ def reveal_file(path: Path) -> None:
         except subprocess.SubprocessError as exc:
             raise OSError("Finder 无法定位文件") from exc
     elif os.name == "nt":
-        os.startfile(str(path.parent))
+        resolved = path.resolve()
+        try:
+            subprocess.Popen(
+                ["explorer.exe", f"/select,{resolved}"],
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except OSError:
+            os.startfile(str(resolved.parent))
     else:
         raise NotImplementedError
 

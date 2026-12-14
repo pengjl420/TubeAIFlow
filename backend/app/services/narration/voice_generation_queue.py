@@ -12,7 +12,7 @@ from sqlmodel import Session, select
 
 from app.database import engine
 from app.infrastructure.platform_support import canonical_system_prefix
-from app.config import get_settings
+from app.config import get_settings, use_settings_snapshot
 from app.infrastructure import process_runner as task_control
 from app.infrastructure.atomic_files import write_text_atomic
 from app.infrastructure.file_storage import ensure_inside_workspace
@@ -27,7 +27,7 @@ from app.models.voice_generation import VoiceGenerationTask
 from app.services import cloud_gpu
 from app.services.narration import cloud_voice, forced_subtitles, tts_service, voice_profile_service
 from app.services.narration.transcript_segments import plan_transcript, split_transcript_lines, valid_segment_length
-from app.services.narration.output_paths import voice_output_directory
+from app.services.narration.output_paths import resolve_task_workspace, voice_output_directory
 from app.services.narration.tts_checkpoint import checkpoint_durations
 from app.shared.time import elapsed_seconds, utc_now_iso
 
@@ -56,6 +56,10 @@ def normalize_output_filename(value: str) -> str:
     return filename
 
 
+def task_workspace(task: VoiceGenerationTask) -> Path:
+    return resolve_task_workspace(task, get_settings().workspace_dir)
+
+
 def enqueue(
     session: Session, *, voice_profile_id: str, text: str, output_filename: str,
     plan: VideoPlan | None = None,
@@ -80,7 +84,9 @@ def enqueue(
         if not profile:
             raise ValueError("参考音色不存在，请选择有效音色")
         if plan:
-            profile = _plan_voice(plan)
+            # Plans predate Qwen tempo. Freeze the current voice setting at enqueue time.
+            config = voice_profile_service.load_profile_config(profile)
+            profile = _plan_voice(plan, qwen_speed=voice_profile_service.profile_qwen_speed(config))
         if not Path(profile.reference_audio_path).is_file():
             raise ValueError("所选参考音色的音频文件不存在")
         last_sequence = session.exec(select(func.max(VoiceGenerationTask.queue_sequence))).one()
@@ -91,6 +97,7 @@ def enqueue(
             voice_profile_name=profile.name,
             text=content,
             output_filename=normalize_output_filename(output_filename),
+            workspace=str(get_settings().workspace_dir.resolve()),
             queue_sequence=int(last_sequence or 0) + 1,
             release_date=None if track_production else release_date,
         )
@@ -122,7 +129,7 @@ def enqueue(
     return task
 
 
-def _plan_voice(plan: VideoPlan) -> VoiceProfile:
+def _plan_voice(plan: VideoPlan, *, qwen_speed: float = 1.0) -> VoiceProfile:
     return VoiceProfile(
         id=plan.voice_profile_id,
         name=plan.voice_profile_name,
@@ -132,6 +139,7 @@ def _plan_voice(plan: VideoPlan) -> VoiceProfile:
             "language": plan.language,
             "reference_audio_text": plan.reference_audio_text,
             "cosyvoice_speed": plan.cosyvoice_speed,
+            "qwen_speed": qwen_speed,
         }, ensure_ascii=False),
     )
 
@@ -185,7 +193,7 @@ def serialize_task(session: Session, task: VoiceGenerationTask) -> dict:
                 )
             ).one()
             queue_position = int(ahead or 0) + int(running or 0) + 1
-        data = task.model_dump(exclude={"cloud_config_json"})
+        data = task.model_dump(exclude={"workspace", "cloud_config_json"})
         production = session.execute(select(VideoProduction.release_date).where(
             VideoProduction.voice_task_id == task.id,
         )).one_or_none()
@@ -217,7 +225,7 @@ def serialize_task(session: Session, task: VoiceGenerationTask) -> dict:
         )
         saved_segments = plan_segments(session, plan.id) if plan else []
         lines = [segment.text for segment in saved_segments] if plan else split_transcript_lines(task.text)
-        output_dir = voice_output_directory(get_settings().workspace_dir, task.id, task.output_filename)
+        output_dir = voice_output_directory(task_workspace(task), task.id, task.output_filename)
         manifest_path = output_dir / "segments.json"
         segment_results = []
         if not plan and manifest_path.is_file():
@@ -309,7 +317,7 @@ def task_summaries(session: Session) -> list[dict]:
     for item, title, tts, language, profile, linked, date, state, error, total, done, cloud, legacy in rows:
         config = voice_profile_service.load_profile_config(profile) if profile else {}
         base = f"/api/tools/voice-generation/tasks/{item.id}"
-        data = item.model_dump(exclude={"cloud_config_json", "text", "output_path"})
+        data = item.model_dump(exclude={"workspace", "cloud_config_json", "text", "output_path"})
         data.update(
             video_title=title, display_name=item.display_name or title or item.output_filename,
             release_date=date if linked else item.release_date, execution="cloud" if cloud else "local",
@@ -443,7 +451,7 @@ def delete_task(session: Session, task: VoiceGenerationTask) -> list[str]:
                 CloudVoiceBatch.task_id == task.id, CloudVoiceBatch.status.in_(cloud_voice.ACTIVE[1:]),
             ).limit(1)).first() is not None:
                 raise ValueError("仍有已提交或待归档的云端批次，请等待原任务结束")
-            workspace = get_settings().workspace_dir
+            workspace = task_workspace(task)
             output_dir = voice_output_directory(workspace, task.id, task.output_filename).absolute()
             root = workspace.absolute() / "voice_generations"
             checked = ensure_inside_workspace(output_dir, root)
@@ -478,7 +486,7 @@ def recover_interrupted_tasks(session: Session) -> int:
     return len(tasks)
 
 
-def process_next_task() -> bool:
+def process_next_task(stop: threading.Event | None = None) -> bool:
     with Session(engine) as session:
         with _queue_state_lock:
             task = session.exec(
@@ -510,20 +518,23 @@ def process_next_task() -> bool:
                 segments = _segments_for_generation(session, plan) if plan else []
                 texts = [segment.text for segment in segments] if plan else split_transcript_lines(task.text)
                 if plan:
-                    directory = voice_output_directory(get_settings().workspace_dir, task.id, task.output_filename)
-                    directory = ensure_inside_workspace(directory, get_settings().workspace_dir)
+                    directory = voice_output_directory(task_workspace(task), task.id, task.output_filename)
+                    directory = ensure_inside_workspace(directory, task_workspace(task))
                     write_text_atomic(directory / f"{Path(task.output_filename).stem}.txt", plan.original_transcript)
                 with task_control.controlled(_runtime_id(task.id), "tts"):
                     session.refresh(task)
                     if task.status != "running":
                         return True
+                    if stop and stop.is_set():
+                        raise task_control.TaskCancelledError("正在退出")
                     options = {"enforce_segment_limits": True} if plan and plan.enforce_segment_limits else {}
                     fit_english = bool(plan and not plan.enforce_segment_limits and re.search(r"[A-Za-z]", plan.original_transcript))
                     if fit_english:
                         options["fit_english"] = True
-                    result = tts_service.generate_segmented_audio(
-                        task.id, profile, texts, task.output_filename, **options
-                    )
+                    with use_settings_snapshot({"workspace_dir": task_workspace(task)}):
+                        result = tts_service.generate_segmented_audio(
+                            task.id, profile, texts, task.output_filename, **options
+                        )
                 if plan:
                     outputs = {item["index"]: item for item in result["segments"]}
                     if outputs.keys() != set(range(1, len(outputs) + 1)) or (
@@ -539,6 +550,12 @@ def process_next_task() -> bool:
                 with _queue_state_lock:
                     current = session.get(VoiceGenerationTask, task_id, populate_existing=True)
                     if current and current.status == "running":
+                        if stop and stop.is_set():
+                            current.status = "queued"
+                            current.started_at = None
+                            current.updated_at = utc_now_iso()
+                            session.commit()
+                            return True
                         finished = utc_now_iso()
                         current.status = "failed"
                         current.error_message = str(exc)[-4000:]
@@ -633,7 +650,7 @@ def _worker_loop(stop: threading.Event) -> None:
         _wake_event.wait(timeout=2)
         _wake_event.clear()
         try:
-            while not stop.is_set() and (process_next_subtitle() or process_next_task()):
+            while not stop.is_set() and (process_next_subtitle() or process_next_task(stop)):
                 pass
         except Exception:
             logger.exception("Voice generation queue failed; it will retry")

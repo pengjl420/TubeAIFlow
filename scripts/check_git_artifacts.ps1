@@ -6,7 +6,7 @@ $ErrorActionPreference = "Stop"
 # Project artifact directories are root-relative. Keep environment/build
 # directories forbidden at any depth, but do not confuse source packages such
 # as backend/app/models with downloaded model artifacts in /models.
-$forbiddenPath = '(?i)(^(backend/workspace|workspace|runtime|data|models|reports|\.downloads)(/|$)|(^|/)(\.venv|venv|node_modules|dist)(/|$))'
+$forbiddenPath = '(?i)(^(backend/workspace|workspace|runtimes?|data|models|reports|\.downloads|desktop-tauri/src-tauri/(target|gen|engine|\.engine-[^/]+))(/|$)|(^|/)(\.venv(?:-mac)?|venv|node_modules|dist)(/|$))'
 $forbiddenName = '(?i)(^|/)\.env(?:\..+)?$'
 $forbiddenExtension = '(?i)\.(db|sqlite|sqlite3|safetensors|ckpt|pt|pth|onnx|wav|mp3|flac|m4a|mp4|mov|mkv|avi)$'
 $errors = [System.Collections.Generic.List[string]]::new()

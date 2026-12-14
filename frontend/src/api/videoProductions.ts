@@ -38,21 +38,21 @@ export interface ProductionDetail extends Production {
 }
 const base = '/video-productions'
 export const listProductions = async () => unwrap<Production[]>(await apiClient.get(base))
-export const deleteProduction = async (id: string) => { await apiClient.delete(base + '/' + id) }
-export const getProduction = async (id: string) => unwrap<ProductionDetail>(await apiClient.get(base + '/' + id))
+export const deleteProduction = async (id: string) => { unwrap(await apiClient.delete(`${base}/${encodeURIComponent(id)}`)) }
+export const getProduction = async (id: string) => unwrap<ProductionDetail>(await apiClient.get(`${base}/${encodeURIComponent(id)}`))
 export const saveProductionReleaseDate = async (id: string, releaseDate: string | null) =>
-  unwrap<ProductionDetail>(await apiClient.patch(base + '/' + id + '/release-date', { release_date: releaseDate }))
+  unwrap<ProductionDetail>(await apiClient.patch(`${base}/${encodeURIComponent(id)}/release-date`, { release_date: releaseDate }))
 export async function saveProductionLinks(input: ProductionLinks, id?: string) {
-  const response = id ? await apiClient.put(base + '/' + id + '/links', input) : await apiClient.post(base, input)
+  const response = id ? await apiClient.put(`${base}/${encodeURIComponent(id)}/links`, input) : await apiClient.post(base, input)
   return unwrap<ProductionDetail>(response)
 }
 export async function saveProductionProgress(id: string, input: {
   stage: Stage, status: string, started_at?: string, finished_at?: string, note: string
 }) {
-  return unwrap<ProductionDetail>(await apiClient.patch(base + '/' + id + '/progress', input))
+  return unwrap<ProductionDetail>(await apiClient.patch(`${base}/${encodeURIComponent(id)}/progress`, input))
 }
 export const publishProduction = async (id: string, url: string) =>
-  unwrap<ProductionDetail>(await apiClient.put(base + '/' + id + '/publication', { url }))
+  unwrap<ProductionDetail>(await apiClient.put(`${base}/${encodeURIComponent(id)}/publication`, { url }))
 export const undoProductionPublication = async (id: string) =>
-  unwrap<ProductionDetail>(await apiClient.delete(base + '/' + id + '/publication'))
+  unwrap<ProductionDetail>(await apiClient.delete(`${base}/${encodeURIComponent(id)}/publication`))
 

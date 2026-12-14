@@ -9,9 +9,11 @@ from sqlmodel import Session, create_engine
 
 from app import database
 from app.api import compute
+from app.main import app_error_handler
 from app.models.compute import ComputeConnection, ComputePowerSchedule
 from app.providers.compute import ComputeError, ComputeInstance, InstancePage
-from app.services import compute_power_scheduler as scheduler
+from app.services import compute_power_scheduler as scheduler, compute_service
+from app.shared.errors import AppError
 
 
 @pytest.fixture
@@ -26,8 +28,9 @@ def setup_scheduler(tmp_path, monkeypatch):
     state = SimpleNamespace(now=1_800_000_000, instance="Stopped", spot=False, calls=[], uncertain=False)
     clock = SimpleNamespace(time=lambda: state.now)
     monkeypatch.setattr(compute, "time", clock)
+    monkeypatch.setattr(compute_service, "time", clock)
     monkeypatch.setattr(scheduler, "time", clock)
-    monkeypatch.setattr(compute, "_query", lambda *_args, **_kwargs: InstancePage(total=1, instances=[
+    monkeypatch.setattr(compute_service, "query_instances", lambda *_args, **_kwargs: InstancePage(total=1, instances=[
         ComputeInstance(instance_id="gpu", state=state.instance, is_spot=state.spot, region="r", zone="z"),
     ]))
 
@@ -36,7 +39,7 @@ def setup_scheduler(tmp_path, monkeypatch):
         if state.uncertain:
             raise ComputeError("COMPUTE_OPERATION_UNKNOWN")
 
-    monkeypatch.setattr(compute, "_client", lambda _row: SimpleNamespace(
+    monkeypatch.setattr(compute_service, "build_client", lambda _row: SimpleNamespace(
         start_instance=lambda **_kwargs: power("start"), stop_instance=lambda **_kwargs: power("stop"),
     ))
 
@@ -45,6 +48,7 @@ def setup_scheduler(tmp_path, monkeypatch):
             yield session
 
     app = FastAPI()
+    app.add_exception_handler(AppError, app_error_handler)
     app.include_router(compute.router)
     app.dependency_overrides[database.get_session] = get_session
     with TestClient(app) as client:
@@ -73,16 +77,16 @@ def test_busy_shutdown_is_deferred_and_can_run_after_drain(setup_scheduler, monk
     assert client.post(ROOT, json={"instance_id": "gpu", "stop_at": at(state.now + 30)}).status_code == 201
 
     def busy(*_):
-        raise compute.cloud_gpu.InstanceBusy("等待配音完成")
+        raise compute_service.cloud_gpu.InstanceBusy("等待配音完成")
 
-    monkeypatch.setattr(compute.cloud_gpu, "reserve_shutdown", busy)
+    monkeypatch.setattr(compute_service.cloud_gpu, "reserve_shutdown", busy)
     state.now += 30
     run_worker()
     assert not state.calls
     assert schedules(client)["stop"]["status"] == "pending"
     assert schedules(client)["stop"]["result"] == "等待配音完成"
 
-    monkeypatch.setattr(compute.cloud_gpu, "reserve_shutdown", lambda *_: None)
+    monkeypatch.setattr(compute_service.cloud_gpu, "reserve_shutdown", lambda *_: None)
     state.now += 5
     run_worker()
     assert state.calls == ["stop"]

@@ -12,6 +12,8 @@ const frontend = fileURLToPath(new URL('../', import.meta.url))
 const backend = resolve(frontend, '../backend')
 const testRoot = join(backend, '.test-tmp')
 const inferenceTimeout = 10 * 60_000
+const frontendPort = Number(process.env.TUBEAIFOLW_E2E_PORT || 15173)
+assert(Number.isInteger(frontendPort) && frontendPort > 0 && frontendPort <= 65535)
 const reference = process.argv[2]
 assert(reference, 'Usage: npm run test:e2e -- <reference-audio-path>')
 await access(resolve(reference))
@@ -20,7 +22,7 @@ const python = process.env.TUBEAIFOLW_E2E_PYTHON || join(backend, '.venv', 'Scri
 await mkdir(testRoot, { recursive: true })
 const workspace = await mkdtemp(join(testRoot, 'browser-voice-'))
 const backendLog = createWriteStream(join(workspace, 'backend.log'))
-const engine = spawn(python, [join(frontend, 'e2e', 'voice_generation_backend.py'), workspace], {
+const engine = spawn(python, [join(frontend, 'e2e', 'voice_generation_backend.py'), workspace, String(frontendPort)], {
   cwd: backend,
   windowsHide: true,
   stdio: ['ignore', 'pipe', 'pipe'],
@@ -75,6 +77,16 @@ async function run(page, url) {
 
   await nav.getByRole('link', { name: '配音生成', exact: true }).click()
   await page.getByRole('button', { name: '新建视频计划' }).click()
+  const execution = page.getByLabel('TTS 执行位置')
+  assert.equal(await execution.inputValue(), 'local')
+  await execution.selectOption('cloud')
+  await page.getByRole('button', { name: '使用已有计划' }).click()
+  await page.getByRole('button', { name: '返回新建' }).click()
+  assert.equal(await execution.inputValue(), 'cloud')
+  await page.reload()
+  await page.getByRole('button', { name: '新建视频计划' }).click()
+  assert.equal(await execution.inputValue(), 'cloud')
+  await execution.selectOption('local')
   await page.getByLabel('视频标题', { exact: true }).fill('浏览器配音回归')
   const voice = page.getByLabel('参考音色')
   const option = voice.getByRole('option', { name: /^浏览器回归音色/ })
@@ -159,7 +171,7 @@ try {
   server = await createServer({
     root: frontend,
     cacheDir: join(workspace, 'vite-cache'),
-    server: { port: 15173, strictPort: false },
+    server: { port: frontendPort, strictPort: true },
   })
   await server.listen()
   const { port } = server.httpServer.address()

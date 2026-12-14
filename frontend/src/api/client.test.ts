@@ -1,9 +1,40 @@
-import { describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it } from 'vitest'
 
-import { ApiError, toApiError, unwrap } from './client'
+import { API_BASE_URL, apiClient, ApiError, setApiAuthToken, toApiError, unwrap, withApiAuthUrl } from './client'
 
 
 describe('API error handling', () => {
+  afterEach(() => {
+    setApiAuthToken(null)
+  })
+
+  it('attaches and clears bearer token via request interceptor for desktop shell auth', async () => {
+    setApiAuthToken('desktop-secret-token')
+    const handlers = (apiClient.interceptors.request as unknown as {
+      handlers: Array<{ fulfilled?: (config: { headers: Record<string, string> }) => { headers: Record<string, string> } }>
+    }).handlers
+    const fulfilled = handlers.find(h => typeof h?.fulfilled === 'function')?.fulfilled
+    expect(fulfilled).toBeDefined()
+
+    const withToken = fulfilled!({ headers: {} })
+    expect(withToken.headers.Authorization).toBe('Bearer desktop-secret-token')
+
+    setApiAuthToken(null)
+    const withoutToken = fulfilled!({ headers: {} })
+    expect(withoutToken.headers.Authorization).toBeUndefined()
+  })
+
+  it('appends api_token query parameter to direct media and download URLs only when authenticated', () => {
+    const raw = `${API_BASE_URL}/voices/demo/audio?v=1`
+    expect(withApiAuthUrl(raw)).toBe(raw)
+
+    setApiAuthToken('desktop-media-token')
+    expect(() => withApiAuthUrl('https://example.org/audio')).toThrow()
+    expect(withApiAuthUrl(raw)).toBe(`${raw}&api_token=desktop-media-token`)
+
+    setApiAuthToken(null)
+    expect(withApiAuthUrl(raw)).toBe(raw)
+  })
   it('preserves the engine error code, status, and response details', () => {
     const error = toApiError({
       message: 'Request failed',

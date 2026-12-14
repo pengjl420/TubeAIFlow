@@ -12,7 +12,7 @@ from uuid import uuid4
 import httpx
 import paramiko
 import pytest
-from fastapi import HTTPException, UploadFile
+from fastapi import UploadFile
 from fastapi.testclient import TestClient
 from openpyxl import Workbook
 from PIL import Image
@@ -21,6 +21,8 @@ from sqlmodel import Session, create_engine
 
 from app import database
 from app.api import shot_books, shot_connections, shot_images, shot_media_batches
+from app.services import shot_generation_service
+from app.shared.errors import AppError
 from app.services import shot_media_delivery as delivery
 from app.services import shot_workflows
 from app.database import get_session
@@ -29,7 +31,7 @@ from app.integrations import comfyui, ssh_password, ssh_tunnel
 from app.main import app
 from app.models.cloud_gpu import CloudGPUInstance
 from app.models.shot_book import (
-    BookAsset, BookAssetImage, BookCue, BookIssue, BookShot, BookShotAsset, BookShotCue, ShotBook,
+    BookAsset, BookAssetImage, BookCue, BookIssue, BookShot, BookShotAsset, BookShotCue, ShotBook, ShotFields,
 )
 from app.models.shot_image import ShotGenerationDefaults, ShotImageConnection, ShotImageJob, ShotMediaBatch
 from app.models.video_plan import VideoPlan
@@ -60,6 +62,7 @@ def setup(tmp_path, monkeypatch):
 
     secrets = {}
     monkeypatch.setattr(shot_images, "get_settings", lambda: SimpleNamespace(workspace_dir=tmp_path))
+    monkeypatch.setattr(shot_generation_service, "get_settings", lambda: SimpleNamespace(workspace_dir=tmp_path))
     monkeypatch.setattr(shot_media_batches, "get_settings", lambda: SimpleNamespace(workspace_dir=tmp_path))
     monkeypatch.setattr(shot_books, "get_settings", lambda: SimpleNamespace(workspace_dir=tmp_path))
     monkeypatch.setattr(queue.credential_store, "store_secret", secrets.__setitem__)
@@ -549,7 +552,7 @@ def test_local_merge_allows_single_generation_on_the_same_connection(setup, tmp_
                                        workspace=str(tmp_path), created_at=1, status=batch_status))
         session.commit()
         shot_images._reserve_generation(session, "other-book", 8189)
-        with pytest.raises(HTTPException) as conflict:
+        with pytest.raises(AppError) as conflict:
             shot_images._reserve_generation(session, "book", 8189)
         assert conflict.value.status_code == 409
 
@@ -1299,7 +1302,7 @@ def test_flux3_template_submits_only_mapped_reference_inputs(count):
     )
     compiled, _, _ = shot_workflows.compile_workflow(
         request, SimpleNamespace(style_prompt="", style_negative_prompt=""),
-        shot_images.ShotFields(visual_description="Shot", image_prompt="Lighthouse", negative_prompt="Blur"),
+        ShotFields(visual_description="Shot", image_prompt="Lighthouse", negative_prompt="Blur"),
         "job", references,
     )
     workflow = json.loads(compiled)
@@ -1376,8 +1379,8 @@ def test_flux_production_compiles_reference_slots_and_sampling_defaults(count, m
     ]
     compiled, output, template_hash = shot_workflows.compile_workflow(
         payload, SimpleNamespace(style_prompt="Film grain", style_negative_prompt=""),
-        shot_images.ShotFields(visual_description="Shot", image_prompt="Lighthouse",
-                               negative_prompt="Blur" if count else ""),
+        ShotFields(visual_description="Shot", image_prompt="Lighthouse",
+                   negative_prompt="Blur" if count else ""),
         "job", references, vary_seed=True,
     )
     graph = json.loads(compiled)
@@ -1677,9 +1680,12 @@ def test_merge_clips_preserves_frame_boundaries_and_removes_audio(tmp_path, monk
     assert media["audio_stream_count"] == 0
     narration = tmp_path / "narration.wav"
     ffmpeg.run_ffmpeg(["-f", "lavfi", "-i", "sine=frequency=440:duration=2", str(narration)])
+    for item in items:
+        item["video_resolution"] = "320x180"
     narrated = tmp_path / "narrated.mp4"
     assert delivery._merge_clips(paths, narrated, "test", items=items, narration=narration) == 2033
     with_voice = ffmpeg.probe_media(narrated)
+    assert (with_voice["width"], with_voice["height"]) == (320, 180)
     assert with_voice["audio_stream_count"] == 1 and with_voice["frame_count"] == 61
     with pytest.raises(ValueError, match="连续"):
         delivery.validate_narration(narration, [items[0], {**items[1], "start_ms": 1050}])
@@ -1822,52 +1828,35 @@ def test_saved_password_is_private_and_reused_by_worker(setup, monkeypatch):
     assert attempts[0] == {"password": password, "verify_password": True}
 
 
-def test_v32_connection_migrates_without_replacing_saved_token(tmp_path, monkeypatch):
-    engine = create_engine(f"sqlite:///{tmp_path / 'v32.sqlite'}")
+def test_workspace_upgrade_preserves_connection_and_remote_job(tmp_path, monkeypatch):
+    engine = create_engine(f"sqlite:///{tmp_path / 'v66.sqlite'}")
     monkeypatch.setattr(database, "engine", engine)
     try:
-        database._apply_migrations(target_version=31)
+        database._apply_migrations(target_version=66)
+        with engine.begin() as connection:
+            connection.exec_driver_sql("ALTER TABLE voice_generation_tasks DROP COLUMN workspace")
         with Session(engine) as session:
-            session.add(ShotBook(
-                id="book", workbook_name="shots.xlsx", project_title="Example", schema_version="1",
-                source_kind="srt", source_name="example", source_sha256="x", aspect_ratio="16:9",
-                style_prompt="", style_negative_prompt="",
-            ))
+            session.add(ShotBook(id="book", workbook_name="shots.xlsx", project_title="Example", schema_version="1",
+                                 source_kind="srt", source_name="example", source_sha256="x", aspect_ratio="16:9",
+                                 style_prompt="", style_negative_prompt=""))
+            session.add(ShotImageConnection(port=8189, credential_id="saved-token"))
             session.flush()
-            session.add(BookShot(
-                book_id="book", shot_id="s1", shot_order=1, start_ms=0, end_ms=1000,
-                duration_ms=1000, visual_source="generate_image", visual_description="A lighthouse",
+            session.add(BookShot(book_id="book", shot_id="s1", shot_order=1, start_ms=0, end_ms=1000,
+                                 duration_ms=1000, visual_source="generate_image", visual_description="A lighthouse"))
+            session.flush()
+            session.add(ShotGenerationDefaults(id=1, port=8189))
+            session.add(ShotImageJob(
+                id="old", book_id="book", shot_id="s1", port=8189, request_id="request",
+                workflow_json="{}", workflow_sha256="hash", output_node="9", workspace="workspace",
+                status="remote", prompt_id="remote-1",
             ))
             session.commit()
-        with engine.begin() as connection:
-            connection.exec_driver_sql("ALTER TABLE book_shot_assets DROP COLUMN required")
-            connection.exec_driver_sql("INSERT INTO schema_migrations VALUES (32, '')")
-            connection.exec_driver_sql(
-                "CREATE TABLE shot_image_connections (port INTEGER PRIMARY KEY, credential_id VARCHAR, "
-                "ssh_host VARCHAR, ssh_user VARCHAR, ssh_port INTEGER, remote_port INTEGER)"
-            )
-            connection.exec_driver_sql(
-                "INSERT INTO shot_image_connections VALUES (8189, 'saved-token', 'gpu.example', 'root', 23, 8188)"
-            )
-            connection.exec_driver_sql(
-                "CREATE TABLE shot_image_jobs (id VARCHAR PRIMARY KEY, book_id VARCHAR NOT NULL, "
-                "shot_id VARCHAR NOT NULL, port INTEGER, request_id VARCHAR, workflow_json VARCHAR, "
-                "workflow_sha256 VARCHAR, output_node VARCHAR, workspace VARCHAR, status VARCHAR, "
-                "prompt_id VARCHAR, outputs_json VARCHAR, images_json VARCHAR, error VARCHAR, "
-                "deadline FLOAT, next_check FLOAT, created_at VARCHAR)"
-            )
-            connection.exec_driver_sql(
-                "INSERT INTO shot_image_jobs VALUES ('old', 'book', 's1', 8189, 'request', '{}', 'hash', "
-                "'9', 'workspace', 'remote', 'remote-1', '[]', '[]', '', 1, 1, 'created')"
-            )
-        database._apply_migrations()
+        database.create_db_and_tables()
         with Session(engine) as session:
-            row = session.get(ShotImageConnection, 8189)
-            assert row.credential_id == "saved-token"
-            assert row.ssh_password_credential_id == ""
+            assert session.get(ShotImageConnection, 8189).credential_id == "saved-token"
             assert session.get(ShotGenerationDefaults, 1).port == 8189
-            job = session.get(ShotImageJob, "old")
-            assert (job.shot_id, job.asset_id, job.prompt_id, job.references_json) == ("s1", None, "remote-1", "[]")
+            assert session.get(ShotImageJob, "old").prompt_id == "remote-1"
+            session.connection().exec_driver_sql("SELECT workspace FROM voice_generation_tasks")
     finally:
         engine.dispose()
 
@@ -2142,3 +2131,17 @@ def test_reuse_shot_batch_and_single_video_generation(setup, monkeypatch, tmp_pa
         assert batch.status == "videos"
         assert queue.process_next(session) is True  # dispatches s2 video using s1's archived image
 
+
+
+def test_project_resolution_can_change_and_reset(setup):
+    api, engine = setup
+    url = "/api/shot-books/book"
+    with Session(engine) as session:
+        original = session.get(ShotBook, "book")
+        session.add(ShotBook.model_validate(original.model_dump() | {"id": "other"}))
+        session.commit()
+    for size in ("1280x720", "2560x1408", ""):
+        assert api.patch(url + "/video-resolution", json={"video_resolution": size}).status_code == 200
+        assert api.patch(url + "/video-resolution", json={"video_resolution": "721x480"}).status_code == 422
+        assert api.get(url).json()["data"]["book"]["video_resolution"] == size
+        assert api.get("/api/shot-books/other").json()["data"]["book"]["video_resolution"] == ""

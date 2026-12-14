@@ -2,10 +2,11 @@ import ctypes
 import os
 import sys
 from ctypes import wintypes
-from pathlib import Path
+
+from app.config import DEFAULT_WORKSPACE_DIR
 
 
-_CREDENTIAL_DIR = Path(__file__).resolve().parents[2] / "workspace" / "credentials"
+_CREDENTIAL_DIR = DEFAULT_WORKSPACE_DIR / "credentials"
 
 
 class _DataBlob(ctypes.Structure):

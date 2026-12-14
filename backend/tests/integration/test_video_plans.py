@@ -10,7 +10,54 @@ from app import database
 from app.api import shot_books, standard_prompts, video_plans, voice_generation
 from app.models.narration import VoiceProfile
 from app.models.video_plan import TRANSCRIPT_PROMPT_KEY
+from app.models.voice_generation import VoiceGenerationTask
 from app.services.narration import voice_generation_queue as queue
+from app.services.narration.output_paths import voice_output_directory
+
+
+def test_unsnapshotted_wav_keeps_its_managed_root_across_settings_changes(tmp_path, monkeypatch):
+    from app.config import Settings
+    from app.services.settings import system_settings_service as settings
+
+    engine = create_engine(f"sqlite:///{tmp_path / 'roots.db'}")
+    monkeypatch.setattr(database, "engine", engine)
+    database.create_db_and_tables()
+    current = Settings(workspace_dir=tmp_path / "current", index_tts_root=None,
+                       index_tts_python=None, moss_tts_root=None, moss_tts_python=None)
+    monkeypatch.setattr(settings, "get_settings", lambda: current)
+    monkeypatch.setattr(queue, "get_settings", lambda: current)
+    old = (tmp_path / "original").resolve()
+    wav = voice_output_directory(old, "a123456789", "voice.wav") / "voice.wav"
+    wav.parent.mkdir(parents=True)
+    wav.touch()
+    wav.with_suffix(".spoken.srt").touch()
+    try:
+        with Session(engine) as session:
+            session.add(VoiceProfile(id="v", name="voice", reference_audio_path="ref"))
+            session.commit()
+            task = VoiceGenerationTask(
+                id="a123456789", voice_profile_id="v", voice_profile_name="voice", text="text",
+                output_filename=wav.name, output_path=str(wav), status="completed", queue_sequence=1,
+            )
+            session.add(task)
+            session.commit()
+            assert voice_generation.get_audio(task.id, session=session).path == wav
+            settings.save_settings(session, {"workspace_dir": str(tmp_path / "next")})
+            current.workspace_dir = tmp_path / "next"
+            assert voice_generation.download_task_subtitles(task.id, session=session).path == wav.with_suffix(".spoken.srt")
+            task.workspace = str(current.workspace_dir)
+            session.commit()
+            with pytest.raises(HTTPException) as denied:
+                voice_generation.get_audio(task.id, session=session)
+            assert denied.value.status_code == 403
+            task.workspace = None
+            task.output_path = str(old / "unmanaged.wav")
+            (old / "unmanaged.wav").touch()
+            with pytest.raises(HTTPException) as denied:
+                voice_generation.get_audio(task.id, session=session)
+            assert denied.value.status_code == 403
+    finally:
+        engine.dispose()
 
 
 def test_rename_historical_voice_task_after_upgrade(tmp_path, monkeypatch):
@@ -176,7 +223,15 @@ def test_plan_feeds_tts_queue_and_keeps_segment_results(tmp_path, monkeypatch, d
         assert renamed["display_name"] == "新配音名称"
         assert renamed["video_title"] == payload.title
         assert [row["text"] for row in completed["segments"]] == final_texts
+        # A settings change must not break downloads for an existing task.
+        other = SimpleNamespace(workspace_dir=tmp_path / "other")
+        monkeypatch.setattr(queue, "get_settings", lambda: other)
+        monkeypatch.setattr(voice_generation, "get_settings", lambda: other)
+        assert "workspace" not in completed
         assert voice_generation.get_audio(task_id, session=session).path == tmp_path / "narration.wav"
+        assert voice_generation.get_segment_audio(task_id, 1, session=session).path == (
+            tmp_path / "segments" / "narration_0001.wav"
+        )
         assert completed["subtitle_error"] == subtitle_error
         if subtitle_error:
             assert completed["subtitle_status"] == "failed"

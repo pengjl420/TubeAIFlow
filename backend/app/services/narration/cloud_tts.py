@@ -83,6 +83,9 @@ def readiness(http: httpx.Client) -> dict:
                             for item in info["devices"]),
         "engines": {name: data.get("engines", {}).get(name) is True for name in ENGINES.values()},
         "alignment": data.get("alignment") is True and "TubeAiFolwNarrationAlign" in nodes,
+        "qwen_speed": data.get("qwen_speed") is True,
+        "long_batch": data.get("long_batch") is True,
+        "dedicated_gpu": data.get("dedicated_gpu") is True,
         "batch": data.get("batch_protocol") == 1 and "TubeAiFolwNarrationBatch" in nodes,
     }
 
@@ -104,8 +107,14 @@ def workflow(task: CloudTTSTest, filename: str) -> dict:
     return template
 
 
+def check_speed(ready: dict, engine: str, speed: float) -> None:
+    if engine == "Qwen3-TTS" and speed != 1 and not ready.get("qwen_speed"):
+        raise comfyui.ComfyError("云端节点尚未支持 Qwen3-TTS 变速，请更新配音节点或使用 1.00×")
+
+
 def _submit(session: Session, http: httpx.Client, task: CloudTTSTest) -> None:
     ready = readiness(http)
+    check_speed(ready, task.engine, task.speed)
     if not ready["engines"].get(task.engine) or task.align and not ready["alignment"]:
         raise comfyui.ComfyError("云端缺少所选引擎或强制对齐的部署文件。")
     if task.require_gpu and not ready["cuda_visible"]:
@@ -130,20 +139,12 @@ def _submit(session: Session, http: httpx.Client, task: CloudTTSTest) -> None:
     task.status = "remote"
 
 
-def _find_prompt(http: httpx.Client, request_id: str) -> str:
-    # Query history first so a running prompt that just finished can still be
-    # found in the next queue/history poll.
-    history = http.get("/history", params={"max_items": 100})
-    history.raise_for_status()
-    queue = http.get("/queue")
-    queue.raise_for_status()
-    queues = queue.json()
-    rows = [*queues["queue_pending"], *queues["queue_running"]]
-    rows.extend(record.get("prompt") for record in history.json().values())
-    ids = {row[1] for row in rows if isinstance(row, list) and len(row) >= 4
-           and isinstance(row[1], str) and isinstance(row[3], dict)
-           and row[3].get("client_id") == request_id and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", row[1])}
-    return ids.pop() if len(ids) == 1 else ""
+def find_prompt(http: httpx.Client, request_id: str) -> str:
+    """Resolve a ComfyUI prompt_id from its submitted client_id via shared client helper."""
+    return comfyui.find_prompt_by_client_id(http, request_id) or ""
+
+
+_find_prompt = find_prompt
 
 
 def _receive(http: httpx.Client, task: CloudTTSTest) -> None:
@@ -182,6 +183,10 @@ def _receive(http: httpx.Client, task: CloudTTSTest) -> None:
     task.status = "downloading"
 
 
+class InvalidWav(comfyui.ComfyError):
+    """A downloaded segment is unusable even if the connection succeeded."""
+
+
 def download_wav(http: httpx.Client, record: dict, target: Path) -> float:
     staging = target.with_suffix(".partial.wav")
     try:
@@ -192,17 +197,19 @@ def download_wav(http: httpx.Client, record: dict, target: Path) -> float:
                 for chunk in response.iter_bytes(65536):
                     size += len(chunk)
                     if size > MAX_WAV_BYTES:
-                        raise comfyui.ComfyError("云端分段 WAV 超过下载上限。")
+                        raise InvalidWav("云端分段 WAV 超过下载上限。")
                     stream.write(chunk)
         with wave.open(str(staging), "rb") as wav:
             frames = wav.getnframes()
             frame_size = wav.getnchannels() * wav.getsampwidth()
             if not frames or not frame_size or frames * frame_size > size:
-                raise comfyui.ComfyError("WAV 为空或音频数据不完整。")
+                raise InvalidWav("WAV 为空或音频数据不完整。")
             for start in range(0, frames, 8192):
                 chunk_frames = min(8192, frames - start)
                 if len(wav.readframes(chunk_frames)) != chunk_frames * frame_size:
-                    raise comfyui.ComfyError("WAV 音频数据不完整。")
+                    raise InvalidWav("WAV 音频数据不完整。")
+            if wav.getframerate() <= 0:
+                raise InvalidWav("WAV 采样率无效。")
             duration = frames / wav.getframerate()
         staging.replace(target)
     finally:

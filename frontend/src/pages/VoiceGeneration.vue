@@ -55,7 +55,20 @@ const releaseCalendar = ref(new Date())
 const voices = ref<VoiceProfile[]>([])
 const tasks = ref<VoiceGenerationTask[]>([])
 const voiceProfileId = ref('')
+const executionKey = 'tube.voice.execution'
 const execution = ref<'local' | 'cloud'>('local')
+try {
+  if (localStorage.getItem(executionKey) === 'cloud') execution.value = 'cloud'
+} catch {
+  // Storage may be blocked. Keep the selection in memory for this page.
+}
+watch(execution, value => {
+  try {
+    localStorage.setItem(executionKey, value)
+  } catch {
+    // The current selection still applies to both forms.
+  }
+})
 const text = ref('')
 const planDrawer = ref<HTMLDialogElement | null>(null)
 const planDrawerHeading = ref<HTMLElement | null>(null)
@@ -501,7 +514,6 @@ function dismissTaskMenu(event: Event) {
 
 function openPlanDrawer(view: 'new' | 'saved') {
   if (submitting.value) return
-  execution.value = 'local'
   if (view === 'new') newReleaseDateDefault.value = releaseDateFromToday(2)
   planDrawerView.value = view
   drawerError.value = ''
@@ -862,7 +874,7 @@ onBeforeUnmount(() => {
           <header class="task-heading">
             <div class="task-title">
               <h3 :title="task.display_name">{{ task.display_name }}</h3>
-              <p>{{ task.voice_profile_name }} · {{ voiceTagText(task.tts_engine, task.language) }} · {{ taskSegmentCount(task) }} 段<template v-if="task.execution === 'cloud'"> · 云 GPU</template></p>
+              <p><strong>{{ task.execution === 'cloud' ? '云 GPU' : '本地' }}</strong> · {{ task.voice_profile_name }} · {{ voiceTagText(task.tts_engine, task.language) }} · {{ taskSegmentCount(task) }} 段</p>
             </div>
             <div class="task-badges">
               <button type="button" class="taf-release-tag taf-release-edit" title="设置发布日期"
@@ -1051,7 +1063,7 @@ onBeforeUnmount(() => {
           <button class="voice-button primary" type="submit" :disabled="!!validation || submitting"
             :aria-describedby="validation ? 'save-hint' : undefined">
             <Loader2 v-if="submitting" class="spin" :size="16" /><Play v-else :size="16" />
-            {{ submitting ? '正在提交…' : '生成配音' }}
+            {{ submitting ? '正在提交…' : execution === 'cloud' ? '云 GPU 生成配音' : '生成配音' }}
           </button>
         </footer>
       </form>
@@ -1099,7 +1111,7 @@ onBeforeUnmount(() => {
           <button v-if="planTask" class="voice-button" type="button" @click="showPlanTask(planTask.id)">查看配音任务 <ChevronRight :size="16" /></button>
           <button v-else class="voice-button primary" type="submit" :disabled="!selectedPlan || !!selectedPlan.task_id || submitting">
             <Loader2 v-if="submitting" class="spin" :size="16" /><Play v-else :size="16" />
-            {{ submitting ? '正在提交…' : selectedPlan?.task_id ? '已提交配音' : '生成配音' }}
+            {{ submitting ? '正在提交…' : selectedPlan?.task_id ? '已提交配音' : execution === 'cloud' ? '云 GPU 生成配音' : '生成配音' }}
           </button>
         </footer>
       </form>

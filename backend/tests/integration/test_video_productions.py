@@ -5,8 +5,9 @@ from uuid import uuid4
 
 import pytest
 from fastapi import HTTPException, UploadFile
+from app.shared.errors import AppError
 from pydantic import ValidationError
-from sqlmodel import Session, create_engine
+from sqlmodel import Session, create_engine, select
 
 from app import database
 from app.api import shot_books, shot_media_batches, video_plans, video_productions as productions
@@ -14,6 +15,7 @@ from app.api import voice_generation
 from app.models.narration import VoiceProfile
 from app.models.shot_book import BookShot, ShotBook
 from app.models.shot_image import ShotImageConnection, ShotImageJob, ShotMediaBatch
+from app.models.video_production import VideoProduction, VideoProductionEvent
 from app.models.voice_generation import VoiceGenerationTask
 from app.shared.time import utc_now_iso
 
@@ -151,6 +153,28 @@ def test_lifecycle(tmp_path, monkeypatch):
             return {"data": {"id": image_id}}
 
         monkeypatch.setattr(shot_media_batches, "enqueue", enqueue)
+        # The input WAV belongs to the voice task, while the snapshot belongs to the new batch.
+        voice_root = tmp_path / "previous"
+        wav = voice_root / "voice_generations" / voice.id / "narration.wav"
+        wav.parent.mkdir(parents=True)
+        wav.write_bytes(b"narration")
+        voice.workspace = str(voice_root)
+        voice.output_path = str(wav)
+        session.commit()
+        delivery = shot_media_batches.shot_media_delivery
+        monkeypatch.setattr(delivery, "audio_duration", lambda _: 2.0)
+        narrated = shot_media_batches.MediaBatchRequest(
+            request_id=uuid4(), use_linked_narration=True, link_production=False,
+        )
+        narrated_id = shot_media_batches.create_media_batch(book_id, narrated, session)["data"]["id"]
+        snapshot = delivery.batch_narration_path(session.get(ShotMediaBatch, narrated_id))
+        assert snapshot.read_bytes() == wav.read_bytes()
+        assert snapshot.is_relative_to(tmp_path.resolve()) and not snapshot.is_relative_to(voice_root.resolve())
+        voice.workspace = str(tmp_path)
+        session.commit()
+        with pytest.raises(HTTPException, match="无法归档关联配音"):
+            shot_media_batches.create_media_batch(book_id, narrated.model_copy(update={"request_id": uuid4()}), session)
+
         partial = shot_media_batches.MediaBatchRequest(request_id=uuid4(), shot_ids=["s1"], link_production=True)
         with pytest.raises(HTTPException, match="全部镜头"):
             shot_media_batches.create_media_batch(book_id, partial, session)
@@ -179,10 +203,10 @@ def test_lifecycle(tmp_path, monkeypatch):
             record_id, productions.ProgressInput(stage="edit", status="completed"), session,
         )["data"]
         assert entry["active_stage"] == "upload"
-        with pytest.raises(HTTPException, match="上传标记按钮"):
+        with pytest.raises(AppError, match="上传标记按钮"):
             productions.update_progress(record_id, productions.ProgressInput(stage="upload", status="completed"), session)
         session.rollback()
-        with pytest.raises(HTTPException, match="有效的 YouTube"):
+        with pytest.raises(AppError, match="有效的 YouTube"):
             productions.publish(record_id, productions.PublishInput(url="https://example.com/123"), session)
         marked = productions.publish(record_id, productions.PublishInput(), session)["data"]
         assert marked["status"] == "published"
@@ -226,10 +250,10 @@ def test_lifecycle(tmp_path, monkeypatch):
         )["data"]
         assert entry["active_stage"] == "upload"
         productions.delete_production(record_id, session)
-        assert session.get(productions.VideoProduction, record_id) is None
-        assert session.exec(productions.select(productions.VideoProductionEvent).where(
-            productions.VideoProductionEvent.production_id == record_id
+        assert session.get(VideoProduction, record_id) is None
+        assert session.exec(select(VideoProductionEvent).where(
+            VideoProductionEvent.production_id == record_id
         )).all() == []
-        assert session.get(productions.VideoProduction, historical_id) is not None
+        assert session.get(VideoProduction, historical_id) is not None
     engine.dispose()
 

@@ -13,6 +13,7 @@ import httpx
 from sqlmodel import Session
 
 from app.config import get_settings
+from app.infrastructure.ffmpeg import supports_movie_timescale
 from app.services.settings.system_settings_service import save_settings
 
 
@@ -36,6 +37,7 @@ def get_ffmpeg_status() -> dict:
         "ffmpeg_path": str(ffmpeg_path) if ffmpeg_path else None,
         "ffprobe_path": str(ffprobe_path) if ffprobe_path else None,
         "version": version,
+        "movie_timescale_supported": supports_movie_timescale(ffmpeg_path) if ffmpeg_path and version else None,
         "platform_supported": sys.platform == "win32",
     }
 

@@ -55,6 +55,7 @@ async def readiness(_request):
     return web.json_response({
         "protocol": 1,
         "batch_protocol": 1,
+        "qwen_speed": supports_tempo(),
         "engines": {
             "Qwen3-TTS": files_present("align", QWEN_MODEL,
                                        ("config.json", "model.safetensors", "speech_tokenizer/model.safetensors",
@@ -83,6 +84,51 @@ def run_engine(engine, args):
     if not executable.is_file():
         raise RuntimeError(f"Missing isolated Python environment: {engine}")
     subprocess.run([str(executable), str(script), *map(str, args[1:])], check=True, timeout=600)
+
+
+def supports_tempo():
+    try:
+        import av
+        return "atempo" in av.filter.filters_available
+    except ImportError:
+        return False
+
+
+def adjust_tempo(path, speed):
+    """Change Qwen WAV duration before publishing and forced alignment."""
+    if speed == 1.0:
+        return
+    if not 0.7 <= speed <= 1.3:
+        raise ValueError("Qwen speed must be between 0.70 and 1.30")
+    import av
+
+    output = path.with_suffix(".tempo.wav")
+    with av.open(str(path)) as source:
+        stream = source.streams.audio[0]
+        graph = av.filter.Graph()
+        src = graph.add_abuffer(sample_rate=stream.rate, format=stream.format.name,
+                                layout=stream.layout.name, time_base=stream.time_base)
+        tempo = graph.add("atempo", str(speed))
+        fmt = graph.add("aformat", "sample_fmts=fltp")
+        sink = graph.add("abuffersink")
+        graph.link_nodes(src, tempo, fmt, sink)
+        graph.configure()
+        with soundfile.SoundFile(output, "w", stream.rate, stream.channels, subtype="PCM_16") as dest:
+            def drain():
+                while True:
+                    try:
+                        frame = sink.pull()
+                    except (av.error.BlockingIOError, av.error.EOFError):
+                        break
+                    dest.write(frame.to_ndarray().T)
+            for frame in source.decode(stream):
+                src.push(frame)
+                drain()
+            src.push(None)
+            drain()
+            if not dest.tell():
+                raise ValueError("Tempo filter produced empty audio")
+    output.replace(path)
 
 
 def run_qwen(common, reference_text):
@@ -132,6 +178,7 @@ class NarrationTTS:
                 common.append("--require-gpu")
             if engine == "Qwen3-TTS":
                 run_qwen(common, reference_text)
+                adjust_tempo(target, speed)
             elif engine == "IndexTTS":
                 run_engine("index", ["index_tts_runner.py", "--index-root", ROOT / "engines/index",
                                      "--model-dir", MODELS / "IndexTTS", *common])
@@ -240,6 +287,8 @@ class NarrationBatch:
                 else:
                     wav = work / f"{idx}.wav"
                     if wav.is_file() and device.startswith("cuda:"):
+                        if engine == "Qwen3-TTS":
+                            adjust_tempo(wav, speed)
                         result["audio"] = self._publish(wav)
                 if wav.is_file() and row["spoken"]:
                     align_inputs.append({"id": str(idx), "wav": str(wav), "text": row["spoken"]})

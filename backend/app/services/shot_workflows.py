@@ -10,6 +10,7 @@ from app.integrations import comfy_ltx23, comfyui
 from app.integrations.comfyui import output_dependencies as _output_dependencies
 from app.models.shot_book import ShotBook, ShotFields
 from app.models.shot_image import ShotImageConnection
+from app.services.video_resolution import configure_resolution
 from app.services.shot_references import MAX_REFERENCES
 
 
@@ -51,6 +52,8 @@ class VideoWorkflow(BaseModel):
     input_node: str = Field(min_length=1, max_length=128)
     positive_node: str = Field(min_length=1, max_length=128)
     output_node: str = Field(min_length=1, max_length=128)
+    width_node: str = Field(default="", max_length=128)
+    height_node: str = Field(default="", max_length=128)
     duration_node: str = Field(default="", max_length=128)
     remote_path: str = Field(default="", max_length=512)
 
@@ -140,7 +143,7 @@ def _prepare_flux_klein(workflow: dict, count: int, *, vary_seed: bool) -> list[
 
 
 def _compile_video(payload: VideoWorkflow, prompt: str, job_id: str,
-                   duration_ms: int | None = None) -> tuple[str, bool]:
+                   duration_ms: int | None = None, resolution: str = "") -> tuple[str, bool]:
     workflow = _parse_workflow(payload.workflow)
     if payload.output_node not in workflow:
         raise ValueError("视频正式输出节点不存在。")
@@ -167,6 +170,8 @@ def _compile_video(payload: VideoWorkflow, prompt: str, job_id: str,
             if duration_ms <= 0:
                 raise ValueError("分镜时长须大于零。")
             duration["inputs"]["value"] = (duration_ms + 999) // 1000
+    configure_resolution(workflow, dependencies, payload, ltx23, resolution)
+    dependencies = _output_dependencies(workflow, payload.output_node)
     _inject(workflow, payload.positive_node, prompt)
     workflow = {node_id: node for node_id, node in workflow.items() if node_id in dependencies}
     output_inputs = workflow[payload.output_node]["inputs"]

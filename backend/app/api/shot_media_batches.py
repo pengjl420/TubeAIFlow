@@ -158,6 +158,9 @@ def create_media_batch(book_id: str, payload: MediaBatchRequest, session: Sessio
                            workspace=str(get_settings().workspace_dir.resolve()), created_at=time.time(),
                            status="queued", queue_sequence=(last_sequence or 0) + 1)
     items = [{"shot_id": shot.shot_id, "start_ms": shot.start_ms, "end_ms": shot.end_ms} for shot in shots]
+    if book.video_resolution:
+        for item in items:
+            item["video_resolution"] = book.video_resolution
     _validate_batch_timing(items)
     narration_path = None
     snapshot_committed = False

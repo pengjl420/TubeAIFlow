@@ -3,7 +3,7 @@
 <p align="center">面向 YouTube、Faceless 与长视频创作者的本地优先 AI 生产工作流</p>
 <p align="center"><strong>简体中文</strong> · <a href="README_EN.md">English</a></p>
 
-TubeAiFolw 将分段配音、口播字幕、Excel 分镜和镜头生成组织为可追踪、可恢复的工作流。任务、配置和产物在本机管理，配音与字幕使用本地模型，图片与视频交给用户配置的云端 ComfyUI，成片由本地 FFmpeg 合并。
+TubeAiFolw 将分段配音、口播字幕、Excel 分镜和镜头生成组织为可追踪、可恢复的工作流。任务、配置和产物在本机管理，配音与字幕默认使用本地模型，图片与视频交给用户配置的云端 ComfyUI，成片由本地 FFmpeg 合并。
 
 当前版本通过浏览器访问本地 Vue 3 界面和 FastAPI 服务，优先支持 Windows 10 / 11。
 
@@ -12,6 +12,8 @@ TubeAiFolw 将分段配音、口播字幕、Excel 分镜和镜头生成组织为
 以下截图来自当前应用界面，使用演示数据。
 
 ### 配音生成
+
+新建和已有计划共用「TTS 执行位置」，默认本地配音，浏览器会记住上次选择。云 GPU 配音需要英文 Qwen3-TTS 音色和默认云连接。任务列表显示实际执行位置，重试沿用原任务的执行位置。
 
 按任务查看排队与分段进度，试听并下载完整配音和口播 SRT。
 
@@ -69,6 +71,7 @@ TubeAiFolw 将分段配音、口播字幕、Excel 分镜和镜头生成组织为
 1. 用仓库中的 [Excel 分镜模板](outputs/srt-storyboard-v1/TubeAiFolw_SRT分镜生产模板_v1.xlsx) 准备分镜表。在「分镜管理」上传、预览并确认导入。
 2. 在镜头工作台检查时间范围、字幕与参考资产，编辑图片、视频和负向提示词。
 3. 在「系统设置 → 云 GPU 平台」保存默认 ComfyUI 生成连接和所需的 API 格式工作流。可使用应用内 SSH 或已有本地隧道。优云智算实例支持手动及单次定时启停。[ComfyUI 连接指南](docs/providers/comfyui-ssh.md) · [优云智算配置](docs/providers/compshare-control-plane.md)
+   在「分镜管理」打开项目，点击标题下的「视频分辨率」，选择预设或输入自定义横屏宽高并保存。默认跟随工作流。[查看尺寸限制及工作流配置](docs/providers/comfyui-ssh.md#项目视频分辨率)
 4. 按单镜或批量生成。批量流程先准备参考图并归档镜头图片，再生成视频，最后在本地按顺序合并 MP4。批次可暂停和继续，整片批次可上传完整旁白作为合并音轨。
 
 ## 数据与开发

@@ -34,6 +34,10 @@ const videoFile = ref<File>()
 const videoInputNode = ref('')
 const videoPromptNode = ref('')
 const videoOutputNode = ref('')
+const videoWidthNode = ref('')
+const remoteWidth = ref('')
+const videoHeightNode = ref('')
+const remoteHeight = ref('')
 const videoDurationNode = ref('')
 const savingVideoWorkflow = ref(false)
 const savedConnection = computed(() => connections.value.find(connection => connection.port === port.value))
@@ -114,11 +118,13 @@ watch(port, () => {
 })
 
 watch([port, () => savedConnection.value?.video_output_node, () => savedConnection.value?.video_input_node,
-  () => savedConnection.value?.video_positive_node, () => savedConnection.value?.video_duration_node],
+  () => savedConnection.value?.video_positive_node, () => savedConnection.value?.video_width_node, () => savedConnection.value?.video_height_node, () => savedConnection.value?.video_duration_node],
 () => {
   videoInputNode.value = savedConnection.value?.video_input_node || ''
   videoPromptNode.value = savedConnection.value?.video_positive_node || ''
   videoOutputNode.value = savedConnection.value?.video_output_node || ''
+  videoWidthNode.value = savedConnection.value?.video_width_node || ''
+  videoHeightNode.value = savedConnection.value?.video_height_node || ''
   videoDurationNode.value = savedConnection.value?.video_duration_node || ''
 }, { immediate: true })
 
@@ -166,6 +172,8 @@ function selectRemoteOutput() {
   remotePrompt.value = restore
     ? mapping?.prompts.find(node => node.id === saved?.video_positive_node)?.id || ''
     : mapping?.suggested_prompt || (mapping?.prompts.length === 1 ? mapping.prompts[0].id : '')
+  remoteWidth.value = restore ? saved?.video_width_node || '' : ''
+  remoteHeight.value = restore ? saved?.video_height_node || '' : ''
   remoteDuration.value = restore ? mapping?.durations.find(node => node.id === saved?.video_duration_node)?.id || '' : ''
 }
 
@@ -258,6 +266,8 @@ async function saveVideoWorkflow(source: 'remote' | 'file') {
         path: remotePath.value, sha256: preview.sha256, input_node: remoteInput.value,
         positive_node: remotePrompt.value, output_node: remoteOutput.value,
         duration_node: remoteDuration.value,
+        ...(remoteHeight.value && { height_node: remoteHeight.value }),
+        ...(remoteWidth.value && { width_node: remoteWidth.value }),
       })
     } else {
       if (!file || file.size > 2 * 1024 * 1024) throw new Error('请选择不超过 2 MB 的 API 工作流 JSON。')
@@ -265,10 +275,12 @@ async function saveVideoWorkflow(source: 'remote' | 'file') {
         workflow: await file.text(), input_node: videoInputNode.value,
         positive_node: videoPromptNode.value, output_node: videoOutputNode.value,
         duration_node: videoDurationNode.value,
+        ...(videoHeightNode.value && { height_node: videoHeightNode.value }),
+        ...(videoWidthNode.value && { width_node: videoWidthNode.value }),
       })
     }
     const connection = connections.value.find(item => item.port === chosenPort)
-    if (connection) Object.assign(connection, saved)
+    if (connection) Object.assign(connection, { video_width_node: '', video_height_node: '' }, saved)
     if (source === 'file' && chosenPort === port.value) resetWorkflowSelection()
   } catch (reason) {
     if (!disposed && chosenPort === port.value) remoteError.value = (reason as Error).message
@@ -367,7 +379,7 @@ function onImageWorkflowSaved(chosenPort: number, saved: SavedImageWorkflow) {
       <details class="cloud-disclosure" @toggle="videoWorkflowOpen = ($event.target as HTMLDetailsElement).open">
         <summary>图生视频工作流 <span class="config-state" :class="{ configured: videoConfigured }">{{ videoConfigured ? '已配置' : '待配置' }}</span></summary>
         <p v-if="savedVideoPath">已保存 <strong>{{ savedVideoPath }}</strong></p>
-        <p v-else>输出横屏 MP4，分辨率由工作流决定。</p>
+        <p v-else>输出横屏 MP4，项目可指定分辨率。自定义工作流请同时绑定宽高整数节点。</p>
         <p v-if="savedConnection?.video_output_node && !remotePreview">
           已保存节点 · 输出 {{ savedConnection.video_output_node }} · 源图 {{ savedConnection.video_input_node }}
           · 提示词 {{ savedConnection.video_positive_node }}
@@ -406,6 +418,18 @@ function onImageWorkflowSaved(chosenPort: number, saved: SavedImageWorkflow) {
                   <option v-for="node in remoteMapping.prompts" :key="node.id" :value="node.id">{{ node.label }} · {{ node.id }}</option>
                 </select>
               </label>
+              <label v-if="!remoteMapping.ltx23_compatibility">宽度节点（可选）
+                <select v-model="remoteWidth">
+                  <option value="">自动识别或跟随工作流</option>
+                  <option v-for="node in remoteMapping.durations" :key="node.id" :value="node.id">{{ node.label }} · {{ node.id }}</option>
+                </select>
+              </label>
+              <label v-if="!remoteMapping.ltx23_compatibility">高度节点（可选）
+                <select v-model="remoteHeight">
+                  <option value="">自动识别或跟随工作流</option>
+                  <option v-for="node in remoteMapping.durations" :key="node.id" :value="node.id">{{ node.label }} · {{ node.id }}</option>
+                </select>
+              </label>
               <label v-if="remoteMapping.durations?.length">时长节点（整数秒）
                 <select v-model="remoteDuration">
                   <option value="">使用工作流默认时长</option>
@@ -431,6 +455,8 @@ function onImageWorkflowSaved(chosenPort: number, saved: SavedImageWorkflow) {
               <label class="compact-field">源图节点 ID<input v-model.trim="videoInputNode" required placeholder="LoadImage"></label>
               <label class="compact-field">提示词节点 ID<input v-model.trim="videoPromptNode" required></label>
               <label class="compact-field">输出节点 ID<input v-model.trim="videoOutputNode" required></label>
+              <label class="compact-field">宽度节点 ID（可选）<input v-model.trim="videoWidthNode" maxlength="128" placeholder="PrimitiveInt"></label>
+              <label class="compact-field">高度节点 ID（可选）<input v-model.trim="videoHeightNode" maxlength="128" placeholder="PrimitiveInt"></label>
               <label class="compact-field">时长节点 ID（可选）<input v-model.trim="videoDurationNode" maxlength="128" placeholder="PrimitiveInt"></label>
             </div>
             <p>绑定时长节点后，镜头时长向上取整至整秒。</p>

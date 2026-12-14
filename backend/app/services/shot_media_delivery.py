@@ -16,6 +16,7 @@ from app.infrastructure.file_storage import ensure_inside_workspace
 from app.infrastructure.ffmpeg import ffmpeg_executable, probe_media, run_ffmpeg, supports_movie_timescale
 from app.integrations.tts.runner_io import sha256_file
 from app.models.shot_book import BookShot
+from app.services.video_resolution import parse_resolution
 from app.services.shot_output_paths import book_archive_path
 from app.models.shot_image import ShotImageJob, ShotMediaBatch
 from app.services.shot_image_queue import image_path, video_record
@@ -91,7 +92,9 @@ def _merge_clips(paths: list[Path], output: Path, process_id: str, *, items: lis
     timescale = ["-video_track_timescale", "90000"]
     if supports_movie_timescale(ffmpeg_executable()) is not False:
         timescale.extend(["-movie_timescale", "90000"])
-    width, height = ((first[axis] + 1) // 2 * 2 for axis in ("width", "height"))
+    width, height = parse_resolution(items[0].get("video_resolution", "")) or tuple(
+        (first[axis] + 1) // 2 * 2 for axis in ("width", "height")
+    )
     scale = (f"scale={width}:{height}:force_original_aspect_ratio=decrease:force_divisible_by=2,"
              f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps={MERGE_FPS}")
     with atomic_output_path(output) as temporary, TemporaryDirectory(dir=output.parent) as staging:

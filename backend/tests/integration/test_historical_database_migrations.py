@@ -8,6 +8,9 @@ from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session
 
 from app import database
+from app.models.cloud_gpu import CloudGPUInstance
+from app.models.compute import ComputeConnection
+from app.models.voice_generation import VoiceGenerationTask
 from app.models.narration import VoiceProfile
 from app.models.shot_book import ShotBook
 from app.models.shot_image import ShotImageConnection
@@ -165,6 +168,42 @@ class DatabaseSchemaTests(unittest.TestCase):
                     self.assertIsNone(session.get(VoiceProfile, "v2"))
             finally:
                 engine.dispose()
+
+    def test_voice_batch_migration_preserves_remote_prompt_and_rolls_back(self):
+        engine = create_sqlalchemy_engine("sqlite://")
+        event.listen(engine, "connect", database._enable_sqlite_foreign_keys)
+        with patch.object(database, "engine", engine):
+            database._apply_migrations(target_version=68)
+            with Session(engine) as session:
+                session.add(ShotImageConnection(port=8189, credential_id="fixture"))
+                session.add(ComputeConnection(id="c", name="test", credential_id="fixture"))
+                session.add(VoiceGenerationTask(id="t", voice_profile_id="v", voice_profile_name="Voice",
+                                                text="test", output_filename="test.wav", queue_sequence=1))
+                session.commit()
+                session.add(CloudGPUInstance(visual_port=8189, compute_connection_id="c", instance_id="i",
+                                             gpu_uuid="gpu", narration_local_port=18191))
+                session.commit()
+            with engine.begin() as conn:
+                sql = conn.exec_driver_sql
+                sql("DROP TABLE cloud_voice_batches")
+                sql("""CREATE TABLE cloud_voice_batches(
+                    id TEXT PRIMARY KEY, task_id TEXT, port INTEGER, kind TEXT, items_json TEXT,
+                    status TEXT, prompt_id TEXT, results_json TEXT, next_check REAL, missing_since REAL, error TEXT,
+                    FOREIGN KEY(task_id) REFERENCES voice_generation_tasks(id) ON DELETE CASCADE,
+                    FOREIGN KEY(port) REFERENCES cloud_gpu_instances(visual_port))""")
+                sql("INSERT INTO cloud_voice_batches VALUES('b','t',8189,'tts','[]','remote','prompt','',0,0,'')")
+            with patch.object(database, "_validate_database", side_effect=RuntimeError("rollback")):
+                with self.assertRaisesRegex(RuntimeError, "rollback"):
+                    database._apply_migrations()
+            with engine.connect() as conn:
+                self.assertEqual(conn.exec_driver_sql("SELECT max(version) FROM schema_migrations").scalar(), 68)
+                self.assertIn("cloud_gpu_instances", {fk["referred_table"] for fk in inspect(conn).get_foreign_keys("cloud_voice_batches")})
+            database._apply_migrations()
+            with engine.connect() as conn:
+                self.assertEqual(conn.exec_driver_sql("SELECT status,prompt_id FROM cloud_voice_batches").one(),
+                                 ("remote", "prompt"))
+                self.assertFalse(conn.exec_driver_sql("PRAGMA foreign_key_check").all())
+                self.assertIn("shot_image_connections", {fk["referred_table"] for fk in inspect(conn).get_foreign_keys("cloud_voice_batches")})
 
 
 if __name__ == "__main__":

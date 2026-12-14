@@ -49,6 +49,7 @@ const ttsEngine = ref<VoiceTtsEngine>('index_tts')
 const language = ref<VoiceLanguage>('zh-CN')
 const referenceAudioText = ref('')
 const cosyvoiceSpeed = ref(1)
+const qwenSpeed = ref(1)
 const audioFile = ref<File | null>(null)
 const audioInput = ref<HTMLInputElement | null>(null)
 const audioError = ref('')
@@ -120,7 +121,7 @@ const quickFilters = computed(() => [
 const savedDraft = ref('')
 const drawerHeading = ref<HTMLElement>()
 let drawerTrigger: HTMLElement | null = null
-const draftSnapshot = computed(() => JSON.stringify([name.value, ttsEngine.value, language.value, referenceAudioText.value, cosyvoiceSpeed.value]))
+const draftSnapshot = computed(() => JSON.stringify([name.value, ttsEngine.value, language.value, referenceAudioText.value, cosyvoiceSpeed.value, qwenSpeed.value]))
 const dirty = computed(() => drawerOpen.value && (draftSnapshot.value !== savedDraft.value || Boolean(audioFile.value)))
 const drawerTitle = computed(() => selectedVoice.value ? '音色编辑' : '新建音色')
 const referenceTextRequired = computed(() => ttsEngine.value === 'cosyvoice')
@@ -271,6 +272,7 @@ function openEditor(voice: VoiceProfile, trigger?: HTMLElement) {
   language.value = voice.language || 'zh-CN'
   referenceAudioText.value = voice.reference_audio_text
   cosyvoiceSpeed.value = voice.cosyvoice_speed
+  qwenSpeed.value = voice.qwen_speed ?? 1
   audioFile.value = null
   error.value = ''
   message.value = ''
@@ -290,6 +292,7 @@ async function openCreate(event: MouseEvent) {
   ttsEngine.value = DEFAULT_ENGINE_BY_LANGUAGE[language.value]
   referenceAudioText.value = ''
   cosyvoiceSpeed.value = 1
+  qwenSpeed.value = 1
   audioFile.value = null
   error.value = ''
   message.value = ''
@@ -370,6 +373,7 @@ async function save() {
       language: language.value,
       reference_audio_text: referenceAudioText.value.trim(),
       cosyvoice_speed: cosyvoiceSpeed.value,
+      qwen_speed: qwenSpeed.value,
       file: audioFile.value,
     }
     const saved = selectedVoiceId.value
@@ -509,7 +513,7 @@ onBeforeUnmount(() => {
             <i :class="`avatar-${index % 5}`"><Mic2 :size="16" /></i>
             <span><strong :title="voice.name">{{ voice.name }}</strong><small :title="voice.original_filename">{{ voice.original_filename }}</small></span>
           </button>
-          <span><strong>{{ engineLabel(voice.tts_engine) }}</strong><small class="voice-language">{{ languageLabel(voice.language || 'zh-CN') }}</small></span>
+          <span><strong>{{ engineLabel(voice.tts_engine) }}</strong><small class="voice-language">{{ languageLabel(voice.language || 'zh-CN') }}<template v-if="voice.tts_engine === 'qwen3_tts' && voice.language === 'en-US'"> · 云端 {{ (voice.qwen_speed ?? 1).toFixed(2) }}×</template></small></span>
           <span><b class="voice-badge" :class="voice.reference_audio_text.trim() ? 'green' : 'orange'">{{ voice.reference_audio_text.trim() ? '已填写' : '未填写' }}</b></span>
           <span class="voice-usage"><span class="voice-usage-label">配音计划数</span>{{ voice.usage_count || 0 }}</span>
           <span class="table-audio">
@@ -599,6 +603,14 @@ onBeforeUnmount(() => {
               <p v-if="referenceTextRequired" class="field-hint">CosyVoice 需要填写参考音频的逐字稿。</p>
             </section>
 
+            <section v-if="ttsEngine === 'qwen3_tts' && language === 'en-US'" class="drawer-section">
+              <label class="speed-control">
+                <span>云端语速</span>
+                <input v-model.number="qwenSpeed" type="range" min="0.7" max="1.3" step="0.05" />
+                <b>{{ qwenSpeed.toFixed(2) }}×</b>
+              </label>
+              <p class="field-hint">0.70× 至 1.30×，原速为 1.00×。仅影响新建的云端配音任务，参考音频保持原速。</p>
+            </section>
             <details v-if="referenceTextRequired" class="drawer-section">
               <summary>引擎参数</summary>
               <label class="speed-control"><span>语速</span><input v-model.number="cosyvoiceSpeed" type="range" min="0.5" max="2" step="0.05" /><b>{{ cosyvoiceSpeed.toFixed(2) }}×</b></label>

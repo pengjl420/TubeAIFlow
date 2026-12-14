@@ -1680,9 +1680,12 @@ def test_merge_clips_preserves_frame_boundaries_and_removes_audio(tmp_path, monk
     assert media["audio_stream_count"] == 0
     narration = tmp_path / "narration.wav"
     ffmpeg.run_ffmpeg(["-f", "lavfi", "-i", "sine=frequency=440:duration=2", str(narration)])
+    for item in items:
+        item["video_resolution"] = "320x180"
     narrated = tmp_path / "narrated.mp4"
     assert delivery._merge_clips(paths, narrated, "test", items=items, narration=narration) == 2033
     with_voice = ffmpeg.probe_media(narrated)
+    assert (with_voice["width"], with_voice["height"]) == (320, 180)
     assert with_voice["audio_stream_count"] == 1 and with_voice["frame_count"] == 61
     with pytest.raises(ValueError, match="连续"):
         delivery.validate_narration(narration, [items[0], {**items[1], "start_ms": 1050}])
@@ -2128,3 +2131,17 @@ def test_reuse_shot_batch_and_single_video_generation(setup, monkeypatch, tmp_pa
         assert batch.status == "videos"
         assert queue.process_next(session) is True  # dispatches s2 video using s1's archived image
 
+
+
+def test_project_resolution_can_change_and_reset(setup):
+    api, engine = setup
+    url = "/api/shot-books/book"
+    with Session(engine) as session:
+        original = session.get(ShotBook, "book")
+        session.add(ShotBook.model_validate(original.model_dump() | {"id": "other"}))
+        session.commit()
+    for size in ("1280x720", "2560x1408", ""):
+        assert api.patch(url + "/video-resolution", json={"video_resolution": size}).status_code == 200
+        assert api.patch(url + "/video-resolution", json={"video_resolution": "721x480"}).status_code == 422
+        assert api.get(url).json()["data"]["book"]["video_resolution"] == size
+        assert api.get("/api/shot-books/other").json()["data"]["book"]["video_resolution"] == ""

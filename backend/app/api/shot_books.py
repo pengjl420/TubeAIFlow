@@ -13,6 +13,7 @@ from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.orm import aliased
 from sqlmodel import Session, select
 
+from app.services.video_resolution import parse_resolution
 from app.services.video_production_service import (
     ReleaseDateInput,
     set_production_release_date,
@@ -221,6 +222,24 @@ def get_book(book_id: str, session: Session = Depends(get_session)):
         "shots": session.exec(select(BookShot).where(BookShot.book_id == book_id).order_by(BookShot.shot_order)).all(),
         "issues": [{**issue.model_dump(), "is_cue": cue_id is not None} for issue, cue_id in issues],
     }}
+
+
+class VideoResolutionInput(BaseModel):
+    video_resolution: str = Field(max_length=9)
+
+
+@router.patch("/{book_id}/video-resolution")
+def set_video_resolution(book_id: str, payload: VideoResolutionInput, session: Session = Depends(get_session)):
+    try:
+        parse_resolution(payload.video_resolution)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    begin_immediate(session)
+    book = _require(session, book_id)
+    book.video_resolution = payload.video_resolution
+    session.commit()
+    session.refresh(book)
+    return {"success": True, "data": book}
 
 
 @router.patch("/{book_id}")

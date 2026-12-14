@@ -83,6 +83,7 @@ def readiness(http: httpx.Client) -> dict:
                             for item in info["devices"]),
         "engines": {name: data.get("engines", {}).get(name) is True for name in ENGINES.values()},
         "alignment": data.get("alignment") is True and "TubeAiFolwNarrationAlign" in nodes,
+        "qwen_speed": data.get("qwen_speed") is True,
         "batch": data.get("batch_protocol") == 1 and "TubeAiFolwNarrationBatch" in nodes,
     }
 
@@ -104,8 +105,14 @@ def workflow(task: CloudTTSTest, filename: str) -> dict:
     return template
 
 
+def check_speed(ready: dict, engine: str, speed: float) -> None:
+    if engine == "Qwen3-TTS" and speed != 1 and not ready.get("qwen_speed"):
+        raise comfyui.ComfyError("云端节点尚未支持 Qwen3-TTS 变速，请更新配音节点或使用 1.00×")
+
+
 def _submit(session: Session, http: httpx.Client, task: CloudTTSTest) -> None:
     ready = readiness(http)
+    check_speed(ready, task.engine, task.speed)
     if not ready["engines"].get(task.engine) or task.align and not ready["alignment"]:
         raise comfyui.ComfyError("云端缺少所选引擎或强制对齐的部署文件。")
     if task.require_gpu and not ready["cuda_visible"]:

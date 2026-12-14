@@ -19,6 +19,7 @@ class ShotBook(SQLModel, table=True):
     source_kind: str
     source_name: str
     source_sha256: str
+    video_resolution: str = Field(default="", sa_column_kwargs={"server_default": ""})
     aspect_ratio: str
     style_prompt: str
     style_negative_prompt: str

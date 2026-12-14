@@ -10,6 +10,7 @@ export interface VoiceProfile {
   language: VoiceLanguage
   reference_audio_text: string
   cosyvoice_speed: number
+  qwen_speed?: number
   original_filename: string
   created_at: string
   updated_at: string
@@ -24,6 +25,7 @@ export interface SaveVoiceInput {
   language: VoiceLanguage
   reference_audio_text: string
   cosyvoice_speed: number
+  qwen_speed?: number
   file?: File | null
   tags?: string[]
 }
@@ -57,6 +59,7 @@ function toFormData(input: SaveVoiceInput): FormData {
   form.append('tts_engine', input.tts_engine)
   form.append('language', input.language)
   form.append('reference_audio_text', input.reference_audio_text)
+  if (input.qwen_speed != null) form.append('qwen_speed', String(input.qwen_speed))
   form.append('cosyvoice_speed', String(input.cosyvoice_speed))
   if (input.tags !== undefined) form.append('tags', JSON.stringify(input.tags))
   if (input.file) form.append('file', input.file)

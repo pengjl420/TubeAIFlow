@@ -84,7 +84,9 @@ def enqueue(
         if not profile:
             raise ValueError("参考音色不存在，请选择有效音色")
         if plan:
-            profile = _plan_voice(plan)
+            # Plans predate Qwen tempo. Freeze the current voice setting at enqueue time.
+            config = voice_profile_service.load_profile_config(profile)
+            profile = _plan_voice(plan, qwen_speed=voice_profile_service.profile_qwen_speed(config))
         if not Path(profile.reference_audio_path).is_file():
             raise ValueError("所选参考音色的音频文件不存在")
         last_sequence = session.exec(select(func.max(VoiceGenerationTask.queue_sequence))).one()
@@ -127,7 +129,7 @@ def enqueue(
     return task
 
 
-def _plan_voice(plan: VideoPlan) -> VoiceProfile:
+def _plan_voice(plan: VideoPlan, *, qwen_speed: float = 1.0) -> VoiceProfile:
     return VoiceProfile(
         id=plan.voice_profile_id,
         name=plan.voice_profile_name,
@@ -137,6 +139,7 @@ def _plan_voice(plan: VideoPlan) -> VoiceProfile:
             "language": plan.language,
             "reference_audio_text": plan.reference_audio_text,
             "cosyvoice_speed": plan.cosyvoice_speed,
+            "qwen_speed": qwen_speed,
         }, ensure_ascii=False),
     )
 

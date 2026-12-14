@@ -13,6 +13,7 @@ from uuid import uuid4
 
 import httpx
 from sqlalchemy import update
+from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session, select
 
 from app.config import get_settings
@@ -25,7 +26,8 @@ from app.models.cloud_gpu import CloudGPUInstance
 from app.models.cloud_voice_batch import CloudVoiceBatch
 from app.models.video_plan import VideoPlan, VideoTranscriptSegment
 from app.models.voice_generation import VoiceGenerationTask
-from app.services import cloud_gpu
+from app.models.shot_image import ShotImageConnection
+from app.services import cloud_gpu, shot_image_queue
 from app.services.narration import cloud_tts, forced_subtitles, tts_service, voice_profile_service
 from app.services.narration.output_paths import resolve_task_workspace, voice_output_directory
 from app.services.narration.transcript_segments import MAX_CHARS, character_count
@@ -41,12 +43,35 @@ def directory(task: VoiceGenerationTask) -> Path:
     return ensure_inside_workspace(voice_output_directory(workspace, task.id, task.output_filename), workspace)
 
 
+def _target(connection):
+    return [connection.ssh_host, connection.ssh_user, connection.ssh_port, connection.remote_port]
+
+
+def _open_connection(session, port, config):
+    if "comfy_target" in config:
+        connection = session.get(ShotImageConnection, port, populate_existing=True)
+        if not connection or _target(connection) != config["comfy_target"]:
+            raise comfyui.ConnectionError("配音任务的 ComfyUI 连接已变化，请恢复原配置")
+        if "narration_forward" in config:
+            if session.get(CloudGPUInstance, port):
+                raise comfyui.ConnectionError("配音任务的独立服务绑定已变化，请恢复原配置")
+            return cloud_tts.open_connection(session, port, config["narration_forward"])
+        return shot_image_queue.open_connection(session, port)
+
+    # Existing batches may already have been submitted to a dedicated endpoint.
+    instance = session.get(CloudGPUInstance, port)
+    if not instance or (instance.gpu_uuid, instance.instance_id, instance.narration_local_port, instance.narration_remote_port) != (
+            config["gpu_uuid"], config["instance_id"], config["local_port"], config["remote_port"]):
+        raise comfyui.ConnectionError("任务的云 GPU 绑定已变化，请恢复原配置")
+    return cloud_tts.open_connection(session, port, config["local_port"])
+
+
 def snapshot(session: Session, task: VoiceGenerationTask, plan: VideoPlan, profile, port: int) -> str:
     from app.services.narration.voice_generation_queue import plan_segments
 
-    instance = session.get(CloudGPUInstance, port)
-    if not instance:
-        raise ValueError("请选择已绑定共享调度的云 GPU 实例")
+    connection = session.get(ShotImageConnection, port)
+    if not connection:
+        raise ValueError("请先在云 GPU 平台设置默认 ComfyUI 连接")
     config = voice_profile_service.load_profile_config(profile)
     language = voice_profile_service.profile_language(config)
     model = cloud_tts.ENGINES.get((str(config.get("tts_engine")), language))
@@ -71,10 +96,11 @@ def snapshot(session: Session, task: VoiceGenerationTask, plan: VideoPlan, profi
     ref = output / f"cloud-reference{extension}"
     with atomic_output_path(ref) as staging:
         staging.write_bytes(data)
-    return json.dumps({"port": port, "gpu_uuid": instance.gpu_uuid, "instance_id": instance.instance_id,
-                       "local_port": instance.narration_local_port, "remote_port": instance.narration_remote_port,
+    return json.dumps({"port": port, "comfy_target": _target(connection),
                        "engine": model, "language": language, "reference_text": reference_text,
-                       "speed": voice_profile_service.profile_cosyvoice_speed(config), "reference_extension": extension,
+                       "speed": (voice_profile_service.profile_qwen_speed(config) if model == "Qwen3-TTS"
+                                 else voice_profile_service.profile_cosyvoice_speed(config)),
+                       "reference_extension": extension,
                        "reference_sha256": sha256_file(ref)}, ensure_ascii=False)
 
 
@@ -202,7 +228,31 @@ def _upload(http, path: Path, filename: str) -> str:
 
 
 def _submit(session, http, task, batch, config):
-    ready = cloud_tts.readiness(http)
+    try:
+        ready = cloud_tts.readiness(http)
+    except httpx.HTTPStatusError as exc:
+        if (exc.response.status_code != 404 or exc.request.url.path != "/tubeaifolw/narration/readiness"):
+            raise
+        target = config.get("comfy_target")
+        if (not target or not target[0] or target[-1] == cloud_tts.REMOTE_PORT
+                or "narration_forward" in config or session.get(CloudGPUInstance, batch.port)):
+            raise comfyui.ComfyError("当前 ComfyUI 缺少配音接口，请检查配音节点及端口") from exc
+        # Only switch before upload/submission. Persist the endpoint for all
+        # subsequent polls, reconciliation, downloads and alignment batches.
+        dedicated = {**config, "narration_forward": 18191}
+        with _open_connection(session, batch.port, dedicated) as narration:
+            try:
+                capabilities = cloud_tts.readiness(narration)
+            except httpx.HTTPError as error:
+                raise comfyui.ConnectionError("默认服务缺少配音接口，等待远端 8191 配音服务就绪") from error
+            if not capabilities["batch"] or not capabilities["cuda_visible"]:
+                raise comfyui.ComfyError("远端 8191 需要启用批量配音和 CUDA")
+            cloud_gpu.require_empty_queue(http)
+            cloud_gpu.require_empty_queue(narration)
+            http.post("/free", json={"unload_models": True, "free_memory": True}).raise_for_status()
+        task.cloud_config_json = json.dumps(dedicated, ensure_ascii=False)
+        batch.error = ""
+        return
     if not ready["batch"] or not ready["cuda_visible"]:
         raise comfyui.ComfyError("云端需要支持批量配音的托管节点，请更新部署")
     rows = json.loads(batch.items_json)
@@ -211,6 +261,7 @@ def _submit(session, http, task, batch, config):
     inputs = {"job_key": batch.id, "engine": "alignment", "language": forced_subtitles.LANGUAGES[config["language"]]}
     workflow = {"2": {"class_type": "TubeAiFolwNarrationBatch", "inputs": inputs}}
     if batch.kind == "tts":
+        cloud_tts.check_speed(ready, config["engine"], config["speed"])
         if not ready["engines"].get(config["engine"]):
             raise comfyui.ComfyError("云端缺少所选配音引擎")
         ref = directory(task) / f"cloud-reference{config['reference_extension']}"
@@ -229,7 +280,9 @@ def _submit(session, http, task, batch, config):
     inputs["manifest"] = json.dumps(rows, ensure_ascii=False)
     cloud_gpu.lock_database(session)
     current = session.get(VoiceGenerationTask, task.id, populate_existing=True)
-    if current is None or not _enabled(current, batch.kind) or not cloud_gpu.can_submit_locked(session, batch.port, "narration"):
+    if current is None or not _enabled(current, batch.kind) or (
+        "comfy_target" not in config and not cloud_gpu.can_submit_locked(session, batch.port, "narration")
+    ):
         session.rollback()
         return
     batch.status, batch.next_check = "submitting", time.time() + 120
@@ -339,7 +392,7 @@ def reconcile_missing_submission(session: Session, task: VoiceGenerationTask) ->
         raise ValueError("云端批次正在核对，请稍后重试")
     config = json.loads(task.cloud_config_json)
     try:
-        with cloud_tts.open_connection(session, batch.port, config["local_port"]) as http:
+        with _open_connection(session, batch.port, config) as http:
             prompt = cloud_tts._find_prompt(http, batch_id)
             if not prompt:
                 cloud_gpu.require_empty_queue(http)
@@ -376,8 +429,20 @@ def process_next(session: Session) -> bool:
                             ~active_batch).order_by(VoiceGenerationTask.queue_sequence)).first()
         if task is None:
             return False
+        task_id = task.id
+        kind = "alignment" if task.status == "completed" else "tts"
         try:
             _schedule(session, task)
+        except IntegrityError:
+            session.rollback()
+            cloud_gpu.lock_database(session)
+            current = session.get(VoiceGenerationTask, task_id, populate_existing=True)
+            # Another scheduler may have won the unique active-batch constraint.
+            if current and not session.exec(select(CloudVoiceBatch.id).where(
+                CloudVoiceBatch.task_id == task_id, CloudVoiceBatch.status.in_(ACTIVE),
+            )).first():
+                _fail(session, current, kind, "云端批次创建失败：数据库约束冲突，请检查原 ComfyUI 连接后重试")
+            session.commit()
         except (OSError, RuntimeError, ValueError) as exc:
             session.rollback()
             _fail(session, task, "alignment" if task.status == "completed" else "tts", exc)
@@ -398,12 +463,9 @@ def process_next(session: Session) -> bool:
         return True
     try:
         config = json.loads(task.cloud_config_json)
-        instance = session.get(CloudGPUInstance, batch.port)
-        if not instance or (instance.gpu_uuid, instance.instance_id, instance.narration_local_port, instance.narration_remote_port) != (
-                config["gpu_uuid"], config["instance_id"], config["local_port"], config["remote_port"]):
-            raise comfyui.ConnectionError("任务的云 GPU 绑定已变化，请恢复原配置")
-        if phase != "queued" or cloud_gpu.prepare_dispatch(session, batch.port, "narration"):
-            with cloud_tts.open_connection(session, batch.port, config["local_port"]) as http:
+        if (phase != "queued" or "comfy_target" in config
+                or cloud_gpu.prepare_dispatch(session, batch.port, "narration")):
+            with _open_connection(session, batch.port, config) as http:
                 if phase == "queued":
                     _submit(session, http, task, batch, config)
                 elif phase == "submission_unknown":
@@ -419,7 +481,7 @@ def process_next(session: Session) -> bool:
                     _archive(session, http, task, batch)
     except comfyui.SubmissionUnknown as exc:
         batch.status, batch.error = "submission_unknown", str(exc)
-    except (comfyui.ConnectionError, comfyui.SubmissionNotSent, httpx.HTTPError, ssh_tunnel.TunnelError) as exc:
+    except (cloud_gpu.InstanceBusy, comfyui.ConnectionError, comfyui.SubmissionNotSent, httpx.HTTPError, ssh_tunnel.TunnelError) as exc:
         batch.status, batch.error = phase, "等待云端连接恢复" if isinstance(exc, httpx.HTTPError) else str(exc)
     except (comfyui.ComfyError, OSError, ValueError, TypeError, KeyError, IndexError, wave.Error, EOFError) as exc:
         batch.status, batch.error = "failed", str(exc)

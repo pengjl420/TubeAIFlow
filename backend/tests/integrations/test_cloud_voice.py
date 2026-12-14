@@ -6,11 +6,13 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
+from sqlalchemy import event
+from app import database
 from sqlmodel import Session, SQLModel, create_engine, select
 
 from app.api import video_plans, voice_generation
 from app.integrations import comfyui
-from app.models.cloud_gpu import CloudGPUInstance
+from app.models.shot_image import ShotImageConnection
 from app.models.cloud_voice_batch import CloudVoiceBatch
 from app.models.narration import VoiceProfile
 from app.models.video_plan import VideoTranscriptSegment
@@ -23,13 +25,14 @@ from app.shared.time import seconds_to_srt_time
 @pytest.mark.parametrize("segment_seconds", [100, 150, 300])
 def test_long_cloud_narration_resumes_and_retries_alignment(tmp_path, monkeypatch, segment_seconds):
     store = create_engine(f"sqlite:///{tmp_path / 'run.db'}")
+    event.listen(store, "connect", database._enable_sqlite_foreign_keys)
     SQLModel.metadata.create_all(store)
     clock = SimpleNamespace(now=100.0)
     monkeypatch.setattr(cloud_voice, "time", SimpleNamespace(time=lambda: clock.now))
     root = SimpleNamespace(workspace_dir=tmp_path)
     monkeypatch.setattr(cloud_voice, "get_settings", lambda: root)
     monkeypatch.setattr(voice_generation_queue, "get_settings", lambda: root)
-    monkeypatch.setattr(cloud_gpu, "_handoff", lambda *_: None)
+    monkeypatch.setattr(cloud_gpu, "prepare_dispatch", lambda *_: pytest.fail("unexpected GPU dispatch"))
     fake_wav = io.BytesIO()
     with wave.open(fake_wav, "wb") as wav:
         wav.setparams((1, 2, 8000, 0, "NONE", "not compressed"))
@@ -41,6 +44,8 @@ def test_long_cloud_narration_resumes_and_retries_alignment(tmp_path, monkeypatc
     speech = ("海边灯塔" * 150)[:-1]
 
     def mock(request):
+        if request.url.path == "/queue":
+            return httpx.Response(200, json={"queue_running": [], "queue_pending": []})
         if request.url.path == "/upload/image":
             # Match the uploaded input exactly as ComfyUI does.
             name = request.read().split(b'filename="', 1)[1].split(b'"', 1)[0].decode()
@@ -69,10 +74,28 @@ def test_long_cloud_narration_resumes_and_retries_alignment(tmp_path, monkeypatc
             raise comfyui.SubmissionUnknown("unknown")
         return key
 
-    monkeypatch.setattr(cloud_voice.cloud_tts, "open_connection", lambda *_: httpx.Client(
+    monkeypatch.setattr(cloud_voice.shot_image_queue, "open_connection", lambda *_: httpx.Client(
         base_url="http://fixture", transport=httpx.MockTransport(mock)))
     monkeypatch.setattr(cloud_voice.cloud_tts, "readiness", lambda _: {"batch": True, "cuda_visible": True,
                         "alignment": True, "engines": {"IndexTTS": True}})
+    if segment_seconds == 100:
+        def visual(request):
+            if request.url.path == "/queue":
+                return httpx.Response(200, json={"queue_running": [], "queue_pending": []})
+            assert request.url.path == "/free"
+            return httpx.Response(200)
+
+        def readiness(client):
+            if client.base_url.host == "visual":
+                request = httpx.Request("GET", "http://visual/tubeaifolw/narration/readiness")
+                httpx.Response(404, request=request).raise_for_status()
+            return {"batch": True, "cuda_visible": True, "alignment": True, "engines": {"IndexTTS": True}}
+
+        monkeypatch.setattr(cloud_voice.cloud_tts, "readiness", readiness)
+        monkeypatch.setattr(cloud_voice.shot_image_queue, "open_connection", lambda *_: httpx.Client(
+            base_url="http://visual", transport=httpx.MockTransport(visual)))
+        monkeypatch.setattr(cloud_voice.cloud_tts, "open_connection", lambda *_: httpx.Client(
+            base_url="http://fixture", transport=httpx.MockTransport(mock)))
     monkeypatch.setattr(comfyui, "submit", submit)
     monkeypatch.setattr(cloud_voice.cloud_tts, "_find_prompt", lambda _, key: key if key in results else "")
     monkeypatch.setattr(comfyui, "completed_outputs", lambda _, key: results[key])
@@ -91,8 +114,7 @@ def test_long_cloud_narration_resumes_and_retries_alignment(tmp_path, monkeypatc
     with Session(store) as session:
         session.add(VoiceProfile(id="voice", name="Voice", reference_audio_path=str(voice_path),
                                  config_json=json.dumps({"tts_engine": "index_tts", "language": "zh-CN"})))
-        session.add(CloudGPUInstance(visual_port=8189, narration_local_port=18191, compute_connection_id="platform",
-                                     instance_id="instance", gpu_uuid="gpu-test"))
+        session.add(ShotImageConnection(port=8189, credential_id="fixture", ssh_host="fixture", remote_port=8188))
         session.commit()
         response = video_plans.create_plan_and_generate_audio(video_plans.VideoPlanRequest(
             title="Cloud", original_transcript=speech + "。", voice_profile_id="voice", cloud_port=8189,
@@ -110,7 +132,7 @@ def test_long_cloud_narration_resumes_and_retries_alignment(tmp_path, monkeypatc
             with Session(store) as session:
                 assert cloud_voice.process_next(session)
 
-    tick(2)  # Persist an interrupted submission, then restart with fresh sessions.
+    tick(3 if segment_seconds == 100 else 2)  # Persist an interrupted submission, then restart with fresh sessions.
     with Session(store) as session:
         task = session.get(VoiceGenerationTask, task_id)
         voice_generation_queue.pause_task(session, task)
@@ -143,3 +165,49 @@ def test_long_cloud_narration_resumes_and_retries_alignment(tmp_path, monkeypatc
         last = 11 * segment_seconds
         timing = f"{seconds_to_srt_time(last)} --> {seconds_to_srt_time(last + 1)}"
         assert timing in voice_generation_queue.spoken_subtitle_path(task).read_text(encoding="utf-8")
+
+
+def test_batch_constraint_failure_stops_queue(tmp_path, monkeypatch):
+    store = create_engine(f"sqlite:///{tmp_path / 'queue.db'}")
+    event.listen(store, "connect", database._enable_sqlite_foreign_keys)
+    SQLModel.metadata.create_all(store)
+
+    def schedule(session, task):
+        session.add(CloudVoiceBatch(id="batch", task_id=task.id, port=8189, kind="tts", items_json="[]"))
+        session.commit()
+
+    monkeypatch.setattr(cloud_voice, "_schedule", schedule)
+    with Session(store) as session:
+        task = VoiceGenerationTask(id="task", voice_profile_id="voice", voice_profile_name="Voice",
+                                   text="test", output_filename="test.wav", queue_sequence=1,
+                                   cloud_config_json='{"port":8189}')
+        session.add(task)
+        session.commit()
+        assert cloud_voice.process_next(session)
+        assert task.status == "failed" and "数据库约束冲突" in task.error_message
+        assert not cloud_voice.process_next(session)
+
+
+def test_qwen_cloud_speed_survives_profile_edits(tmp_path, monkeypatch):
+    store = create_engine("sqlite://")
+    event.listen(store, "connect", database._enable_sqlite_foreign_keys)
+    SQLModel.metadata.create_all(store)
+    settings = SimpleNamespace(workspace_dir=tmp_path)
+    monkeypatch.setattr(cloud_voice, "get_settings", lambda: settings)
+    monkeypatch.setattr(voice_generation_queue, "get_settings", lambda: settings)
+    reference = tmp_path / "voice.wav"
+    reference.write_bytes(b"reference")
+    config = {"tts_engine": "qwen3_tts", "language": "en-US", "qwen_speed": 0.85, "cosyvoice_speed": 1.2}
+    with Session(store) as session:
+        voice = VoiceProfile(id="voice", name="Voice", reference_audio_path=str(reference),
+                             config_json=json.dumps(config))
+        session.add(voice)
+        session.add(ShotImageConnection(port=8189, credential_id="fixture"))
+        session.commit()
+        response = video_plans.create_plan_and_generate_audio(video_plans.VideoPlanRequest(
+            title="English", original_transcript="A short narration.", voice_profile_id="voice", cloud_port=8189,
+        ), session)["data"]
+        voice.config_json = json.dumps({**config, "qwen_speed": 1.15})
+        session.commit()
+        task = session.get(VoiceGenerationTask, response["id"])
+        assert json.loads(task.cloud_config_json)["speed"] == 0.85

@@ -114,7 +114,7 @@ def new_video_job(
     job_id = new_record_id(session, ShotImageJob)
     while job_id == image_job_id:
         job_id = new_record_id(session, ShotImageJob)
-    workflow, ltx23 = _compile_video(spec, shot.motion_prompt, job_id, shot.duration_ms)
+    workflow, ltx23 = _compile_video(spec, shot.motion_prompt, job_id, shot.duration_ms, book.video_resolution)
     video: dict = {"input_node": spec.input_node}
     if ltx23:
         video["ltx23_compatibility"] = True

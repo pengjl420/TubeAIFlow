@@ -11,6 +11,7 @@
 - 将项目 `runtimes/qwen3-tts/engine/qwen_tts/` 和 LICENSE 放入 `engines/qwen/`。保留 Python 文件和 npz 资源。
 - 将 `backend/app/integrations/tts/qwen3_tts_runner.py` 和 `runner_io.py` 放入 `runners/`。按下文部署最新 nodes.py 和 align.py。
 - Qwen 配音进程复用 `env/blackwell/align/bin/python` 的 CUDA 依赖。当前实例在 `engines/qwen/` 下将 einops 链接到 blackwell/comfy 的 Python 3.10 包，将 onnxruntime 链接到 miniconda3 的 Python 3.10 包。迁移后检查链接，使用 `PYTHONPATH=engines/qwen env/blackwell/align/bin/python -c 'from qwen_tts import Qwen3TTSModel'` 验证。
+- 非原速的英文配音需要更新独立实例的 `scripts/cloud_narration/nodes.py` 并重启配音服务。ComfyUI 环境的 PyAV 需包含 FFmpeg 的 `atempo` 滤镜（已验证 PyAV 17.1.0）。确认 readiness 返回 `qwen_speed: true`。
 - 按下文托管模式启动。检查 readiness 返回 `engines["Qwen3-TTS"]` 和 `alignment` 均为 true。在音色中心选择英文和 Qwen3-TTS，使用配音生成页的云 GPU 选项验证 WAV 和 SRT。英文参考原稿可选，留空时仅提取音色向量。
 
 ## 给下一次执行的 Codex

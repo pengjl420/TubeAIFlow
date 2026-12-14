@@ -107,7 +107,8 @@ def create_test(payload: CreateTest, session: Session = Depends(get_session)):
     task = CloudTTSTest(
         **payload.model_dump(exclude={"request_id"}), id=new_record_id(session, CloudTTSTest),
         request_id=payload.request_id.hex, voice_name=voice["name"], engine=engine, language=voice["language"],
-        reference_text=reference_text, speed=voice["cosyvoice_speed"], reference_extension=source.suffix.lower(),
+        reference_text=reference_text, speed=voice["qwen_speed"] if engine == "Qwen3-TTS" else voice["cosyvoice_speed"],
+        reference_extension=source.suffix.lower(),
         workspace=str(get_settings().workspace_dir.resolve()), created_at=now, updated_at=now,
     )
     directory = cloud_tts.task_directory(task)

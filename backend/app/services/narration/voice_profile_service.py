@@ -69,6 +69,7 @@ def create_profile(
     tts_engine: str,
     reference_audio_text: str,
     cosyvoice_speed: float = 1.0,
+    qwen_speed: float = 1.0,
     tags: list[str] | None = None,
     source: BinaryIO,
     original_filename: str,
@@ -77,7 +78,7 @@ def create_profile(
     profile_id = uuid.uuid4().hex[:12]
     validated_name = _validate_name(name)
     config = _validated_config(
-        tts_engine, reference_audio_text, original_filename, cosyvoice_speed, tags, language
+        tts_engine, reference_audio_text, original_filename, cosyvoice_speed, tags, language, qwen_speed
     )
     audio_path = _save_audio(profile_id, validated_name, source, original_filename)
     now = utc_now_iso()
@@ -106,6 +107,7 @@ def update_profile(
     tts_engine: str,
     reference_audio_text: str,
     cosyvoice_speed: float | None = None,
+    qwen_speed: float | None = None,
     tags: list[str] | None = None,
     source: BinaryIO | None = None,
     original_filename: str | None = None,
@@ -116,6 +118,8 @@ def update_profile(
     filename = original_filename or str(
         current_config.get("original_filename") or Path(profile.reference_audio_path).name
     )
+    if qwen_speed is None:
+        qwen_speed = profile_qwen_speed(current_config)
     if cosyvoice_speed is None:
         cosyvoice_speed = profile_cosyvoice_speed(current_config)
     if tags is None:
@@ -123,7 +127,7 @@ def update_profile(
     if language is None:
         language = profile_language(current_config)
     config = _validated_config(
-        tts_engine, reference_audio_text, filename, cosyvoice_speed, tags, language
+        tts_engine, reference_audio_text, filename, cosyvoice_speed, tags, language, qwen_speed
     )
     old_path = Path(profile.reference_audio_path)
     if source is not None:
@@ -185,6 +189,7 @@ def duplicate_profile(session: Session, profile: VoiceProfile) -> VoiceProfile:
             tts_engine=str(config.get("tts_engine") or "qwen3_tts"),
             reference_audio_text=str(config.get("reference_audio_text") or ""),
             cosyvoice_speed=profile_cosyvoice_speed(config),
+            qwen_speed=profile_qwen_speed(config),
             tags=list(config.get("tags") or []),
             source=source,
             original_filename=str(config.get("original_filename") or source_path.name),
@@ -201,6 +206,7 @@ def serialize_profile(profile: VoiceProfile) -> dict:
         "language": profile_language(config),
         "reference_audio_text": str(config.get("reference_audio_text") or ""),
         "cosyvoice_speed": profile_cosyvoice_speed(config),
+        "qwen_speed": profile_qwen_speed(config),
         "original_filename": str(
             config.get("original_filename") or Path(profile.reference_audio_path).name
         ),
@@ -349,6 +355,7 @@ def _validated_config(
     cosyvoice_speed: float,
     tags: list[str] | None = None,
     language: str = "zh-CN",
+    qwen_speed: float = 1.0,
 ) -> dict:
     engine = tts_engine.strip().lower()
     if engine not in SUPPORTED_TTS_ENGINES:
@@ -372,9 +379,24 @@ def _validated_config(
         "language": normalized_language,
         "reference_audio_text": transcript,
         "cosyvoice_speed": speed,
+        "qwen_speed": _validate_qwen_speed(qwen_speed),
         "original_filename": Path(original_filename).name,
         "tags": normalized_tags,
     }
+
+
+def _validate_qwen_speed(value: object) -> float:
+    speed = float(value)
+    if not 0.7 <= speed <= 1.3 or not math.isclose(speed * 20, round(speed * 20)):
+        raise ValueError("Qwen3-TTS 云端语速范围为 0.70 至 1.30，步长 0.05")
+    return round(speed, 2)
+
+
+def profile_qwen_speed(config: dict) -> float:
+    try:
+        return _validate_qwen_speed(config.get("qwen_speed", 1.0))
+    except (TypeError, ValueError):
+        return 1.0
 
 
 def _validate_cosyvoice_speed(value: object) -> float:

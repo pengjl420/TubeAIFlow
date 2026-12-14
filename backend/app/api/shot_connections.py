@@ -62,6 +62,8 @@ class RemoteVideoWorkflow(BaseModel):
     input_node: str = Field(min_length=1, max_length=128)
     positive_node: str = Field(min_length=1, max_length=128)
     output_node: str = Field(min_length=1, max_length=128)
+    width_node: str = Field(default="", max_length=128)
+    height_node: str = Field(default="", max_length=128)
     duration_node: str = Field(default="", max_length=128)
 
 
@@ -254,6 +256,8 @@ def _public_video_workflow(connection: ShotImageConnection) -> dict:
             "video_positive_node": spec.get("positive_node", ""),
             "video_output_node": spec.get("output_node", ""),
             "video_duration_node": spec.get("duration_node", "")}
+    if spec.get("width_node"):
+        result.update(video_width_node=spec["width_node"], video_height_node=spec["height_node"])
     if spec.get("ltx23_compatibility"):
         result["video_ltx23_compatibility"] = True
     return result

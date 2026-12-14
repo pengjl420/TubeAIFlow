@@ -15,6 +15,7 @@ export interface ShotBook {
   release_date?: string | null
   voice_duration?: number | null
   source_name: string
+  video_resolution?: string
   aspect_ratio: string
   style_prompt: string
   style_negative_prompt: string
@@ -94,6 +95,8 @@ export const listShotBookVoiceTasks = async () =>
   unwrap<ShotBookVoiceTask[]>(await apiClient.get(`${base}/voice-tasks`))
 export const listBooks = async () => unwrap<ShotBook[]>(await apiClient.get(base))
 export const getBook = async (id: string) => unwrap<BookDetails>(await apiClient.get(bookPath(id)))
+export const saveBookResolution = async (id: string, video_resolution: string) =>
+  unwrap<ShotBook>(await apiClient.patch(bookPath(id) + '/video-resolution', { video_resolution }))
 export const renameBook = async (id: string, projectTitle: string) =>
   unwrap<ShotBook>(await apiClient.patch(bookPath(id), { project_title: projectTitle }))
 export const saveBookReleaseDate = async (id: string, releaseDate: string | null) =>
@@ -213,8 +216,9 @@ export interface ShotImageConnection extends Partial<SavedImageWorkflow & SavedV
 }
 export const listShotImageConnections = async () =>
   unwrap<ShotImageConnection[]>(await apiClient.get('/shot-image-connections'))
-type VideoNodeMapping = { input_node: string; positive_node: string; output_node: string; duration_node?: string }
+type VideoNodeMapping = { input_node: string; positive_node: string; output_node: string; duration_node?: string; width_node?: string; height_node?: string }
 type SavedVideoWorkflow = {
+  video_width_node?: string; video_height_node?: string
   video_configured: boolean; video_workflow_path: string; video_duration_node: string
   video_input_node: string; video_positive_node: string; video_output_node: string
   video_ltx23_compatibility?: boolean

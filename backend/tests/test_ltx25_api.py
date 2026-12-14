@@ -32,13 +32,14 @@ def test_project_resolution():
     template = Path(__file__).resolve().parents[2] / "examples" / "video_ltx2_5_i2v_api1_no_audio.json"
     config = VideoWorkflow(workflow=template.read_text(), input_node="395", positive_node="398:376",
                            output_node="75", duration_node="398:362")
-    for size in ("640x360", "854x480", "1280x720", "1920x1080", "2560x1408"):
+    for size in ("640x360", "854x480", "1280x720", "1920x1080", "2560x1408", "2560x1440", "3840x2160"):
         graph = json.loads(_compile_video(config, "Pan", "job", 5001, size)[0])
         scale = graph[graph["398:370"]["inputs"]["images"][0]]
         assert scale["class_type"] == "ImageScale"
         assert (scale["inputs"]["width"], scale["inputs"]["height"]) == tuple(map(int, size.split("x")))
         assert graph["398:362"]["inputs"]["value"] == 6
-        assert graph["398:372"]["inputs"]["value"] % 64 == 0
+        for node, axis in zip(("398:372", "398:360"), map(int, size.split("x"))):
+            assert graph[node]["inputs"]["value"] == (axis + 63) // 64 * 64
         assert "403" not in graph
     assert "403" in json.loads(_compile_video(config, "Pan", "job")[0])
     for size in ("1080x1920", "853x480", "0x0", "5000x2000"):

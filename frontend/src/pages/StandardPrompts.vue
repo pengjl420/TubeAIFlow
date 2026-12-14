@@ -399,8 +399,8 @@ const tabId = (id: string | null) => `standard-prompt-tab-${id ?? 'all'}`
 
 <template>
   <section class="prompt-page taf-list-view">
-    <h1 class="taf-visually-hidden">标准提示词</h1>
     <header v-if="loaded" class="taf-view-heading taf-compact-heading">
+      <h1>标准提示词</h1>
       <div ref="tabList" class="prompt-tabs" role="tablist" aria-label="提示词分类">
         <button
           v-for="(tab, index) in tabs" :id="tabId(tab.id)" :key="tab.id ?? 'all'" type="button" role="tab"
@@ -600,12 +600,12 @@ const tabId = (id: string | null) => `standard-prompt-tab-${id ?? 'all'}`
 .prompt-row-text > * { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .prompt-row-text small, .prompt-list-empty, .prompt-empty p, .prompt-footer small, .category-note { color: var(--ink-soft); }
 .prompt-list-empty { margin: 0; padding: 13px 8px; }
-.prompt-editor { display: flex; flex-direction: column; height: 100%; padding-inline: 20px; overflow: hidden; }
+.prompt-editor { display: flex; flex-direction: column; height: 100%; padding-inline: 20px; overflow-y: auto; }
 .prompt-editor .panel-heading { flex-shrink: 0; padding-inline: 0; min-height: 64px; }
 .prompt-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
 .prompt-fields { flex-shrink: 0; display: grid; grid-template-columns: minmax(0, 2fr) minmax(130px, 1fr); gap: 14px; margin: 14px 0 12px; }
 .prompt-editor label, .prompt-field-label { display: grid; gap: 6px; font-weight: 650; }
-.prompt-content-field { flex: 1 1 0; min-height: 0; display: flex; flex-direction: column; gap: 6px; }
+.prompt-content-field { flex: 1 1 0; min-height: 180px; display: flex; flex-direction: column; gap: 6px; }
 .prompt-content-header { flex-shrink: 0; display: flex; align-items: center; justify-content: space-between; gap: 10px; }
 .prompt-view-switch { display: inline-flex; padding: 2px; border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--surface-soft); }
 .prompt-view-switch button { display: inline-flex; align-items: center; gap: 5px; min-height: 28px; padding: 0 10px; border-radius: calc(var(--radius-sm) - 2px); background: transparent; color: var(--ink-soft); font-size: 13px; font-weight: 650; }
@@ -632,7 +632,7 @@ const tabId = (id: string | null) => `standard-prompt-tab-${id ?? 'all'}`
   .prompt-page > .prompt-workspace { grid-template-columns: minmax(160px, 220px) minmax(0, 1fr); gap: 12px; }
 }
 @media (max-width: 720px) {
-  .prompt-page > .prompt-workspace { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(140px, 32%) minmax(0, 1fr); }
+  .prompt-page > .prompt-workspace { grid-template-columns: minmax(0, 1fr); grid-template-rows: 190px minmax(560px, 1fr); overflow-y: auto; }
   .prompt-editor { padding-inline: 13px; }
 }
 @media (max-width: 420px) {

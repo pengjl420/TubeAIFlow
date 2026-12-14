@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { Download as EmptyIcon } from 'lucide-vue-next'
+import ListEmpty from '../components/common/ListEmpty.vue'
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { Download, FolderOpen, Plus, RefreshCw, X } from 'lucide-vue-next'
 import ListPagination from '../components/common/ListPagination.vue'
@@ -205,14 +207,7 @@ onUnmounted(() => {
 
 <template>
   <section class="download-page taf-list-view">
-    <details class="tool-notice">
-      <summary>下载登录态{{ tools?.firefox_session ? '（已启用）' : '' }}</summary>
-      <p>请在本机 Firefox 的默认配置中打开 <a href="https://www.youtube.com/" target="_blank" rel="noopener noreferrer">YouTube</a> 并登录。启用后，下载工具会读取该浏览器的 Cookie，新开始和重试的任务将使用此账号。</p>
-      <button type="button" :disabled="!tools || savingSession" @click="toggleSession">
-        {{ tools?.firefox_session ? '停用 Firefox 登录态' : '启用 Firefox 登录态' }}
-      </button>
-    </details>
-    <h1 class="taf-visually-hidden">YouTube 下载</h1>
+
 
     <dialog ref="downloadDrawer" class="taf-drawer download-drawer" aria-labelledby="download-drawer-title"
       @cancel.prevent="closeDownloadDrawer" @click.self="isDrawerBackdropClick($event) && closeDownloadDrawer()">
@@ -261,6 +256,7 @@ onUnmounted(() => {
 
     <section class="task-list taf-list-view" aria-labelledby="downloads-title">
       <header class="taf-view-heading taf-compact-heading taf-list-heading download-list-heading">
+        <h1>YouTube 下载</h1>
         <h2 id="downloads-title" ref="recordsHeading" class="taf-visually-hidden" tabindex="-1">下载记录</h2>
         <ListStatusTabs v-model="statusFilter" :labels="statusLabels" :counts="statusCounts"
           label="下载状态" panel-id="download-results" />
@@ -282,7 +278,23 @@ onUnmounted(() => {
       </header>
       <div id="download-results" ref="listViewport" class="taf-list-scroll download-results" tabindex="0"
         role="tabpanel" :aria-labelledby="`download-results-status-${statusFilter}`">
-        <div class="taf-card download-table">
+        <details class="tool-notice">
+          <summary>下载登录态{{ tools?.firefox_session ? '（已启用）' : '' }}</summary>
+          <p>请在本机 Firefox 的默认配置中打开 <a href="https://www.youtube.com/" target="_blank" rel="noopener noreferrer">YouTube</a> 并登录。启用后，下载工具会读取该浏览器的 Cookie，新开始和重试的任务将使用此账号。</p>
+          <button type="button" :disabled="!tools || savingSession" @click="toggleSession">
+            {{ tools?.firefox_session ? '停用 Firefox 登录态' : '启用 Firefox 登录态' }}
+          </button>
+        </details>
+        <p v-if="listError" class="list-message error" role="alert">{{ listError }}</p>
+        <p v-if="loading && !tasks.length" class="list-message" role="status">正在读取下载记录…</p>
+        <ListEmpty v-else-if="!tasks.length && !listError" :icon="EmptyIcon" title="还没有下载记录"
+          action="添加视频链接" @action="openDownloadDrawer">
+          每行粘贴一个 YouTube 视频链接，一次最多添加 100 条，按顺序下载。
+        </ListEmpty>
+        <p v-else-if="tasks.length && !matchingTasks.length" class="list-message" role="status">
+          没有匹配的下载记录。<button type="button" @click="clearFilters">清除全部筛选</button>
+        </p>
+        <div v-if="matchingTasks.length" class="taf-card download-table">
           <table aria-labelledby="downloads-title" :aria-busy="loading || refreshing">
             <thead>
               <tr>
@@ -296,14 +308,6 @@ onUnmounted(() => {
               </tr>
             </thead>
             <tbody>
-              <tr v-if="listError">
-                <td colspan="7"><p class="list-message error" role="alert">{{ listError }}</p></td>
-              </tr>
-              <tr v-if="tasks.length && !matchingTasks.length">
-                <td colspan="7">
-                  <p class="list-message" role="status">没有匹配的下载记录。</p>
-                </td>
-              </tr>
               <tr v-for="task in pagedTasks" :key="task.id" :class="{ 'active-download': task.status === 'running' }">
                 <th scope="row" class="video">
                   <strong class="video-title" :title="task.title || task.video_id">{{ task.title || task.video_id }}</strong>
@@ -341,7 +345,7 @@ onUnmounted(() => {
           </table>
         </div>
       </div>
-      <ListPagination v-model:page="page" v-model:page-size="pageSize" :pages="totalPages" :total="matchingTasks.length" />
+      <ListPagination v-if="matchingTasks.length" v-model:page="page" v-model:page-size="pageSize" :pages="totalPages" :total="matchingTasks.length" />
     </section>
   </section>
 </template>
@@ -406,17 +410,13 @@ onUnmounted(() => {
 .download-page .icon-button { width: 38px; padding: 0; }
 .download-page .row-button { min-height: 32px; padding: 4px 9px; }
 .tool-notice, .form-message { padding: 8px 12px; border-radius: 8px; background: var(--surface-soft); }
+.download-results > details { margin-bottom: 12px; background: white; border: 1px solid var(--line); }
+.download-results summary { cursor: pointer; color: var(--ink-soft); }
 .tool-notice { background: var(--warning-soft); }
 .tool-notice a { margin-inline-start: 8px; text-decoration: underline; }
 .form-message.error { background: #fff3f3; }
 .task-list { min-width: 0; }
 .download-form p, .list-message { margin: 0; }
-.download-list-heading :deep(.taf-list-tabs) { gap: clamp(8px, .8vw, 16px); }
-.download-list-heading .taf-list-toolbar > :deep(.taf-search) { width: clamp(130px, 17vw, 330px); }
-@media (max-width: 1535px) {
-  .download-list-heading.taf-list-heading.taf-view-heading.taf-compact-heading { grid-template-columns: minmax(0, 1fr); gap: 0; }
-  .download-list-heading .taf-list-toolbar > :deep(.taf-search) { width: clamp(125px, 36vw, 330px); }
-}
 .list-message { color: var(--muted); }
 .download-table { min-width: 900px; }
 table { width: 100%; border-spacing: 0; font-size: 13px; }

@@ -1908,7 +1908,7 @@ def test_password_tunnel_verifies_host_and_forwards_tcp(tmp_path, monkeypatch):
         listener.listen()
         listener.settimeout(8)
         ssh_port = listener.getsockname()[1]
-        monkeypatch.setattr(ssh_password.Path, "home", lambda: tmp_path)
+        monkeypatch.setattr(Path, "home", lambda: tmp_path)
         hosts = tmp_path / ".ssh" / "known_hosts"
         hosts.parent.mkdir()
         hosts.write_text(f"[127.0.0.1]:{ssh_port} {key.get_name()} {key.get_base64()}\n", encoding="utf-8")

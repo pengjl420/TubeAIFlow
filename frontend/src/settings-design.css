@@ -55,6 +55,7 @@
 
 .general-settings > article:first-child { grid-column: 1 / -1; }
 .general-settings > article:first-child .form-list { grid-template-columns: repeat(2,minmax(0,1fr)); gap: 12px 20px; }
+.general-settings > article:first-child .form-list > label:first-child { grid-column: 1 / -1; }
 @media(max-width:1180px) { .general-settings > article:first-child .form-list { grid-template-columns:1fr; } }
 
 .engine-settings-panel {

@@ -824,9 +824,9 @@ async function remove(shotId?: string) {
 
 <template>
   <div class="shot-workspace taf-list-view">
-    <h1 v-if="!bookId" class="taf-visually-hidden">分镜管理</h1>
     <header class="heading page-heading taf-view-heading"
       :class="bookId ? 'book-workspace-heading' : 'taf-compact-heading taf-list-heading'">
+      <h1 v-if="!bookId">分镜管理</h1>
       <div v-if="bookId" class="book-heading">
         <div class="book-heading-text">
           <RouterLink class="book-back" :to="{ path: '/shot-books' }">
@@ -903,10 +903,11 @@ async function remove(shotId?: string) {
       <p v-if="error" role="alert" class="shot-error">{{ error }}</p>
       <button v-if="error && !book && !loading" @click="refresh">重新读取</button>
       <p v-if="!bookId && !initialized && books.length && loading" role="status">正在核对上次保存的分镜记录…</p>
-      <ShotBookLibrary v-if="!bookId" :books="pagedBooks" :has-books="books.length > 0" :loading="loading && !books.length" :has-error="!!error"
+      <ShotBookLibrary v-if="!bookId" @import-book="importOpen = true" @reset-filters="clearBookFilters"
+         :books="pagedBooks" :has-books="books.length > 0" :loading="loading && !books.length" :has-error="!!error"
         :refresh-failed="listRefreshFailed" :release-calendar="releaseCalendar" :save-release-date="saveLibraryReleaseDate" :preview="!initialized" />
     </div>
-    <ListPagination v-if="!bookId && (initialized || books.length)" v-model:page="bookPage" v-model:page-size="bookPageSize" :pages="bookPages" :total="matchingBooks.length" />
+    <ListPagination v-if="!bookId && matchingBooks.length" v-model:page="bookPage" v-model:page-size="bookPageSize" :pages="bookPages" :total="matchingBooks.length" />
     <ShotBookImportDrawer v-if="importOpen && !bookId" @close="closeImport" @imported="openImportedBook" />
     <ShotBatchQueueDialog v-if="queueDialogOpen && !bookId" :release-calendar="releaseCalendar"
       @close="queueDialogOpen = false" @saved="queuePositionSaved" @refresh="refreshLibraryStatus" />

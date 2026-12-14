@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { ListChecks as EmptyIcon } from 'lucide-vue-next'
+import ListEmpty from '../components/common/ListEmpty.vue'
 import { computed, nextTick, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue'
 import { ArrowUpRight, Check, ChevronLeft, ChevronRight, Link2, Plus, RefreshCw, X } from 'lucide-vue-next'
 import { deleteProduction, getProduction, listProductions, publishProduction, saveProductionLinks, saveProductionProgress, saveProductionReleaseDate, undoProductionPublication } from '../api/videoProductions'
@@ -367,8 +369,8 @@ onUnmounted(() => { window.clearInterval(timer); detailRevision++ })
 
 <template>
   <section class="taf-list-view">
-    <h1 class="taf-visually-hidden">制作管理</h1>
     <header class="taf-view-heading taf-compact-heading taf-list-heading">
+      <h1>制作管理</h1>
       <ListStatusTabs :pending="!initialized && !records.length" v-model="filter" :labels="filters" :counts="counts" label="制作状态" panel-id="production-results" />
       <div class="taf-toolbar taf-list-toolbar">
         <SearchField v-model="query" label="搜索视频制作记录" placeholder="搜索视频名称、任务 ID 或 YouTube 链接" />
@@ -391,8 +393,12 @@ onUnmounted(() => { window.clearInterval(timer); detailRevision++ })
     <div id="production-results" ref="listViewport" class="taf-list-scroll" role="tabpanel" :aria-labelledby="tabId(filter)" tabindex="0">
       <div v-if="error" class="prod-message prod-error" role="alert">{{ error }} <button class="prod-button" @click="refresh()">重试</button></div>
       <ListSkeleton v-else-if="loading && !records.length" label="正在加载视频制作记录…" />
+      <ListEmpty v-else-if="!records.length" :icon="EmptyIcon" title="还没有制作记录"
+        action="添加历史视频" @action="openLinks()">
+        提交配音时开启「同步到制作管理」，即可在这里跟踪制作进度和发布日期。
+      </ListEmpty>
       <div v-else-if="!filtered.length" class="prod-message" role="status">
-        {{ records.length ? '没有符合筛选条件的视频。' : '提交配音后可自动建立记录，也可以手动添加历史视频。' }}
+        没有符合筛选条件的视频。<button class="prod-button" @click="clearFilters">清除全部筛选</button>
       </div>
       <div v-if="!initialized && records.length && loading" role="status">正在核对上次保存的制作记录…</div>
       <div v-if="filtered.length" class="prod-table" :inert="!initialized">
@@ -435,7 +441,7 @@ onUnmounted(() => { window.clearInterval(timer); detailRevision++ })
       </div>
     </div>
 
-    <ListPagination v-if="initialized || records.length" v-model:page="page" v-model:page-size="pageSize" :pages="pages" :total="filtered.length" />
+    <ListPagination v-if="filtered.length" v-model:page="page" v-model:page-size="pageSize" :pages="pages" :total="filtered.length" />
 
     <dialog ref="drawer" class="taf-drawer prod-drawer" aria-labelledby="production-drawer-title"
       @close="afterClose" @cancel="saving && $event.preventDefault()"

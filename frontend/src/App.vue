@@ -8,7 +8,7 @@ const route = useRoute()
 const isSettings = computed(() => route.path.startsWith('/settings/'))
 const mainContent = ref<HTMLElement>()
 const navigation = [
-  { label: '独立工具', items: [
+  { label: '视频制作', items: [
     { to: '/video-productions', label: '制作管理', icon: ListChecks },
     { to: '/voice-generation', label: '配音生成', icon: Mic2 },
     { to: '/shot-books', label: '分镜管理', icon: Clapperboard },
@@ -16,7 +16,7 @@ const navigation = [
   { label: '资源与系统', items: [
     { to: '/standard-prompts', label: '标准提示词', icon: FileText },
     { to: '/voices', label: '音色中心', icon: AudioLines },
-    { to: '/youtube-downloads', label: 'YT下载', icon: Download },
+    { to: '/youtube-downloads', label: '视频下载', icon: Download },
     { to: '/settings/general', label: '系统设置', icon: Settings2 },
   ] },
 ]

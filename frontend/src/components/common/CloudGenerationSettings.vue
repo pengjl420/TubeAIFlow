@@ -3,7 +3,7 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import ComfyResources from './ComfyResources.vue'
 import ShotImageWorkflowPicker from './ShotImageWorkflowPicker.vue'
 import {
-  checkShotImageConnection, getDefaultShotConnection, listShotImageConnections, saveDefaultShotConnection,
+  checkHostKey, checkShotImageConnection, getDefaultShotConnection, listShotImageConnections, saveDefaultShotConnection,
   listComfyWorkflows, previewComfyVideoWorkflow, saveShotVideoWorkflow, selectComfyVideoWorkflow,
   type ShotImageConnection, type SavedImageWorkflow, type VideoWorkflowPreview,
 } from '../../api/shotBooks'
@@ -204,6 +204,27 @@ async function check() {
   connectionMessage.value = ''
   error.value = ''
   try {
+    if (connection.ssh_host) {
+      const { ssh_host, ssh_port } = connection
+      const result = await checkHostKey(ssh_host, ssh_port)
+      if (!result.trusted) {
+        const changed = result.previous.length > 0
+        const title = changed ? '警告：SSH 主机指纹已变化' : '首次连接 SSH 主机'
+        const previous = changed ? '\n原指纹：\n' + result.previous.join('\n') : ''
+        const message = title + '\n' + ssh_host + ':' + ssh_port + previous
+          + '\n当前指纹（' + result.algorithm + '）\n' + result.fingerprint
+          + '\n\n请通过云平台控制台独立核对。无法确认时请取消。'
+        if (changed) {
+          if (window.prompt(message + '\n确认实例变更后，输入当前指纹最后 8 位以替换应用记录。')
+              !== result.fingerprint.slice(-8)) throw new Error('未替换 SSH 指纹，连接已取消。')
+        } else if (!window.confirm(message + '\n确认信任并继续连接？')) {
+          throw new Error('未信任 SSH 主机，连接已取消。')
+        }
+        if (!(await checkHostKey(ssh_host, ssh_port, result.approval)).trusted) {
+          throw new Error('核对期间 SSH 指纹发生变化，已停止连接。请重新核对。')
+        }
+      }
+    }
     const { devices } = await checkShotImageConnection(connection, value, password)
     await refreshConnections(connection.port)
     connectionMessage.value = devices.length
@@ -296,7 +317,7 @@ function onImageWorkflowSaved(chosenPort: number, saved: SavedImageWorkflow) {
             </select>
           </label>
           <template v-if="managed">
-            <p>首次连接前，请在终端核对并信任云实例的主机指纹。</p>
+            <p>首次连接或主机指纹变化时，请对照云平台控制台核对指纹。确认后仅在本应用中信任。</p>
             <div class="field-row">
               <label>SSH 主机<input v-model.trim="host" required :disabled="checking || savingDefault || savingVideoWorkflow"></label>
               <label class="short-field">SSH 用户<input v-model.trim="user" required :disabled="checking || savingDefault || savingVideoWorkflow"></label>

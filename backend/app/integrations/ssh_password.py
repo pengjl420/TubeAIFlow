@@ -1,10 +1,11 @@
-from pathlib import Path
 from select import select
 from socket import SHUT_WR
 from socketserver import BaseRequestHandler, ThreadingTCPServer
 from threading import Thread
 
 import paramiko
+
+from app.integrations.ssh_trust import trust_files
 
 
 class PasswordTunnelError(Exception):
@@ -13,14 +14,13 @@ class PasswordTunnelError(Exception):
 
 class _UnknownHostKey(paramiko.RejectPolicy):
     def missing_host_key(self, client, hostname, key):
-        raise PasswordTunnelError("SSH 主机指纹未受信任，请先在终端核对并建立信任。")
+        raise PasswordTunnelError("SSH 主机指纹未受信任，请在云 GPU 设置中重新验证并核对指纹。")
 
 
 def authenticate(host: str, port: int, user: str, password: str) -> paramiko.SSHClient:
     client = paramiko.SSHClient()
     try:
-        for name in ("known_hosts", "known_hosts2"):
-            path = Path.home() / ".ssh" / name
+        for path in trust_files(host, port):
             if path.is_file():
                 client.load_system_host_keys(str(path))
         client.set_missing_host_key_policy(_UnknownHostKey())

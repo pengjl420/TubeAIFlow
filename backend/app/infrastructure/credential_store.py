@@ -1,5 +1,6 @@
 import ctypes
 import os
+import sys
 from ctypes import wintypes
 from pathlib import Path
 
@@ -19,7 +20,27 @@ def _blob(data: bytes) -> tuple[_DataBlob, ctypes.Array]:
     )
 
 
+def _keychain(action: str, credential_id: str, value: str = "") -> str:
+    try:
+        from keyring.backends.macOS import Keyring
+
+        backend = Keyring()
+        args = ("TubeAiFolw", _normalize_id(credential_id))
+        if action == "store":
+            backend.set_password(*args, value)
+            return args[1]
+        if action == "delete":
+            if backend.get_password(*args) is not None:
+                backend.delete_password(*args)
+            return ""
+        return backend.get_password(*args) or ""
+    except Exception:
+        raise RuntimeError("无法访问 macOS 钥匙串，请解锁登录钥匙串并允许访问。") from None
+
+
 def store_secret(credential_id: str, value: str) -> str:
+    if sys.platform == "darwin":
+        return _keychain("store", credential_id, value)
     if os.name != "nt":
         raise RuntimeError("Secure credential storage currently requires Windows DPAPI")
     normalized_id = _normalize_id(credential_id)
@@ -36,6 +57,11 @@ def store_secret(credential_id: str, value: str) -> str:
 
 
 def load_secret(credential_id: str) -> str:
+    if sys.platform == "darwin":
+        try:
+            return _keychain("load", credential_id)
+        except RuntimeError:
+            return ""
     path = _CREDENTIAL_DIR / f"{_normalize_id(credential_id)}.dpapi"
     if not path.is_file():
         return ""
@@ -48,6 +74,9 @@ def load_secret(credential_id: str) -> str:
 
 
 def delete_secret(credential_id: str) -> None:
+    if sys.platform == "darwin":
+        _keychain("delete", credential_id)
+        return
     path = _CREDENTIAL_DIR / f"{_normalize_id(credential_id)}.dpapi"
     path.unlink(missing_ok=True)
 

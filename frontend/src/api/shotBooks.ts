@@ -260,6 +260,19 @@ export const createShotVideoJob = async (book: string, shot: string, input: { re
   unwrap<ShotImageJob>(await apiClient.post(`${imageJobs(book, shot, false)}/video`, input))
 export const shotVideoUrl = (book: string, shot: string, id: string, filename: string) =>
   `${API_BASE_URL}${imageJobs(book, shot, false)}/${encodeURIComponent(id)}/videos/${encodeURIComponent(filename)}`
+type HostCheck = { trusted: true } | {
+  trusted: false
+  algorithm: string
+  fingerprint: string
+  previous: string[]
+  approval: string
+}
+
+export const checkHostKey = async (host: string, port: number, confirmation = '') =>
+  unwrap<HostCheck>(await apiClient.post('/shot-image-connections/host-key', {
+    host, port, confirmation,
+  }))
+
 export const checkShotImageConnection = async (connection: ShotImageConnection, token: string, password: string) =>
   unwrap<{ devices: string[] }>(await apiClient.post('/shot-image-connections/check', {
     ...connection, token: token || undefined, ssh_password: password || undefined,

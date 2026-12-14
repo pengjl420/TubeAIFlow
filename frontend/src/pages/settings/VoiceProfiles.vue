@@ -27,6 +27,7 @@ import {
   type VoiceTtsEngine,
 } from '../../api/voices'
 import AudioPlayer from '../../components/common/AudioPlayer.vue'
+import ListEmpty from '../../components/common/ListEmpty.vue'
 import ListPagination from '../../components/common/ListPagination.vue'
 import SearchField from '../../components/common/SearchField.vue'
 import { confirmAction, feedbackState, showToast, usePageFeedback } from '../../services/feedback'
@@ -462,8 +463,8 @@ onBeforeUnmount(() => {
 
 <template>
   <section class="voice-center taf-list-view">
-    <h1 class="taf-visually-hidden">音色中心</h1>
     <header class="taf-view-heading taf-compact-heading">
+      <h1>音色中心</h1>
       <div v-if="voices.length" class="voice-quick-filters" role="group" aria-label="快捷筛选">
         <button v-for="filter in quickFilters" :key="filter.id" type="button" :aria-pressed="quickFilter === filter.id" @click="selectQuickFilter(filter.id)">
           {{ filter.label }} <span>{{ filter.count }}</span>
@@ -490,12 +491,19 @@ onBeforeUnmount(() => {
       <div v-if="loadError" class="taf-state">
         <p role="alert">{{ loadError }}</p><button type="button" :disabled="loading" @click="load">重新加载</button>
       </div>
-      <div v-if="loading || voices.length || !loadError" class="voice-table-card">
+      <ListEmpty v-if="!loading && !voices.length && !loadError" :icon="Mic2" title="尚未创建音色"
+        action="新建第一个音色" @action="openCreate">
+        选择语言和配音引擎，添加参考音频。保存后即可在配音计划中使用。
+      </ListEmpty>
+      <div v-if="loading || voices.length" class="voice-table-card">
         <div v-if="pagedVoices.length" class="voice-table-head">
           <span>音色 / 原始文件</span><span>引擎 / 语言</span><span>参考文本</span><span>配音计划</span><span>试听</span><span>最近更新</span><span>操作</span>
         </div>
         <div v-if="loading && !voices.length" class="voice-table-empty" role="status"><RefreshCw class="spin" :size="22" /> 正在加载音色…</div>
-        <div v-else-if="!pagedVoices.length" class="voice-table-empty"><Mic2 :size="25" /><strong>{{ voices.length ? '没有匹配的音色' : '尚未创建音色' }}</strong><button v-if="voices.length" type="button" @click="resetFilters">清除筛选</button><button v-else type="button" @click="openCreate">新建第一个音色</button></div>
+        <div v-else-if="!pagedVoices.length" class="voice-table-empty">
+          <Mic2 :size="25" /><strong>没有匹配的音色</strong>
+          <button type="button" @click="resetFilters">清除筛选</button>
+        </div>
         <article v-for="(voice, index) in pagedVoices" v-else :key="voice.id" class="voice-table-row" :class="{ 'is-playing': voice.id === activePreviewId && listPlaying }">
           <button class="voice-name" type="button" :aria-label="`编辑音色 ${voice.name}`" @click="editVoice(voice, $event)">
             <i :class="`avatar-${index % 5}`"><Mic2 :size="16" /></i>
@@ -533,7 +541,7 @@ onBeforeUnmount(() => {
       <AudioPlayer ref="listPlayer" :key="audioUrl(activePreview)" v-model:muted="listMuted" :src="audioUrl(activePreview)" volume-control @playing-change="listPlaying = $event" @playback-error="reportPlaybackError" />
       <button class="icon-button preview-close" type="button" aria-label="关闭试听" @click="dismissPreview"><X :size="17" /></button>
     </div>
-    <ListPagination v-model:page="page" v-model:page-size="pageSize" :pages="totalPages" :total="filteredVoices.length" />
+    <ListPagination v-if="filteredVoices.length" v-model:page="page" v-model:page-size="pageSize" :pages="totalPages" :total="filteredVoices.length" />
   </section>
   <Teleport to="body">
     <Transition name="drawer">

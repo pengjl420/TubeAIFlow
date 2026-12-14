@@ -1,6 +1,9 @@
 import hashlib
 import json
 import re
+import paramiko
+from contextlib import suppress
+from app.integrations import ssh_trust
 from typing import Literal
 from uuid import uuid4
 
@@ -112,6 +115,21 @@ def generation_connection(session: Session, port: int | None) -> ShotImageConnec
     return connection
 
 
+class HostCheck(BaseModel):
+    host: str = Field(max_length=253, pattern=r"^[a-zA-Z0-9][a-zA-Z0-9.-]*$")
+    port: int = Field(ge=1, le=65535)
+    confirmation: str = Field(default="", max_length=64)
+
+
+@router.post(CONNECTIONS + "/host-key")
+def check_host_key(payload: HostCheck):
+    try:
+        result = ssh_trust.inspect_host(payload.host, payload.port, payload.confirmation)
+    except (OSError, EOFError, ValueError, paramiko.SSHException) as exc:
+        raise HTTPException(422, "无法核对 SSH 主机指纹，请检查地址、端口和本机文件权限。") from exc
+    return {"success": True, "data": result}
+
+
 @router.post(CONNECTIONS + "/check")
 def check_connection(payload: TunnelSettings, session: Session = Depends(get_session)):
     row = session.get(ShotImageConnection, payload.port)
@@ -200,9 +218,10 @@ def _save_credentials(session: Session, row: ShotImageConnection | None, payload
         session.commit()
     except Exception as exc:
         for credential_id in created:
-            credential_store.delete_secret(credential_id)
+            with suppress(RuntimeError, OSError):
+                credential_store.delete_secret(credential_id)
         if isinstance(exc, (RuntimeError, OSError)):
-            raise HTTPException(503, "无法通过 Windows DPAPI 保存连接凭证。") from exc
+            raise HTTPException(503, "连接验证成功，但凭证保存失败。请检查 macOS 登录钥匙串权限或 Windows DPAPI。") from exc
         raise
     for credential_id in filter(None, replaced):
         credential_store.delete_secret(credential_id)

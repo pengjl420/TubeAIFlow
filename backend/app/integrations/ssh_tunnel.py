@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from threading import Event, Lock, Thread
 
 from app.integrations import ssh_password
+from app.integrations.ssh_trust import pin_path
 
 
 class TunnelError(Exception):
@@ -71,6 +72,11 @@ class TunnelManager:
                 "-o", "ConnectTimeout=8", "-o", "ServerAliveInterval=20", "-o", "ServerAliveCountMax=3",
                 "-L", f"127.0.0.1:{local_port}:127.0.0.1:{target.remote_port}", target.host,
             ]
+            pin = pin_path(target.host, target.port)
+            if pin.is_file():
+                filename = pin.as_posix().replace("%", "%%")
+                command[1:1] = ["-o", f'UserKnownHostsFile="{filename}"', "-o", "GlobalKnownHostsFile=none",
+                                "-o", "UpdateHostKeys=no"]
             try:
                 process = subprocess.Popen(
                     command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
@@ -103,7 +109,7 @@ class TunnelManager:
             if "ready" not in reason or process.poll() is not None:
                 self._stop_process(process)
                 messages = {
-                    "host_key": "SSH 主机指纹缺失或已变化，请先通过可信渠道核对并在终端建立信任。",
+                    "host_key": "SSH 主机指纹缺失或已变化，请在云 GPU 设置中重新验证并核对指纹。",
                     "auth": "SSH 密钥认证失败，请检查默认密钥或在 SSH 认证方式中选择登录密码。",
                     "port": "本地 SSH 转发端口已占用，请更换端口或选择手动转发。",
                 }

@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { AudioLines as EmptyIcon } from 'lucide-vue-next'
+import ListEmpty from '../components/common/ListEmpty.vue'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { onBeforeRouteLeave, useRoute } from 'vue-router'
 import { AudioLines, CheckCircle2, ChevronLeft, ChevronRight, Clock3, Copy, Download, FileText, Loader2, MoreVertical, Pause, Pencil, Play, Plus, RefreshCw, RotateCcw, Trash2, X, XCircle } from 'lucide-vue-next'
@@ -822,8 +824,8 @@ onBeforeUnmount(() => {
 
 <template>
   <section class="voice-page taf-list-view">
-    <h1 class="taf-visually-hidden">配音生成</h1>
     <header class="taf-view-heading taf-compact-heading taf-list-heading">
+      <h1>配音生成</h1>
       <ListStatusTabs :pending="!lastUpdatedAt && !tasks.length" v-model="statusFilter" :labels="statusLabels" :counts="statusCounts" label="配音任务状态" panel-id="voice-results" />
       <div class="taf-toolbar taf-list-toolbar">
         <SearchField v-model="taskSearch" label="搜索配音任务" placeholder="搜索标题、文件、音色、逐字稿或任务 ID" />
@@ -850,8 +852,11 @@ onBeforeUnmount(() => {
         </button>
       </div>
       <ListSkeleton v-if="!tasks.length && loading && !taskError" label="正在加载生成记录…" />
-      <div v-else-if="!tasks.length && !taskError" class="empty" role="status">提交配音后，可在这里查看进度和下载结果。</div>
-      <div v-else-if="tasks.length && !pagedTasks.length" class="empty" role="status">没有符合筛选条件的配音任务。</div>
+      <ListEmpty v-else-if="!tasks.length && !taskError" :icon="EmptyIcon" title="还没有配音任务"
+        action="创建第一个计划" @action="openPlanDrawer('new')">
+        选择音色并粘贴逐字稿，生成后可在这里试听配音、下载音频和字幕。
+      </ListEmpty>
+      <div v-else-if="tasks.length && !pagedTasks.length" class="empty" role="status">没有符合筛选条件的配音任务。<button type="button" @click="clearFilters">清除全部筛选</button></div>
       <div v-else class="task-list" :inert="!lastUpdatedAt">
         <article v-for="task in pagedTasks" :key="task.id" class="task-card" :class="{ selected: taskDrawerId === task.id }">
           <header class="task-heading">
@@ -951,7 +956,7 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
-    <ListPagination v-if="lastUpdatedAt || tasks.length" v-model:page="taskPage" v-model:page-size="pageSize" :pages="totalPages" :total="filteredTasks.length" />
+    <ListPagination v-if="filteredTasks.length" v-model:page="taskPage" v-model:page-size="pageSize" :pages="totalPages" :total="filteredTasks.length" />
 
     <dialog ref="planDrawer" class="voice-plan-drawer taf-drawer" aria-labelledby="voice-plan-drawer-title"
       @cancel.prevent="closePlanDrawer" @click.self="isDrawerBackdropClick($event) && closePlanDrawer()">

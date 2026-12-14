@@ -7,6 +7,9 @@ import { formatDuration } from '../../utils/time'
 import { batchStatus } from '../../workflows/useShotMediaBatches'
 import ReleaseDateDialog from './ReleaseDateDialog.vue'
 
+import ListEmpty from './ListEmpty.vue'
+
+defineEmits<{ importBook: []; resetFilters: [] }>()
 defineProps<{
   preview?: boolean
   books: ShotBook[]; hasBooks: boolean; loading: boolean; hasError: boolean; refreshFailed: boolean; releaseCalendar: Date
@@ -16,11 +19,10 @@ const releaseDateDialog = ref<InstanceType<typeof ReleaseDateDialog>>()
 </script>
 
 <template>
-  <section v-if="!loading && !hasError && !hasBooks" class="panel empty-library">
-    <FileSpreadsheet :size="32" />
-    <h2>还没有分镜文档</h2>
-    <p>导入 Excel 工作簿后，即可逐镜编辑提示词和生成素材。</p>
-  </section>
+  <ListEmpty v-if="!loading && !hasError && !hasBooks" :icon="FileSpreadsheet"
+    title="还没有分镜文档" action="选择 Excel 工作簿" @action="$emit('importBook')">
+    导入 Excel 工作簿后，即可逐镜编辑提示词和生成素材。
+  </ListEmpty>
 
   <section v-if="hasBooks" :inert="preview" class="panel book-library" aria-labelledby="book-library-title">
     <div v-if="books.length" class="book-columns" aria-hidden="true">
@@ -60,7 +62,7 @@ const releaseDateDialog = ref<InstanceType<typeof ReleaseDateDialog>>()
           <span class="book-action" aria-hidden="true"><span>打开工作区</span><ChevronRight :size="16" /></span>
       </li>
     </ul>
-    <p v-else class="empty" role="status">没有匹配的分镜文档。</p>
+    <p v-else class="empty" role="status">没有匹配的分镜文档。<button type="button" @click="$emit('resetFilters')">清除全部筛选</button></p>
   </section>
   <ReleaseDateDialog ref="releaseDateDialog" :save="saveReleaseDate" />
 </template>
@@ -109,7 +111,4 @@ small { color: var(--ink-soft); }
   .book-row { padding-inline: 10px; }
   .book-action span { display: none; }
 }
-.empty-library { display: grid; justify-items: center; text-align: center; padding: 40px 14px; gap: 12px; }
-.empty-library > svg { color: var(--primary); }
-.empty-library p { margin: 0; color: var(--ink-soft); }
 </style>

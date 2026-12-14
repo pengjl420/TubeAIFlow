@@ -5,14 +5,14 @@ TubeAiFolw 在本机运行 FastAPI，由 SSH 将本地回环端口转发到云 G
 ## 连接与生成
 
 1. 启动云实例和 ComfyUI。确认实例上的 ComfyUI 能通过 `127.0.0.1:8188` 或实际服务端口访问。
-2. 在「系统设置 → 云 GPU 平台 → ComfyUI 生成配置」展开「SSH 隧道连接」并选择「应用内 SSH」。首次使用前请在终端核对主机指纹并建立信任。填写平台提供的 SSH 主机、用户名、端口，以及远端 ComfyUI 端口和空闲的本地端口。在「SSH 认证方式」选择「SSH 登录密码」或「密钥或 ssh-agent」。
+2. 在「系统设置 → 云 GPU 平台 → ComfyUI 生成配置」展开「SSH 隧道连接」并选择「应用内 SSH」。首次验证时请通过云平台控制台独立核对 SHA256 指纹，再确认信任。应用会读取已有的 known_hosts，单独将确认的公钥保存到 ~/.tubeaifolw/ssh/。指纹变化时请先确认实例是否重建，核对完整新指纹后输入末 8 位确认替换。无法核实时取消。填写平台提供的 SSH 主机、用户名、端口，以及远端 ComfyUI 端口和空闲的本地端口。在「SSH 认证方式」选择「SSH 登录密码」或「密钥或 ssh-agent」。
 3. 也可以选择「已有本地 SSH 隧道」。在 PowerShell 启动转发，替换 `<SSH端口>`、`<用户>` 和 `<SSH主机>`，并保持终端开启。
 
    ```powershell
    ssh -N -T -o ExitOnForwardFailure=yes -L 127.0.0.1:8189:127.0.0.1:8188 -p <SSH端口> <用户>@<SSH主机>
    ```
 
-4. 输入独立的 ComfyUI Bearer Token，点击「检查连接并保存凭证」。连接检查成功后，Windows 通过 DPAPI 分别保存 SSH 密码和 Token，之后可留空复用。每个转发端口关联一份 SSH 配置，连接另一台实例时请使用不同的本地端口。
+4. 输入独立的 ComfyUI Bearer Token，点击「验证并保存」。连接检查成功后，Windows 通过 DPAPI、macOS 通过登录钥匙串分别保存 SSH 密码和 Token，之后可留空复用。每个转发端口关联一份 SSH 配置，连接另一台实例时请使用不同的本地端口。
 5. 在「ComfyUI 生成配置」展开「图片生成工作流」，从所选 ComfyUI 连接的列表中选择 Z-Image-Turbo FP8 或其他出图工作流。请先把从 ComfyUI 导出的 API 格式 JSON 放入云端用户的 `workflows` 目录。核对 `SaveImage`、正向提示词和可选的负向提示词节点后点击「使用此工作流」。应用使用已保存的全片风格与当前镜头提示词，模型和输出尺寸由工作流决定。也可在「高级配置」上传 API JSON 并保存为该连接的图片工作流。
 6. 展开「图生视频工作流」。TubeAiFolw 通过 ComfyUI 的 User Data API 读取云端用户 `workflows` 目录，包含子目录。选择该目录中已存放的 API 格式 JSON，核对候选节点并点击「使用此工作流」。能唯一识别的源图、提示词和输出节点自动选中。普通画布 JSON 需要从 ComfyUI 另行导出 API 格式，将导出的文件放入云端用户的 `workflows` 目录后刷新列表，也可在「高级配置」直接导入。自定义输出节点可在高级配置手工填写。工作流须输出一个有有效时长的方形像素横屏 MP4，由本地 ffprobe 校验并记录实际分辨率。支持 2560 × 1408（20:11）、2560 × 1440（16:9）等横屏尺寸，归档保留原始视频。可使用 ComfyUI 的 [SaveVideo](https://github.com/Comfy-Org/ComfyUI/blob/master/comfy_extras/nodes_video.py) 或 VHS 的 [Video Combine](https://github.com/Kosinkadink/ComfyUI-VideoHelperSuite/blob/main/videohelpersuite/nodes.py)。
 

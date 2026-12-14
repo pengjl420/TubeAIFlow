@@ -6,7 +6,7 @@ import { Cloud, CircleGauge, Database, Download, Mic2 } from 'lucide-vue-next'
 const route = useRoute()
 const navigation = [
   { path: 'general', label: '基础与存储', icon: Database, description: '配置本地服务、工作目录和工具路径' },
-  { path: 'cloud-gpu', label: '云 GPU 平台', icon: Cloud, description: '管理优云智算平台连接、GPU 实例与 ComfyUI 生成配置。' },
+  { path: 'cloud-gpu', label: '云 GPU 平台', icon: Cloud, description: '管理云端 ComfyUI 连接与图片、视频生成工作流。' },
   { path: 'tts', label: '配音引擎', icon: Mic2, description: '配置本地配音引擎的运行环境，查看模型路径' },
   { path: 'download-tools', label: '下载工具', icon: Download, description: '配置 YouTube 下载所用的 yt-dlp 和 Deno' },
   { path: 'diagnostics', label: '系统诊断', icon: CircleGauge, description: '检查本地运行环境' },

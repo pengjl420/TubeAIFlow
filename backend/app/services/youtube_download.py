@@ -2,7 +2,7 @@ import json
 import logging
 import os
 import re
-import shutil
+from app.infrastructure.platform_support import find_tool
 import subprocess
 import threading
 from pathlib import Path
@@ -56,11 +56,11 @@ def tool_path(value: str, name: str) -> str:
     expected = f"{name}.exe" if os.name == "nt" else name
     if not value:
         installed = DEFAULT_WORKSPACE_DIR / "tools" / "youtube" / expected
-        if installed.is_file():
+        if installed.is_file() and (os.name != "posix" or os.access(installed, os.X_OK)):
             return str(installed.resolve())
-        found = shutil.which(expected)
+        found = find_tool(expected)
         return str(Path(found).resolve()) if found else ""
-    path = Path(value)
+    path = Path(value).expanduser()
     if not path.is_absolute() or path.name.lower() != expected or str(path).startswith(("\\\\", "//")):
         raise ValueError(f"请选择本地 {expected} 的完整路径")
     return str(path)
@@ -71,7 +71,7 @@ def _tools() -> tuple[str, str, str]:
     paths = []
     for value, name in ((settings.yt_dlp_path, "yt-dlp"), (settings.youtube_deno_path, "deno")):
         path = tool_path(value, name)
-        if not path or not Path(path).is_file():
+        if not path or not Path(path).is_file() or (os.name == "posix" and not os.access(path, os.X_OK)):
             raise ValueError(f"未找到 {name}，请安装并配置工具路径")
         paths.append(path)
     try:
@@ -358,7 +358,7 @@ def _run_download(task: YouTubeDownloadTask, staging: Path) -> str:
     command = _command(task)
     process_runner.check_cancelled(PROCESS_KEY)
     with subprocess.Popen(
-        command, cwd=staging, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        command, start_new_session=os.name == "posix", cwd=staging, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         text=True, encoding="utf-8", errors="replace", creationflags=WINDOW_FLAGS, shell=False,
     ) as child:
         process_runner.register_process(PROCESS_KEY, child)

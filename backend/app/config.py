@@ -1,4 +1,6 @@
 import json
+import os
+
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -8,6 +10,8 @@ from typing import Literal
 
 from pydantic import BaseModel, Field, ValidationError, field_validator, model_validator
 from sqlalchemy.exc import OperationalError
+
+from app.infrastructure.platform_support import MAC, foreign_path
 
 
 BASE_DIR = Path(__file__).resolve().parents[1]
@@ -273,6 +277,17 @@ class Settings(BaseModel):
 
 
 def _normalize_paths(settings: Settings) -> Settings:
+    if MAC:
+        if foreign_path(settings.workspace_dir):
+            settings.workspace_dir = DEFAULT_WORKSPACE_DIR
+        for tool in ("ffmpeg", "ffprobe"):
+            if foreign_path(getattr(settings, f"{tool}_path")):
+                setattr(settings, f"{tool}_path", tool)
+        if settings.premiere_pro_path and foreign_path(settings.premiere_pro_path):
+            settings.premiere_pro_path = None
+        for field in ("yt_dlp_path", "youtube_deno_path"):
+            if foreign_path(getattr(settings, field)):
+                setattr(settings, field, "")
     workspace = settings.workspace_dir.expanduser()
     settings.workspace_dir = (
         (BASE_DIR / workspace).resolve() if not workspace.is_absolute() else workspace.resolve()
@@ -280,6 +295,14 @@ def _normalize_paths(settings: Settings) -> Settings:
     for engine, (directory, entrypoint, legacy_root, legacy_python) in TTS_RUNTIME_LAYOUT.items():
         root_field = f"{engine}_root"
         python_field = f"{engine}_python"
+        if MAC and (getattr(settings, root_field), getattr(settings, python_field)) == (legacy_root, legacy_python):
+            setattr(settings, root_field, None)
+            setattr(settings, python_field, None)
+        if MAC:
+            for field in (root_field, python_field):
+                value = getattr(settings, field)
+                if value and foreign_path(value):
+                    setattr(settings, field, None)
         configured = (getattr(settings, root_field), getattr(settings, python_field))
         # Adopt the bundled pair once both files are present and preserve explicit custom installs.
         if configured not in ((None, None), (legacy_root, legacy_python)):
@@ -287,27 +310,37 @@ def _normalize_paths(settings: Settings) -> Settings:
         runtime = PROJECT_RUNTIMES_DIR / directory
         root = runtime / "engine"
         python = runtime / "python" / "python.exe"
-        if (root / entrypoint).is_file() and python.is_file():
+        if MAC:
+            python = runtime / "macos" / "bin" / "python"
+        if (root / entrypoint).is_file() and python.is_file() and (not MAC or os.access(python, os.X_OK)):
             setattr(settings, root_field, root)
             setattr(settings, python_field, python)
     for field_name in (
         "qwen_tts_root",
-        "qwen_tts_python",
         "qwen_tts_model_dir",
         "cosyvoice_root",
-        "cosyvoice_python",
         "cosyvoice_model_dir",
         "index_tts_root",
-        "index_tts_python",
         "index_tts_model_dir",
         "moss_tts_root",
-        "moss_tts_python",
         "moss_tts_model_dir",
         "moss_tts_codec_dir",
     ):
         value = getattr(settings, field_name)
         if value is not None:
             setattr(settings, field_name, value.expanduser().resolve())
+    for field_name in (
+        "qwen_tts_python",
+        "cosyvoice_python",
+        "index_tts_python",
+        "moss_tts_python",
+    ):
+        value = getattr(settings, field_name)
+        if value is not None:
+            # Keep POSIX venv python symlinks intact so Python locates pyvenv.cfg.
+            expanded = value.expanduser()
+            normalized = Path(os.path.abspath(expanded)) if os.name == "posix" else expanded.resolve()
+            setattr(settings, field_name, normalized)
     return settings
 
 

@@ -15,7 +15,7 @@ def _gb(value: int) -> int:
 
 
 def test_hardware_status_recommends_detected_gpu_encoder(tmp_path) -> None:
-    settings = SimpleNamespace(workspace_dir=tmp_path, ffmpeg_path="ffmpeg")
+    settings = SimpleNamespace(workspace_dir=tmp_path, ffmpeg_path="ffmpeg", ffprobe_path="ffprobe")
     gpu = {
         "index": 0,
         "name": "NVIDIA RTX Test",
@@ -35,6 +35,7 @@ def test_hardware_status_recommends_detected_gpu_encoder(tmp_path) -> None:
             "disk_usage",
             return_value=DiskUsage(_gb(200), _gb(100), _gb(100)),
         ),
+        patch.object(hardware_service.sys, "platform", "win32"),
         patch.object(hardware_service, "_nvidia_status", return_value=([gpu], "13.0")),
         patch.object(hardware_service, "_hardware_encoders", return_value=["h264_nvenc"]),
         patch.object(hardware_service, "_resolve_executable", return_value="ffmpeg.exe"),

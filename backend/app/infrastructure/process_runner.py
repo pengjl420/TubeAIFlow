@@ -1,3 +1,5 @@
+import os
+import signal
 import subprocess
 import sys
 import threading
@@ -190,6 +192,14 @@ def _terminate_process_tree(process: subprocess.Popen) -> None:
     """
     if process.poll() is not None:
         return
+    if os.name == "posix":
+        try:
+            # Only signal a group owned by this child, never the launcher's group.
+            if os.getpgid(process.pid) == process.pid:
+                os.killpg(process.pid, signal.SIGKILL)
+                return
+        except OSError:
+            pass
     if sys.platform == "win32":
         try:
             result = subprocess.run(

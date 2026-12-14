@@ -11,6 +11,7 @@ from pathlib import Path
 
 from sqlmodel import Session, select
 
+from app.infrastructure.platform_support import canonical_system_prefix
 from app.config import get_settings
 from app.database import engine
 from app.infrastructure import process_runner
@@ -64,8 +65,8 @@ def get_status(now: datetime | None = None) -> dict:
 
 def checked_path(path: Path, root: Path) -> Path:
     """Reject traversal, symlinks and Windows junctions before any deletion."""
-    root = root.absolute()
-    path = path.absolute()
+    root = canonical_system_prefix(root.absolute())
+    path = canonical_system_prefix(path.absolute())
     if path == root or not path.is_relative_to(root):
         raise ValueError("Cleanup path is outside its managed directory")
     for part in (path, *path.parents):

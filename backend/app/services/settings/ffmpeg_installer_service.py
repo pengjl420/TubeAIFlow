@@ -209,6 +209,10 @@ def _read_version(executable: Path | None) -> str | None:
 
 
 def _find_executable(configured: str) -> Path | None:
+    from app.infrastructure.platform_support import MAC, find_tool
+    if MAC:
+        found = find_tool(configured)
+        return Path(found) if found else None
     candidate = Path(configured).expanduser()
     if candidate.is_file():
         return candidate.resolve()

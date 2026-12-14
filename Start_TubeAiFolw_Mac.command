@@ -7,7 +7,7 @@ for candidate in python3.12 python3.13 python3; do
         "$candidate" scripts/launch_mac.py "$@"
         result=$?
         if [ "$result" -ne 0 ]; then
-            printf '\n启动失败，请查看上方提示。按回车关闭窗口。'
+            printf '\n操作失败，请查看上方提示。按回车关闭窗口。'
             read -r _
         fi
         exit "$result"

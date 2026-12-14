@@ -22,6 +22,7 @@ class FfmpegInstallerTests(unittest.TestCase):
             settings = SimpleNamespace(workspace_dir=workspace)
 
             with (
+                patch("app.infrastructure.platform_support.MAC", False),
                 patch.object(ffmpeg, "get_settings", return_value=settings),
                 patch.object(ffmpeg.shutil, "which", return_value=None),
             ):

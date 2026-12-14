@@ -1,4 +1,4 @@
-import os
+from app.infrastructure.platform_support import reveal_file
 from pathlib import Path
 from typing import Annotated, Literal
 from urllib.parse import urlsplit
@@ -180,9 +180,10 @@ def open_folder(task_id: str, session: Session = Depends(get_session)) -> dict:
         path = downloads.output_file(task)
         if task.status != "completed" or not path.is_file():
             raise _error(404, "YOUTUBE_OUTPUT_MISSING", "下载文件已移动或不存在")
-        if os.name != "nt":
+        try:
+            reveal_file(path)
+        except NotImplementedError:
             raise _error(400, "YOUTUBE_OPEN_UNSUPPORTED", "请按页面显示的路径打开下载目录")
-        os.startfile(str(path.parent))
     except (ValueError, OSError) as exc:
         raise _error(400, "YOUTUBE_OPEN_FAILED", "无法打开下载目录") from exc
     return {"success": True, "data": True}

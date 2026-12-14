@@ -1,4 +1,6 @@
 import os
+import sys
+import time
 import shutil
 import subprocess
 from dataclasses import dataclass
@@ -23,8 +25,15 @@ class Target:
 class TunnelManager:
     def __init__(self) -> None:
         self._lock = Lock()
+        self._port_locks: dict[int, Lock] = {}
+        self._clock_offsets: dict[int, float] = {}
+        self._generation = 0
         self._processes: dict[int, tuple[Target, subprocess.Popen]] = {}
         self._password_tunnels: dict[int, tuple[Target, ssh_password.PasswordTunnel]] = {}
+
+    def _port_lock(self, local_port: int) -> Lock:
+        with self._lock:
+            return self._port_locks.setdefault(local_port, Lock())
 
     def container_memory(self, port: int) -> tuple[int, int] | None:
         with self._lock:
@@ -40,13 +49,27 @@ class TunnelManager:
 
     def ensure(self, local_port: int, target: Target, *, password: str | None = None,
                verify_password: bool = False) -> bool:
-        with self._lock:
-            password_tunnel = self._password_tunnels.get(local_port)
-            if password_tunnel and not password_tunnel[1].is_active():
+        with self._port_lock(local_port):
+            with self._lock:
+                generation = self._generation
+                password_tunnel = self._password_tunnels.get(local_port)
+                # A Mac may wake with a half-open TCP connection. Paramiko can still
+                # report it as active. Check once per tunnel after a clock gap.
+                check_transport = False
+                if sys.platform == "darwin":
+                    offset = time.time() - time.monotonic()
+                    previous = self._clock_offsets.get(local_port, offset)
+                    self._clock_offsets[local_port] = offset
+                    check_transport = abs(offset - previous) > 10
+            if password_tunnel and (not password_tunnel[1].is_active() or
+                                    (check_transport and not password_tunnel[1].responsive())):
+                with self._lock:
+                    if self._password_tunnels.get(local_port) is password_tunnel:
+                        del self._password_tunnels[local_port]
                 password_tunnel[1].close()
-                del self._password_tunnels[local_port]
                 password_tunnel = None
-            running = self._processes.get(local_port)
+            with self._lock:
+                running = self._processes.get(local_port)
             active = password_tunnel or (running if running and running[1].poll() is None else None)
             if active:
                 if active[0] != target:
@@ -61,7 +84,15 @@ class TunnelManager:
                 except ssh_password.PasswordTunnelError as exc:
                     client.close()
                     raise TunnelError(str(exc)) from exc
-                self._password_tunnels[local_port] = (target, tunnel)
+                with self._lock:
+                    if self._generation != generation:
+                        stopped = True
+                    else:
+                        stopped = False
+                        self._password_tunnels[local_port] = (target, tunnel)
+                if stopped:
+                    tunnel.close()
+                    raise TunnelError("SSH 隧道管理器已停止。")
                 return True
             executable = shutil.which("ssh")
             if not executable:
@@ -115,7 +146,15 @@ class TunnelManager:
                 }
                 raise TunnelError(next((messages[key] for key in reason if key in messages),
                                        "SSH 连接失败，请检查云实例地址、SSH 端口和密钥。"))
-            self._processes[local_port] = (target, process)
+            with self._lock:
+                if self._generation != generation:
+                    stopped = True
+                else:
+                    stopped = False
+                    self._processes[local_port] = (target, process)
+            if stopped:
+                self._stop_process(process)
+                raise TunnelError("SSH 隧道管理器已停止。")
             return True
 
     @staticmethod
@@ -126,15 +165,25 @@ class TunnelManager:
             raise TunnelError(str(exc)) from exc
 
     def release(self, local_port: int, target: Target) -> None:
-        with self._lock:
-            password_tunnel = self._password_tunnels.get(local_port)
-            if password_tunnel and password_tunnel[0] == target:
-                password_tunnel[1].close()
-                del self._password_tunnels[local_port]
-            running = self._processes.get(local_port)
-            if running and running[0] == target:
-                self._stop_process(running[1])
-                del self._processes[local_port]
+        with self._port_lock(local_port):
+            tunnel_to_close = None
+            process_to_stop = None
+            with self._lock:
+                generation = self._generation
+                password_tunnel = self._password_tunnels.get(local_port)
+                if password_tunnel and password_tunnel[0] == target:
+                    tunnel_to_close = password_tunnel[1]
+                    del self._password_tunnels[local_port]
+                    self._clock_offsets.pop(local_port, None)
+                running = self._processes.get(local_port)
+                if running and running[0] == target:
+                    process_to_stop = running[1]
+                    del self._processes[local_port]
+                    self._clock_offsets.pop(local_port, None)
+            if tunnel_to_close is not None:
+                tunnel_to_close.close()
+            if process_to_stop is not None:
+                self._stop_process(process_to_stop)
 
     @staticmethod
     def _stop_process(process: subprocess.Popen) -> None:
@@ -148,12 +197,16 @@ class TunnelManager:
 
     def stop(self) -> None:
         with self._lock:
-            for _, tunnel in self._password_tunnels.values():
-                tunnel.close()
+            self._generation += 1
+            tunnels_to_close = [tunnel for _, tunnel in self._password_tunnels.values()]
             self._password_tunnels.clear()
-            for _, process in self._processes.values():
-                self._stop_process(process)
+            self._clock_offsets.clear()
+            processes_to_stop = [process for _, process in self._processes.values()]
             self._processes.clear()
+        for tunnel in tunnels_to_close:
+            tunnel.close()
+        for process in processes_to_stop:
+            self._stop_process(process)
 
 
 tunnels = TunnelManager()

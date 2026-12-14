@@ -684,7 +684,7 @@ def _run_controlled_process(
     if kwargs.pop("capture_output", False):
         kwargs["stdout"] = subprocess.PIPE
         kwargs["stderr"] = subprocess.PIPE
-    process = subprocess.Popen(command, **kwargs)
+    process = subprocess.Popen(command, start_new_session=os.name == "posix", **kwargs)
     task_control.register_process(task_id, process)
     try:
         stdout, stderr = process.communicate()

@@ -81,6 +81,18 @@ class PasswordTunnel:
         self.thread = Thread(target=self.server.serve_forever, name="comfyui-ssh-password", daemon=True)
         self.thread.start()
 
+    def responsive(self) -> bool:
+        from paramiko import ChannelException
+
+        try:
+            with self.transport.open_session(timeout=4):
+                return True
+        except ChannelException:
+            # A server refusing session channels has nevertheless answered.
+            return True
+        except (OSError, EOFError, paramiko.SSHException):
+            return False
+
     def is_active(self) -> bool:
         return self.transport.is_active() and self.thread.is_alive()
 

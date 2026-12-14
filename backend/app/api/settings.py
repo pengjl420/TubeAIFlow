@@ -2,6 +2,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 from sqlmodel import Session
 
+from app.infrastructure.platform_support import MAC
 from app.config import Settings
 from app.database import get_session
 from app.services.settings import system_settings_service
@@ -77,7 +78,7 @@ def get_ffmpeg_status() -> dict:
 def get_hardware_status() -> dict:
     from app.services.settings import hardware_service
 
-    return {"success": True, "data": hardware_service.hardware_status(probe_video_encoders=False)}
+    return {"success": True, "data": hardware_service.hardware_status(probe_video_encoders=MAC)}
 
 
 @router.post("/settings/ffmpeg/install")

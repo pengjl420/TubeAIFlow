@@ -170,10 +170,10 @@ const normalizedFilename = computed(() => {
   return name ? (/\.wav$/i.test(name) ? name : name + '.wav') : defaultFilename.value
 })
 const filenameError = computed(() => {
-  if (invalidFilename.test(outputFilename.value)) return '文件名中不能使用路径或 Windows 不支持的字符。'
+  if (invalidFilename.test(outputFilename.value)) return '文件名中不能使用路径或跨平台不支持的字符。'
   const stem = normalizedFilename.value.slice(0, -4)
   if (!stem.trim() || /[ .]$/.test(stem)) return '文件名不能为空或以空格、句点结尾。'
-  if (reservedFilename.test(stem)) return '请使用 Windows 非保留文件名。'
+  if (reservedFilename.test(stem)) return '此文件名为系统保留名称，请更换。'
   if (normalizedFilename.value.length > 200) return '加上 .wav 后，文件名不能超过 200 个字符。'
   return ''
 })

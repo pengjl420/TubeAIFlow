@@ -53,7 +53,7 @@ class BackendRunTests(unittest.TestCase):
         with (
             patch.object(run.os, "name", "nt"),
             patch.object(run.asyncio, "set_event_loop_policy") as set_policy,
-            patch.object(run.asyncio, "WindowsSelectorEventLoopPolicy", return_value="selector"),
+            patch.object(run.asyncio, "WindowsSelectorEventLoopPolicy", return_value="selector", create=True),
         ):
             run.configure_event_loop()
 

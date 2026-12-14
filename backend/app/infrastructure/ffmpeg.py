@@ -1,5 +1,6 @@
 import json
 import logging
+import os
 import re
 import shutil
 import subprocess
@@ -30,7 +31,7 @@ def run_ffmpeg(args: list[str], project_id: str | None = None) -> None:
                 raise RuntimeError(result.stderr.strip() or "FFmpeg command failed")
             return
         process = subprocess.Popen(
-            command,
+            command, start_new_session=os.name == "posix",
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -199,7 +200,7 @@ def _run_ffmpeg_analysis(args: list[str], project_id: str | None) -> str:
     command = [_resolve_tool(settings.ffmpeg_path), *args]
     try:
         process = subprocess.Popen(
-            command,
+            command, start_new_session=os.name == "posix",
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -309,6 +310,9 @@ def _parse_optional_int(value: str | int | None) -> int | None:
 
 
 def _resolve_tool(configured: str) -> str:
+    from app.infrastructure.platform_support import MAC, find_tool
+    if MAC:
+        return find_tool(configured) or configured
     configured_path = Path(configured)
     if _path_is_file(configured_path):
         return str(configured_path)
@@ -343,7 +347,7 @@ def ensure_ffmpeg_available() -> None:
         ("ffprobe", settings.ffprobe_path),
     ):
         resolved = _resolve_tool(configured)
-        if not _path_is_file(Path(resolved)) and shutil.which(resolved) is None:
+        if shutil.which(resolved) is None and (os.name == "posix" or not _path_is_file(Path(resolved))):
             missing.append(f"{label}: {resolved}")
     if missing:
         raise RuntimeError(

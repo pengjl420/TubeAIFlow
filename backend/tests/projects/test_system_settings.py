@@ -18,7 +18,7 @@ class SettingsModelTests(unittest.TestCase):
     def test_bundled_tts_replaces_only_complete_legacy_or_unconfigured_pairs(self) -> None:
         with TemporaryDirectory() as directory:
             runtimes = Path(directory).resolve()
-            with patch("app.config.PROJECT_RUNTIMES_DIR", runtimes):
+            with patch("app.config.PROJECT_RUNTIMES_DIR", runtimes), patch("app.config.MAC", False):
                 for engine, (name, entrypoint, legacy_root, legacy_python) in TTS_RUNTIME_LAYOUT.items():
                     with self.subTest(engine=engine):
                         root_field = f"{engine}_root"

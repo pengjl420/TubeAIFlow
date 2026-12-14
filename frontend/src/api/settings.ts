@@ -100,7 +100,7 @@ export interface HardwareStatus {
   cpu: { name: string; logical_cores: number | null }
   memory: { total_gb: number | null; load_percent?: number }
   disk: { path: string; total_gb: number; free_gb: number }
-  gpus: Array<{ index: number; name: string; vram_total_mb: number | null; vram_free_mb: number | null; driver_version: string }>
+  gpus: Array<{ index: number; name: string; vram_total_mb: number | null; vram_free_mb: number | null; driver_version: string | null }>
   cuda_version: string | null
   ffmpeg_available: boolean
   hardware_encoders: string[]

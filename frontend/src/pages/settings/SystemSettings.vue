@@ -302,7 +302,7 @@ onBeforeUnmount(() => { if (cleanupTimer) clearInterval(cleanupTimer) })
                 </label>
                 <label v-if="'device' in selectedEngine">
                   <span>运行设备</span>
-                  <input class="engine-settings-device" v-model="settings[selectedEngine.device]" placeholder="如 cuda:0" spellcheck="false" />
+                  <input class="engine-settings-device" v-model="settings[selectedEngine.device]" placeholder="如 cpu 或 cuda:0" spellcheck="false" />
                 </label>
               </div>
             </section>
@@ -337,18 +337,27 @@ onBeforeUnmount(() => { if (cleanupTimer) clearInterval(cleanupTimer) })
       </div>
 
       <div v-else class="setting-stack diagnostics-stack">
-        <article class="setting-card"><h3>音频工具</h3><p>{{ detecting ? '正在检测 FFmpeg…' : ffmpegStatus?.installed ? ffmpegStatus.version : '未检测到 FFmpeg' }}</p><p>{{ ffmpegStatus?.ffmpeg_path || settings.ffmpeg_path }}</p><button v-if="ffmpegStatus && !ffmpegStatus.installed" :disabled="saving || detecting" @click="downloadFfmpeg">自动安装 FFmpeg</button></article>
+        <article class="setting-card">
+          <h3>音视频工具</h3>
+          <p>{{ detecting ? '正在检测…' : ffmpegStatus?.installed ? ffmpegStatus.version : 'FFmpeg 或 ffprobe 未就绪' }}</p>
+          <p>FFmpeg · {{ ffmpegStatus?.ffmpeg_path || settings.ffmpeg_path }}</p>
+          <p>ffprobe · {{ ffmpegStatus?.ffprobe_path || settings.ffprobe_path }}</p>
+          <button v-if="ffmpegStatus?.platform_supported && !ffmpegStatus.installed" :disabled="saving || detecting" @click="downloadFfmpeg">自动安装 FFmpeg</button>
+          <p v-if="hardwareStatus?.os.name === 'Darwin' && !ffmpegStatus?.installed">在终端执行 <code>brew install ffmpeg</code> 后重新检测，或在路径设置中分别指定两个工具。</p>
+          <p v-if="hardwareStatus?.hardware_encoders.length">可用硬件编码器 · {{ hardwareStatus.hardware_encoders.join('、') }}</p>
+        </article>
         <div v-if="hardwareStatus" class="setting-metrics three">
           <article><div><small>本地配音环境</small><strong :class="`rating-${hardwareStatus.rating}`">{{ hardwareStatus.rating === 'recommended' ? '推荐配置' : hardwareStatus.rating === 'compatible' ? '兼容配置' : '受限配置' }}</strong><em>{{ hardwareStatus.ffmpeg_available ? 'FFmpeg 可用' : '需要安装 FFmpeg' }}</em></div></article>
-          <article><div><small>内存</small><strong>{{ hardwareStatus.memory.total_gb ?? '未知' }} GB</strong><em v-if="hardwareStatus.memory.load_percent !== undefined">当前负载 {{ hardwareStatus.memory.load_percent }}%</em></div></article>
+          <article><div><small>{{ hardwareStatus.os.name === 'Darwin' && hardwareStatus.os.version === 'arm64' ? '统一内存' : '内存' }}</small><strong>{{ hardwareStatus.memory.total_gb ?? '未知' }} GB</strong><em v-if="hardwareStatus.memory.load_percent !== undefined">当前负载 {{ hardwareStatus.memory.load_percent }}%</em></div></article>
           <article><div><small>工作盘可用空间</small><strong>{{ hardwareStatus.disk.free_gb }} GB</strong><em>{{ hardwareStatus.disk.path }}</em></div></article>
         </div>
         <article v-if="hardwareStatus" class="setting-card diagnostic-table">
           <h3>本地运行环境</h3>
           <div class="table-head"><span>组件</span><span>状态</span><span>详情</span></div>
-          <p><strong>操作系统</strong><b class="ok">可用</b><em>{{ hardwareStatus.os.name }} {{ hardwareStatus.os.release }} · {{ hardwareStatus.os.version }}</em></p>
+          <p><strong>操作系统</strong><b class="ok">可用</b><em>{{ hardwareStatus.os.name === 'Darwin' ? 'macOS' : hardwareStatus.os.name }} {{ hardwareStatus.os.release }} · {{ hardwareStatus.os.version }}</em></p>
           <p><strong>CPU</strong><b class="ok">{{ hardwareStatus.cpu.logical_cores ?? '—' }} 线程</b><em>{{ hardwareStatus.cpu.name }}</em></p>
-          <p><strong>GPU / CUDA</strong><b :class="hardwareStatus.gpus.length ? 'ok' : 'warn'">{{ hardwareStatus.gpus.length ? `${hardwareStatus.gpus.length} 张` : '未检测' }}</b><em>{{ hardwareStatus.gpus.length ? hardwareStatus.gpus.map(gpu => `${gpu.name} · ${gpu.vram_total_mb ?? '未知'} MB`).join('；') : '本地配音能力取决于所选引擎' }}{{ hardwareStatus.cuda_version ? ` · CUDA ${hardwareStatus.cuda_version}` : '' }}</em></p>
+          <p v-if="hardwareStatus.os.name === 'Darwin'"><strong>图形设备</strong><b>{{ hardwareStatus.os.version }}</b><em>{{ hardwareStatus.gpus.map(gpu => gpu.name).join('、') || '未检测到设备信息' }} · 云端计算不依赖本机 CUDA</em></p>
+          <p v-else><strong>GPU / CUDA</strong><b :class="hardwareStatus.gpus.length ? 'ok' : 'warn'">{{ hardwareStatus.gpus.length ? `${hardwareStatus.gpus.length} 张` : '未检测' }}</b><em>{{ hardwareStatus.gpus.length ? hardwareStatus.gpus.map(gpu => `${gpu.name} · ${gpu.vram_total_mb ?? '未知'} MB`).join('；') : '本地配音能力取决于所选引擎' }}{{ hardwareStatus.cuda_version ? ` · CUDA ${hardwareStatus.cuda_version}` : '' }}</em></p>
           <p><strong>FFmpeg</strong><b :class="hardwareStatus.ffmpeg_available ? 'ok' : 'bad'">{{ hardwareStatus.ffmpeg_available ? '可用' : '缺失' }}</b><em>{{ ffmpegStatus?.ffmpeg_path || settings.ffmpeg_path }}</em></p>
         </article>
       </div>

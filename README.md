@@ -43,7 +43,7 @@ TubeAiFolw 将分段配音、口播字幕、Excel 分镜和镜头生成组织为
 
 - 前端默认地址 [127.0.0.1:5173](http://127.0.0.1:5173)
 - 后端默认地址 [127.0.0.1:18080/docs](http://127.0.0.1:18080/docs)，健康检查在 `/api/health`。默认后端端口被占用时，启动器会选择可用端口。
-- macOS 可通过 [Start_TubeAiFolw_Mac.command](Start_TubeAiFolw_Mac.command) 启动基础 Web 界面。配音引擎和云端凭证支持依赖平台环境。
+- macOS 可通过 [Start_TubeAiFolw_Mac.command](Start_TubeAiFolw_Mac.command) 启动。环境检查、工具安装、云端配音、分镜生产和服务启停见 [macOS 生产指南](docs/macos-production.md)。
 
 ## 生产流程
 

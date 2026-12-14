@@ -11,6 +11,7 @@ from sqlalchemy.orm import defer
 from sqlmodel import Session, select
 
 from app.database import engine
+from app.infrastructure.platform_support import canonical_system_prefix
 from app.config import get_settings
 from app.infrastructure import process_runner as task_control
 from app.infrastructure.atomic_files import write_text_atomic
@@ -51,7 +52,7 @@ def normalize_output_filename(value: str) -> str:
     if len(filename.encode("utf-16-le")) // 2 > 200:
         raise ValueError("输出文件名不能超过 200 个字符")
     if stem.split(".", 1)[0].rstrip().upper() in WINDOWS_RESERVED_NAMES:
-        raise ValueError("输出文件名是 Windows 保留名称")
+        raise ValueError("输出文件名是系统保留名称")
     return filename
 
 
@@ -447,7 +448,7 @@ def delete_task(session: Session, task: VoiceGenerationTask) -> list[str]:
             root = workspace.absolute() / "voice_generations"
             checked = ensure_inside_workspace(output_dir, root)
             ensure_inside_workspace(checked, workspace)
-            if checked != output_dir or checked == root.resolve():
+            if checked != canonical_system_prefix(output_dir) or checked == root.resolve():
                 raise ValueError("配音目录不能通过链接指向其他位置")
             recycled = move_existing_to_recycle_bin([output_dir])
             clear_segment_outputs(session, task)

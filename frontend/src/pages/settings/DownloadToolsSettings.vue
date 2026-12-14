@@ -40,8 +40,8 @@ onMounted(() => void checkTools())
     <form id="download-tools-form" class="setting-card form-list download-tools" @submit.prevent="checkTools(true)">
       <h3>工具路径</h3>
       <p>路径留空时，优先在项目工具目录查找，再从系统 PATH 查找。FFmpeg 使用系统设置中的配置。</p>
-      <label><span>yt-dlp</span><input v-model.trim="ytDlpPath" :disabled="busy" placeholder="yt-dlp.exe 的完整路径" /></label>
-      <label><span>Deno</span><input v-model.trim="denoPath" :disabled="busy" placeholder="deno.exe 的完整路径" /></label>
+      <label><span>yt-dlp</span><input v-model.trim="ytDlpPath" :disabled="busy" placeholder="yt-dlp 的完整路径" /></label>
+      <label><span>Deno</span><input v-model.trim="denoPath" :disabled="busy" placeholder="deno 的完整路径" /></label>
       <p v-if="busy" role="status">正在检测下载工具…</p>
       <template v-else>
         <p v-if="saved" role="status">下载工具路径已保存。</p>

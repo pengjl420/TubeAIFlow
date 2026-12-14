@@ -103,6 +103,9 @@ def install_ffmpeg(session: Session) -> dict:
 
 
 def _validate_paths(settings: Settings) -> None:
+    from app.infrastructure.platform_support import foreign_path
+    if foreign_path(settings.workspace_dir):
+        raise ValueError("请选择本机工作目录")
     workspace = settings.workspace_dir.expanduser().resolve()
     workspace.mkdir(parents=True, exist_ok=True)
     if not workspace.is_dir():

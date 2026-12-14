@@ -3,9 +3,11 @@
 import json
 import logging
 import math
+import os
 import re
 import time
 import wave
+from dataclasses import dataclass
 from pathlib import Path
 from threading import Event, Thread
 from types import SimpleNamespace
@@ -159,11 +161,19 @@ def _enabled(task, kind: str) -> bool:
             else task.status == "completed" and task.subtitle_status == "cloud_queued")
 
 
+def _batch_limit(default=20):
+    try:
+        return max(1, min(20, int(os.getenv("NARRATION_SUBMIT_BATCH", str(default)))))
+    except ValueError:
+        logger.warning("Invalid NARRATION_SUBMIT_BATCH, using %s", default)
+        return default
+
+
 def _schedule(session: Session, task: VoiceGenerationTask) -> None:
     config = json.loads(task.cloud_config_json)
     segments = _segments(session, task)
     kind = "alignment" if task.status == "completed" else "tts"
-    # At most four segments and 2,400 spoken characters per model load.
+    long_batch = kind == "alignment" or config["engine"] == "Qwen3-TTS"
     entries = [_entry(task, segment, verify=False) for segment in segments]
     pending = [(segment, entry) for segment, entry in zip(segments, entries)
                if entry is None or (kind == "alignment" and not entry["alignment"])]
@@ -177,7 +187,7 @@ def _schedule(session: Session, task: VoiceGenerationTask) -> None:
             if kind == "alignment" and entry is None:
                 raise ValueError("有分段 WAV 已移动或损坏，无法单独重试字幕")
             length = character_count(segment.text)
-            if len(rows) == 4 or count + length > 2400:
+            if len(rows) == 20 or (not long_batch and (len(rows) == 4 or count + length > 2400)):
                 break
             rows.append({"index": segment.position, "text": segment.text})
             count += length
@@ -227,7 +237,40 @@ def _upload(http, path: Path, filename: str) -> str:
     return filename
 
 
-def _submit(session, http, task, batch, config):
+CLAIM_SECONDS = 240
+
+
+@dataclass
+class _BatchClaim:
+    batch_id: str
+    deadline: float
+    status: str = "queued"
+
+    def lock(self, session):
+        # Compare the original claim, not the ORM object refreshed after a commit.
+        cloud_gpu.lock_database(session)
+        with session.no_autoflush:
+            owned = session.exec(select(CloudVoiceBatch.id).where(
+                CloudVoiceBatch.id == self.batch_id, CloudVoiceBatch.status == self.status,
+                CloudVoiceBatch.next_check == self.deadline,
+            )).first()
+        if not owned:
+            session.rollback()
+            return False
+        return True
+
+    def renew(self, session, batch):
+        now = time.time()
+        if now + CLAIM_SECONDS / 2 < self.deadline:
+            return True
+        if not self.lock(session):
+            return False
+        self.deadline = batch.next_check = now + CLAIM_SECONDS
+        session.commit()
+        return True
+
+
+def _submit(session, http, task, batch, config, claim):
     try:
         ready = cloud_tts.readiness(http)
     except httpx.HTTPStatusError as exc:
@@ -256,6 +299,18 @@ def _submit(session, http, task, batch, config):
     if not ready["batch"] or not ready["cuda_visible"]:
         raise comfyui.ComfyError("云端需要支持批量配音的托管节点，请更新部署")
     rows = json.loads(batch.items_json)
+    # Negotiate before uploading. Persist the exact submitted subset for reconciliation.
+    rows = rows[:_batch_limit(20 if ready.get("dedicated_gpu") else 4)]
+    if not ready.get("long_batch"):
+        count = 0
+        for index, row in enumerate(rows):
+            count += character_count(row["text"])
+            if index == 4 or count > 2400:
+                rows = rows[:index]
+                break
+    if not rows:
+        raise ValueError("分段超出旧版云端节点的字符限制")
+    negotiated = json.dumps(rows, ensure_ascii=False)
     for row in rows:
         row["spoken"] = forced_subtitles.spoken_alignment_text(row["text"])
     inputs = {"job_key": batch.id, "engine": "alignment", "language": forced_subtitles.LANGUAGES[config["language"]]}
@@ -267,6 +322,8 @@ def _submit(session, http, task, batch, config):
         ref = directory(task) / f"cloud-reference{config['reference_extension']}"
         if sha256_file(ref) != config["reference_sha256"]:
             raise ValueError("任务的参考音频快照已变化")
+        if not claim.renew(session, batch):
+            return False
         filename = _upload(http, ref, f"tubeaifolw-batch-{task.id}{ref.suffix}")
         workflow["1"] = {"class_type": "LoadAudio", "inputs": {"audio": filename}}
         inputs.update(engine=config["engine"], reference_audio=["1", 0],
@@ -275,17 +332,22 @@ def _submit(session, http, task, batch, config):
         if not ready["alignment"]:
             raise comfyui.ComfyError("云端缺少强制对齐环境")
         for row in rows:
+            if not claim.renew(session, batch):
+                return False
             index = row["index"]
             row["filename"] = _upload(http, _wav_path(task, index), f"tubeaifolw-batch-{batch.id}-{index}.wav")
     inputs["manifest"] = json.dumps(rows, ensure_ascii=False)
-    cloud_gpu.lock_database(session)
+    if not claim.lock(session):
+        return False
     current = session.get(VoiceGenerationTask, task.id, populate_existing=True)
     if current is None or not _enabled(current, batch.kind) or (
         "comfy_target" not in config and not cloud_gpu.can_submit_locked(session, batch.port, "narration")
     ):
         session.rollback()
         return
-    batch.status, batch.next_check = "submitting", time.time() + 120
+    batch.items_json = negotiated
+    claim.status = batch.status = "submitting"
+    claim.deadline = batch.next_check = time.time() + 120
     session.commit()
     batch.prompt_id = comfyui.submit(http, workflow, batch.id)
     batch.status, batch.error = "remote", ""
@@ -322,10 +384,17 @@ def _safe_alignment(items):
     return items
 
 
-def _archive(session, http, task, batch):
+class _ClaimLost(Exception):
+    pass
+
+
+def _archive(session, http, task, batch, owner):
     items = {row["index"]: row for row in json.loads(batch.results_json)}
     missing = []
+    invalid = {}
     for input_row in json.loads(batch.items_json):
+        if not owner.renew(session, batch):
+            raise _ClaimLost
         index = input_row["index"]
         row = items[index]
         segment = session.get(VideoTranscriptSegment, (task.plan_id, index))
@@ -338,13 +407,26 @@ def _archive(session, http, task, batch):
             if (not isinstance(audio, dict) or audio.get("type") != "output"
                     or audio.get("subfolder") != "TubeAiFolwNarration"
                     or not re.fullmatch(r"[a-f0-9]{32}\.wav", str(audio.get("filename", "")))):
-                raise ValueError("云端 WAV 文件信息无效")
+                invalid[index] = "云端 WAV 文件信息无效"
+                missing.append(index)
+                continue
             path = _wav_path(task, index)
             path.parent.mkdir(parents=True, exist_ok=True)
-            duration = cloud_tts.download_wav(http, audio, path)
-            if duration > forced_subtitles.MAX_AUDIO_SECONDS:
-                raise ValueError(f"第 {index} 段音频超过 5 分钟")
-            entry = {"text": segment.text, "duration": duration, "sha256": sha256_file(path), "alignment": []}
+            try:
+                with atomic_output_path(path) as temporary:
+                    duration = cloud_tts.download_wav(http, audio, temporary)
+                    if duration > forced_subtitles.MAX_AUDIO_SECONDS:
+                        raise cloud_tts.InvalidWav("音频超过 5 分钟")
+                    entry = {"text": segment.text, "duration": duration, "sha256": sha256_file(temporary), "alignment": []}
+                    # Publish only while holding the write lock, never during network I/O.
+                    if not owner.lock(session):
+                        raise _ClaimLost
+            except (cloud_tts.InvalidWav, wave.Error, EOFError) as exc:
+                invalid[index] = str(exc) if isinstance(exc, cloud_tts.InvalidWav) else "WAV 文件损坏"
+                missing.append(index)
+                continue
+        elif entry is not None and not owner.lock(session):
+            raise _ClaimLost
         if entry is None:
             missing.append(index)
             continue
@@ -361,7 +443,13 @@ def _archive(session, http, task, batch):
         segment.audio_path, segment.audio_duration = str(_wav_path(task, index)), entry["duration"]
         session.commit()
     if missing:
-        raise ValueError(f"云端未完成第 {missing[0]} 段，可重试缺失分段")
+        reasons = {"timeout": "推理超时", "oom": "显存不足", "process": "推理进程异常",
+                   "inference": "分段推理失败"}
+        details = []
+        for index in missing:
+            reason = invalid.get(index) or reasons.get(str(items[index].get("failure")))
+            details.append(f"第 {index} 段" + (f"（{reason}）" if reason else ""))
+        raise ValueError(f"云端未完成{'、'.join(details)}，可重试缺失分段")
     batch.status = "done"
 
 
@@ -450,9 +538,10 @@ def process_next(session: Session) -> bool:
         return True
     task = session.get(VoiceGenerationTask, batch.task_id)
     phase = batch.status
+    owner = _BatchClaim(batch.id, now + CLAIM_SECONDS, phase) if phase in ("queued", "downloading") else None
     claim = session.exec(update(CloudVoiceBatch).where(
         CloudVoiceBatch.id == batch.id, CloudVoiceBatch.status == phase, CloudVoiceBatch.next_check == batch.next_check,
-    ).values(next_check=now + 240))
+    ).values(next_check=now + CLAIM_SECONDS))
     session.commit()
     if not claim.rowcount:
         return True
@@ -467,7 +556,8 @@ def process_next(session: Session) -> bool:
                 or cloud_gpu.prepare_dispatch(session, batch.port, "narration")):
             with _open_connection(session, batch.port, config) as http:
                 if phase == "queued":
-                    _submit(session, http, task, batch, config)
+                    if _submit(session, http, task, batch, config, owner) is False:
+                        return True
                 elif phase == "submission_unknown":
                     prompt = cloud_tts._find_prompt(http, batch.id)
                     if prompt:
@@ -478,14 +568,25 @@ def process_next(session: Session) -> bool:
                 elif phase == "remote":
                     _receive(http, batch)
                 else:
-                    _archive(session, http, task, batch)
+                    try:
+                        _archive(session, http, task, batch, owner)
+                    except _ClaimLost:
+                        return True
+                    except Exception:
+                        session.rollback()
+                        raise
     except comfyui.SubmissionUnknown as exc:
         batch.status, batch.error = "submission_unknown", str(exc)
     except (cloud_gpu.InstanceBusy, comfyui.ConnectionError, comfyui.SubmissionNotSent, httpx.HTTPError, ssh_tunnel.TunnelError) as exc:
         batch.status, batch.error = phase, "等待云端连接恢复" if isinstance(exc, httpx.HTTPError) else str(exc)
     except (comfyui.ComfyError, OSError, ValueError, TypeError, KeyError, IndexError, wave.Error, EOFError) as exc:
         batch.status, batch.error = "failed", str(exc)
+        if owner and not owner.lock(session):
+            return True
+        owner = None
         _fail(session, task, batch.kind, exc)
+    if owner and not owner.lock(session):
+        return True
     batch.next_check = time.time() + (cloud_gpu.RETRY_SECONDS if batch.status == "queued" or batch.error else 2)
     session.commit()
     return True

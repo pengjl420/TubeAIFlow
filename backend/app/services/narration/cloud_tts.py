@@ -84,6 +84,8 @@ def readiness(http: httpx.Client) -> dict:
         "engines": {name: data.get("engines", {}).get(name) is True for name in ENGINES.values()},
         "alignment": data.get("alignment") is True and "TubeAiFolwNarrationAlign" in nodes,
         "qwen_speed": data.get("qwen_speed") is True,
+        "long_batch": data.get("long_batch") is True,
+        "dedicated_gpu": data.get("dedicated_gpu") is True,
         "batch": data.get("batch_protocol") == 1 and "TubeAiFolwNarrationBatch" in nodes,
     }
 
@@ -181,6 +183,10 @@ def _receive(http: httpx.Client, task: CloudTTSTest) -> None:
     task.status = "downloading"
 
 
+class InvalidWav(comfyui.ComfyError):
+    """A downloaded segment is unusable even if the connection succeeded."""
+
+
 def download_wav(http: httpx.Client, record: dict, target: Path) -> float:
     staging = target.with_suffix(".partial.wav")
     try:
@@ -191,17 +197,19 @@ def download_wav(http: httpx.Client, record: dict, target: Path) -> float:
                 for chunk in response.iter_bytes(65536):
                     size += len(chunk)
                     if size > MAX_WAV_BYTES:
-                        raise comfyui.ComfyError("云端分段 WAV 超过下载上限。")
+                        raise InvalidWav("云端分段 WAV 超过下载上限。")
                     stream.write(chunk)
         with wave.open(str(staging), "rb") as wav:
             frames = wav.getnframes()
             frame_size = wav.getnchannels() * wav.getsampwidth()
             if not frames or not frame_size or frames * frame_size > size:
-                raise comfyui.ComfyError("WAV 为空或音频数据不完整。")
+                raise InvalidWav("WAV 为空或音频数据不完整。")
             for start in range(0, frames, 8192):
                 chunk_frames = min(8192, frames - start)
                 if len(wav.readframes(chunk_frames)) != chunk_frames * frame_size:
-                    raise comfyui.ComfyError("WAV 音频数据不完整。")
+                    raise InvalidWav("WAV 音频数据不完整。")
+            if wav.getframerate() <= 0:
+                raise InvalidWav("WAV 采样率无效。")
             duration = frames / wav.getframerate()
         staging.replace(target)
     finally:

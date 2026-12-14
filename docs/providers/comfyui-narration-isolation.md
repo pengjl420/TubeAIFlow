@@ -6,7 +6,7 @@
 
 - `comfy/` 保存独立的 ComfyUI 源码快照。
 - 将 `scripts/cloud_narration/nodes.py` 部署为 `state/custom_nodes/TubeAiFolwNarration/__init__.py`。
-- 将 `scripts/cloud_narration/align.py` 复制到 `runners/`。从 `backend/app/integrations/tts/` 同时复制 `index_tts_runner.py`、`cosyvoice_runner.py`、`runner_io.py` 和 `cantonese_qc.py` 到该目录。
+- 将 `scripts/cloud_narration/align.py` 复制到 `runners/`。从 `backend/app/integrations/tts/` 同时复制 `qwen3_tts_runner.py`、`index_tts_runner.py`、`cosyvoice_runner.py`、`runner_io.py` 和 `cantonese_qc.py` 到该目录。
 - 将 `scripts/cloud_narration/launch.sh` 复制到独立实例根目录。
 - `env/comfy`、`env/index`、`env/cosyvoice` 和 `env/align` 分别提供自己的 `bin/python`。ComfyUI 环境需要 SoundFile，对齐环境使用 `qwen-asr==0.0.6` 和 SoundFile。IndexTTS 及 CosyVoice 源码和依赖分别与当前权重匹配，源码目录为 `engines/index` 和 `engines/cosyvoice`。
 - 装有多套运行环境时，可在启动前将 `NARRATION_ENV_ROOT` 指向包含 `comfy`、`index`、`cosyvoice` 和 `align` 的绝对路径。ComfyUI、健康检查和推理节点会使用同一套目录，便于在验收环境和原环境间切换。
@@ -36,9 +36,17 @@ bash launch.sh --managed-gpu
 
 ## 正式配音与长稿恢复
 
-更新 `TubeAiFolwNarration` 节点和 `align.py` 后，在「配音生成」新建或选择计划，于「执行位置」选择已绑定的云 GPU 实例。本地是默认执行位置。云端支持普通话 IndexTTS 和粤语 CosyVoice2，提交时会固定目标实例、参考音频和音色参数。
+同步更新 `launch.sh`、`TubeAiFolwNarration` 节点、`runner_io.py`、`qwen3_tts_runner.py`、`align.py` 并重启配音服务后，在「配音生成」新建或选择计划，于「执行位置」选择已绑定的云 GPU 实例。本地是默认执行位置。云端支持英文 Qwen3-TTS、普通话 IndexTTS 和粤语 CosyVoice2，提交时会固定目标实例、参考音频和音色参数。
 
-同一批最多四段及 2,400 个非空白字符。云端每批加载一次配音模型及一次对齐模型，本地逐段校验与归档 WAV。暂停后，已提交的批次仍会查询和归档。恢复时复用已归档的分段，提交结果不确定时先核对原批次。完整 WAV 生成后，口播 SRT 按分段实测时长累计到全稿时间轴。字幕失败可单独重试缺失的对齐分段。
+节点检查三个推理脚本的 BATCH_RUNNER_PROTOCOL 标记，版本不一致时关闭长批次并将受影响的能力标为不可用。上传期间客户端会续期，提交前再次核对批次归属。
+
+新版节点允许英文 Qwen3-TTS 和单独字幕对齐每次提交最多 20 段。其他配音引擎和旧版节点仍限制为 4 段、2,400 个非空白字符。暂停后需等待已提交批次结束，长批次可能延长等待时间。
+
+GPU 推理默认按文本长度或音频时长降序分组，从 4 段起步。显存余量允许时，下一组数量翻倍，配音上限 8 段，对齐上限 16 段。显存紧张时单段运行，推理异常时减半重试，直至单段。单段音频仍须在 5 分钟以内。配音结束并释放模型后再加载对齐模型。
+
+可在配音服务启动环境中设置 `NARRATION_TTS_BATCH` 和 `NARRATION_ALIGN_BATCH` 为 `auto`（默认）或正整数，重启后生效。配置值忽略首尾空格和大小写，非法值会记录警告并回退为逐段运行。固定值仍允许缩批。每个推理组最多合计 4,400 个文本字符或 600 秒音频，单条超出组预算时单独处理，仍受单段校验限制。普通推理异常只拆分当前组，显存不足会降低本次运行后续组的上限。用相同文稿和音色分别在两项均为 1 和自动模式下新建任务，对比整篇耗时、音质和时间戳。配音服务日志中 `narration stage=` 标记模型准备时间和各组推理耗时，`peak_allocated_mib` 为该进程 PyTorch 峰值分配量，不含其他进程。
+
+云端每批加载一次配音模型及一次对齐模型，本地逐段校验与归档 WAV。暂停后，已提交的批次仍会查询和归档。恢复时复用已归档的分段，提交结果不确定时先核对原批次。完整 WAV 生成后，口播 SRT 按分段实测时长累计到全稿时间轴。字幕失败可单独重试缺失的对齐分段。
 
 使用已关联配音的分镜创建全部镜头批次时，可勾选「使用关联配音」。批次归档一份已完成的 WAV，并校验分镜连续性和旁白时长。重新合并继续使用同一份快照。
 
@@ -51,3 +59,11 @@ bash launch.sh --managed-gpu
 5. 检查应用重启后能继续查询已提交任务，再检查图视频服务仍能从原端口和原队列处理已有任务。
 
 测试记录、参考音频快照和归档后的 WAV、SRT 保存于本地工作目录的 `cloud-tts-tests`。正式任务的逐字稿、分段 WAV、完整 WAV 和 SRT 保存于 `voice_generations` 下的任务目录。云端参考音频写入独立实例的输入目录，WAV 写入输出目录。云端文件由实例管理者按需清理。粤语内容可通过试听复核，强制对齐提供时间戳。
+
+### 调整云端配音提交规模
+
+新版启动脚本使用 `--dedicated-gpu` 时，节点通过 `dedicated_gpu: true` 声明独占模式，默认每次最多提交 20 段。共享 GPU 或未声明模式时默认 4 段。在本地后端启动环境设置 `NARRATION_SUBMIT_BATCH` 后重启后端可覆盖默认值，整数限制在 1～20，解析失败时使用对应模式的默认值。提交前协商实际清单，已提交批次保持不变。旧节点和其他配音引擎仍受原有上限约束。
+
+字幕对齐逐段原子保存时间戳。对齐子进程超时或异常退出时，节点会读取已保存结果。单段 WAV 损坏或超长时，客户端继续归档其余有效分段，重试时复用已归档结果。
+
+云端显存统计不可用时，当前推理进程会保留已完成结果并切换为逐段运行。下载期间客户端逐段续期，发布 WAV 前再次检查批次归属。新版节点可为缺失音频或单独重试的字幕报告超时、进程异常或分段推理失败。能识别的单段显存不足会单独提示。

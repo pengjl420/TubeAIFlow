@@ -231,13 +231,13 @@ scp .\scripts\cloud_narration\launch.sh "${Target}:/root/tubeaifolw-narration/la
 if ($LASTEXITCODE) { throw '上传启动脚本失败' }
 scp .\scripts\cloud_narration\nodes.py "${Target}:/root/tubeaifolw-narration/state/custom_nodes/TubeAiFolwNarration/__init__.py"
 if ($LASTEXITCODE) { throw '上传配音节点失败' }
-scp .\scripts\cloud_narration\align.py .\backend\app\integrations\tts\index_tts_runner.py `
+scp .\scripts\cloud_narration\align.py .\backend\app\integrations\tts\qwen3_tts_runner.py .\backend\app\integrations\tts\index_tts_runner.py `
     .\backend\app\integrations\tts\cosyvoice_runner.py .\backend\app\integrations\tts\runner_io.py `
     .\backend\app\integrations\tts\cantonese_qc.py "${Target}:/root/tubeaifolw-narration/runners/"
 if ($LASTEXITCODE) { throw '上传 runner 失败' }
 ssh $Target 'cd /root/tubeaifolw-narration && sed -i "s/\r$//" launch.sh && bash -n launch.sh'
 if ($LASTEXITCODE) { throw '云端脚本校验失败' }
-ssh $Target 'cd /root/tubeaifolw-narration && sha256sum launch.sh state/custom_nodes/TubeAiFolwNarration/__init__.py runners/align.py runners/index_tts_runner.py runners/cosyvoice_runner.py runners/runner_io.py runners/cantonese_qc.py'
+ssh $Target 'cd /root/tubeaifolw-narration && sha256sum launch.sh state/custom_nodes/TubeAiFolwNarration/__init__.py runners/align.py runners/qwen3_tts_runner.py runners/index_tts_runner.py runners/cosyvoice_runner.py runners/runner_io.py runners/cantonese_qc.py'
 if ($LASTEXITCODE) { throw '读取云端脚本校验值失败' }
 ```
 

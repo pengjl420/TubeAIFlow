@@ -3,12 +3,16 @@
 import argparse
 import json
 import sys
+import time
 from pathlib import Path
 
 try:
-    from .runner_io import atomic_wav, report_device, sha256_file, write_json
+    from .runner_io import atomic_wav, inference_batches, report_device, sha256_file, write_json
 except ImportError:
-    from runner_io import atomic_wav, report_device, sha256_file, write_json
+    from runner_io import atomic_wav, inference_batches, report_device, sha256_file, write_json
+
+
+BATCH_RUNNER_PROTOCOL = 2
 
 
 def progress_payload(
@@ -62,6 +66,7 @@ def main() -> int:
         "float16": torch.float16,
         "float32": torch.float32,
     }[args.dtype]
+    started = time.monotonic()
     model = Qwen3TTSModel.from_pretrained(
         str(Path(args.model_dir).resolve()),
         device_map=args.device,
@@ -79,6 +84,8 @@ def main() -> int:
         x_vector_only_mode=reference_text is None,
     )
 
+    if args.require_gpu:
+        print(f"narration stage=TTS_SETUP seconds={time.monotonic()-started:.3f}", flush=True)
     tasks = json.loads(Path(args.batch_file).resolve().read_text(encoding="utf-8"))
     result_file = Path(args.result_file).resolve()
     progress_file = Path(args.progress_file).resolve()
@@ -88,26 +95,38 @@ def main() -> int:
     write_json(result_file, results)
     write_json(progress_file, progress_payload(total, segment_ids, results, None, None, "running"))
 
-    for index, task in enumerate(tasks, start=1):
-        output_path = Path(task["output_path"]).resolve()
-        output_path.parent.mkdir(parents=True, exist_ok=True)
-        write_json(
-            progress_file,
-            progress_payload(total, segment_ids, results, task["segment_id"], index, "running"),
+    def generate(group):
+        task = group[0]
+        write_json(progress_file, progress_payload(
+            total, segment_ids, results, task["segment_id"], len(results) + 1, "running"
+        ))
+        size = len(group)
+        wavs, rate = model.generate_voice_clone(
+            text=[row["text"] for row in group] if size > 1 else task["text"],
+            language=[args.language] * size if size > 1 else args.language,
+            voice_clone_prompt=prompt * size if size > 1 else prompt,
+            max_new_tokens=args.max_new_tokens,
         )
+        return [(wav, rate) for wav in wavs]
+
+    batches = inference_batches(tasks, generate, stage="TTS", gpu=args.device.startswith("cuda"),
+                                length=lambda row: len(row["text"]), budget=4400, maximum=8, enabled=args.require_gpu)
+    for index, (task, output, error) in enumerate(batches, start=1):
+        output_path = Path(task["output_path"]).resolve()
         try:
-            wavs, sample_rate = model.generate_voice_clone(
-                text=task["text"],
-                language=args.language,
-                voice_clone_prompt=prompt,
-                max_new_tokens=args.max_new_tokens,
-            )
+            if error is not None:
+                raise RuntimeError(error)
+            output_path.parent.mkdir(parents=True, exist_ok=True)
+            wav, sample_rate = output
             with atomic_wav(output_path) as temporary:
-                sf.write(str(temporary), wavs[0], sample_rate)
+                sf.write(str(temporary), wav, sample_rate)
             results.append({"segment_id": task["segment_id"], "success": True, "sha256": sha256_file(output_path)})
         except Exception as exc:
             output_path.unlink(missing_ok=True)
-            results.append({"segment_id": task["segment_id"], "success": False, "error": str(exc)})
+            failure = {"segment_id": task["segment_id"], "success": False, "error": str(exc)}
+            if args.require_gpu:
+                failure["failure"] = task.get("failure", "inference")
+            results.append(failure)
         write_json(result_file, results)
         write_json(
             progress_file,

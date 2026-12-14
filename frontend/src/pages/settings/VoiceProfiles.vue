@@ -594,8 +594,8 @@ onBeforeUnmount(() => {
             </section>
 
             <section class="drawer-section">
-              <h2><label for="voice-reference-text">参考文本</label><b v-if="referenceTextRequired" class="required-mark" aria-hidden="true">*</b><small>{{ referenceTextRequired ? '' : '选填 · ' }}{{ referenceAudioText.length }} / 300</small></h2>
-              <textarea id="voice-reference-text" v-model="referenceAudioText" :required="referenceTextRequired" maxlength="300" rows="4" placeholder="填写参考音频中实际说出的文字"></textarea>
+              <h2><label for="voice-reference-text">参考文本</label><b v-if="referenceTextRequired" class="required-mark" aria-hidden="true">*</b><small>{{ referenceTextRequired ? '' : '选填 · ' }}{{ referenceAudioText.length }} 字符</small></h2>
+              <textarea id="voice-reference-text" v-model="referenceAudioText" :required="referenceTextRequired" rows="4" placeholder="填写参考音频中实际说出的文字"></textarea>
               <p v-if="referenceTextRequired" class="field-hint">CosyVoice 需要填写参考音频的逐字稿。</p>
             </section>
 

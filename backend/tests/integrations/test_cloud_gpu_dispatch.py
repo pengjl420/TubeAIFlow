@@ -354,3 +354,22 @@ def test_unknown_cloud_test_reconciles_without_resubmission(database, monkeypatc
         result = resolve_unknown("tts", session)["data"]
         assert result["status"] == ("remote" if found else "failed")
         assert result["prompt_id"] == ("original" if found else "")
+
+
+def test_bound_narration_uses_saved_gpu_forward(database, monkeypatch):
+    import json
+    from app.services.narration import cloud_voice
+
+    with Session(database) as session:
+        row = ShotImageConnection(port=8189, credential_id="fixture", ssh_host="fixture", remote_port=8188)
+        session.add(row)
+        session.commit()
+        task = SimpleNamespace(cloud_config_json=json.dumps(dict(port=8189, comfy_target=cloud_voice._target(row))))
+        cloud_voice._bind_narration(session, task)
+        config = json.loads(task.cloud_config_json)
+        assert "comfy_target" not in config
+        monkeypatch.setattr(cloud_voice.cloud_tts, "open_connection", lambda db, port, local: (port, local))
+        assert cloud_voice._open_connection(session, 8189, config) == (8189, 18191)
+        session.get(CloudGPUInstance, 8189).gpu_uuid = "changed"
+        with pytest.raises(cloud_voice.comfyui.ConnectionError):
+            cloud_voice._open_connection(session, 8189, config)

@@ -170,6 +170,24 @@ def _batch_limit(default=20):
         return default
 
 
+def _bind_narration(session, task):
+    config = json.loads(task.cloud_config_json)
+    if "comfy_target" not in config or "narration_forward" in config:
+        return
+    port = config["port"]
+    instance = session.get(CloudGPUInstance, port)
+    if not instance:
+        return
+    connection = session.get(ShotImageConnection, port)
+    if not connection or _target(connection) != config["comfy_target"]:
+        raise ValueError("配音任务的 ComfyUI 连接已变化，请恢复原配置")
+    # Use the existing dedicated dispatch and reconciliation path.
+    config.pop("comfy_target")
+    config.update(gpu_uuid=instance.gpu_uuid, instance_id=instance.instance_id,
+                  local_port=instance.narration_local_port, remote_port=instance.narration_remote_port)
+    task.cloud_config_json = json.dumps(config, ensure_ascii=False)
+
+
 def _schedule(session: Session, task: VoiceGenerationTask) -> None:
     config = json.loads(task.cloud_config_json)
     segments = _segments(session, task)
@@ -213,6 +231,7 @@ def _schedule(session: Session, task: VoiceGenerationTask) -> None:
         ).limit(1)).first() is not None:
             session.rollback()
             return
+        _bind_narration(session, current)
         session.add(batch)
     else:
         if result:

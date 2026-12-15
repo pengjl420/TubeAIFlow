@@ -133,7 +133,7 @@ class Settings(BaseModel):
     qwen_tts_device: str = "cuda:0"
     qwen_tts_dtype: str = "bfloat16"
     qwen_tts_language: str = "Chinese"
-    qwen_tts_max_new_tokens: int = Field(default=2048, ge=128, le=16384)
+    qwen_tts_max_new_tokens: int = Field(default=4096, ge=128, le=16384)
     cosyvoice_root: Path | None = None
     cosyvoice_python: Path | None = None
     cosyvoice_model_dir: Path | None = TTS_MODEL_PATHS["cosyvoice_model_dir"]

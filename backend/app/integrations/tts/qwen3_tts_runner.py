@@ -52,7 +52,7 @@ def main() -> int:
     parser.add_argument("--require-gpu", action="store_true")
     parser.add_argument("--dtype", choices=("bfloat16", "float16", "float32"), default="bfloat16")
     parser.add_argument("--language", default="Chinese")
-    parser.add_argument("--max-new-tokens", type=int, default=2048)
+    parser.add_argument("--max-new-tokens", type=int, default=4096)
     args = parser.parse_args()
 
     qwen_root = Path(args.qwen_root).resolve()

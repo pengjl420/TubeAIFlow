@@ -15,12 +15,12 @@ import ShotBookLibrary from '../components/common/ShotBookLibrary.vue'
 import ShotBookImportDrawer from '../components/common/ShotBookImportDrawer.vue'
 import ShotBatchQueueDialog from '../components/common/ShotBatchQueueDialog.vue'
 import ShotCloudTest from '../components/common/ShotCloudTest.vue'
-import { canPauseBatch, useShotMediaBatches } from '../workflows/useShotMediaBatches'
+import { canPauseBatch, downloadLabel, mergeDescription, useShotMediaBatches } from '../workflows/useShotMediaBatches'
 import { ApiError } from '../api/client'
 import { confirmAction, showToast } from '../services/feedback'
 import {
   deleteBook, deleteShot, getBook, getBookProduction, getShot, listBookAssets, listBooks,
-  mediaBatchVideoUrl, referenceImageUrl, renameBook, saveBookResolution, saveBookReleaseDate,
+  mediaBatchVideoUrl, pendingExportCleanup, retryExportCleanup, referenceImageUrl, renameBook, saveBookResolution, saveBookReleaseDate,
   saveShot, selectGeneratedReference, setReferenceRequirement, uploadReference, type AssetWithDependencies, type BookAsset,
   type BookDetails, type ProductionAssociation, type Reference, type ShotBook,
   type ShotDetails, type ShotFields,
@@ -208,6 +208,25 @@ const fetchingShot = ref(false)
 const saving = ref(false)
 const deleting = ref(false)
 const deleteFeedback = ref('')
+const cleanupCount = ref(0)
+const cleanupBusy = ref(false)
+const cleanupError = ref('')
+
+async function checkCleanup(retry = false) {
+  if (cleanupBusy.value) return
+  cleanupBusy.value = true
+  cleanupError.value = ''
+  try {
+    cleanupCount.value = await (retry ? retryExportCleanup() : pendingExportCleanup())
+    if (retry && !cleanupCount.value) showToast({ title: '已清理删除任务的残留缓存', tone: 'success' })
+  } catch (reason) {
+    cleanupError.value = (reason as Error).message
+  } finally {
+    cleanupBusy.value = false
+  }
+}
+
+onMounted(() => void checkCleanup())
 const feedback = ref('')
 const error = ref('')
 const pageSize = 10
@@ -254,7 +273,7 @@ const visible = computed(() => filtered.value.slice((page.value - 1) * pageSize,
 const dirty = computed(() => fields.some(({ key }) => draft.value?.[key] !== detail.value?.shot[key]))
 const {
   batchQuery, batchMatches, allBatchMatchesSelected, toggleBatchMatches, batchBusy,
-  batchConnection, batchConfigLoading, batchConfigError, batchScope, batchShots,
+  batchConnection, batchConfigLoading, batchConfigError, lowCpu, retryLowCpu, batchScope, batchShots,
   useLatestVideos, batchHistory, batchId,
   batchDetails, batchRefreshError, batchResult, activeBatch,
   batchHistoryError, overviewBatch, queuedBatches,
@@ -321,6 +340,7 @@ const batchPageSize = 10
 const batchPageCount = computed(() => Math.max(1, Math.ceil((batchDetails.value?.items.length || 0) / batchPageSize)))
 const batchPageItems = computed(() => batchDetails.value?.items.slice((batchPage.value - 1) * batchPageSize, batchPage.value * batchPageSize) || [])
 const mergeStatus = computed(() => {
+  if (batchDetails.value?.status === 'merging' && batchDetails.value.merge_progress) return batchDetails.value.merge_progress
   const status = batchDetails.value?.status
   return status && ['merge_pending', 'merging', 'succeeded', 'merge_failed'].includes(status) ? batchLabels[status] : '未开始'
 })
@@ -480,7 +500,10 @@ watch(bookId, (id, previous, onCleanup) => {
   })
   async function pollList() {
     releaseCalendar.value = new Date()
-    if (!loading.value && !document.hidden) await refreshLibraryStatus(true)
+    if (!loading.value && !document.hidden) {
+      await refreshLibraryStatus(true)
+      if (cleanupCount.value) void checkCleanup()
+    }
     if (!stopped) timer = window.setTimeout(() => void pollList(), 3000)
   }
   if (previous) void pollList()
@@ -797,7 +820,7 @@ async function remove(shotId?: string) {
   const confirmed = await confirmAction({
     title: shotId ? '删除镜头' : '删除分镜文档',
     description: message,
-    detail: `删除后无法撤销。本地文件会保留。${unsaved}`,
+    detail: `删除后无法撤销。保留归档素材和成片，清理相关转码缓存。${unsaved}`,
     confirmText: shotId ? '删除镜头' : '删除分镜文档',
     tone: 'danger',
   })
@@ -850,6 +873,7 @@ async function remove(shotId?: string) {
       removedBook = true
     }
     deleteFeedback.value = shotId ? `已删除镜头 ${shotId}` : '已删除分镜文档'
+    if (result.pending_cleanup) await checkCleanup()
     if (result.unconfirmed_remote) {
       deleteFeedback.value += `。有 ${result.unconfirmed_remote} 个云端任务无法确认已停止，请在 ComfyUI 队列中核对。`
     }
@@ -942,6 +966,13 @@ async function remove(shotId?: string) {
       <h2 v-if="!bookId" id="book-library-title" class="taf-visually-hidden">分镜文档</h2>
       <ListSkeleton v-if="loading && !bookId && !books.length" label="正在读取分镜…" />
       <p v-if="loading && bookId" class="notice" role="status">正在读取分镜…</p>
+      <div v-if="cleanupCount || cleanupError" class="notice" role="status">
+        <span v-if="cleanupCount">有 {{ cleanupCount }} 个已删除批次的导出缓存待清理。请确认归档磁盘已连接、文件未被占用，或稍候再试。</span>
+        <span v-if="cleanupError">{{ cleanupError }}</span>
+        <button type="button" :disabled="cleanupBusy || deleting" @click="checkCleanup(!!cleanupCount)">
+          {{ cleanupCount ? '重试清理' : '重新检查缓存' }}
+        </button>
+      </div>
       <p v-if="deleting || deleteFeedback" class="notice" role="status">{{ deleting ? '正在删除…' : deleteFeedback }}</p>
       <p v-if="error" role="alert" class="shot-error">{{ error }}</p>
       <button v-if="error && !book && !loading" @click="refresh">重新读取</button>
@@ -1143,19 +1174,34 @@ async function remove(shotId?: string) {
               {{ batchDetails.paused ? '已暂停，恢复后按队列顺序执行。' : '等待同一文档的前序批次结束及云端连接空闲。' }}
             </p>
             <p v-else-if="batchDetails.paused" class="notice">已开始提交或在云端运行的任务会继续处理并归档，剩余任务将在继续后执行。</p>
+            <p v-if="batchDetails.merge_method" class="notice" role="status">
+              {{ mergeDescription(batchDetails) }}
+            </p>
+            <p v-if="batchDetails.status === 'merging' && batchDetails.merge_warning" role="status">{{ batchDetails.merge_warning }}</p>
             <p v-if="batchDetails.error" role="alert">{{ batchDetails.error }}</p>
             <div v-if="['succeeded', 'merge_failed'].includes(batchDetails.status)" :key="batchDetails.id" class="batch-delivery">
               <div class="heading delivery-heading">
                 <div><strong>合并成片</strong><small v-if="batchDetails.status === 'succeeded'">MP4 · 片长 {{ batchTime(batchDetails.duration_ms) }}</small>
                   <small v-else>合并失败，可调整选项后重试。</small></div>
-                <a v-if="batchDetails.status === 'succeeded'" class="shot-primary" :href="mediaBatchVideoUrl(book.book.id, batchDetails.id)" download>
-                  <ArrowDownToLine :size="16" /> 下载 MP4
+                <a v-if="downloadLabel(batchDetails)" class="shot-primary" :href="mediaBatchVideoUrl(book.book.id, batchDetails.id)" download>
+                  <ArrowDownToLine :size="16" /> {{ downloadLabel(batchDetails) }}
                 </a>
               </div>
+              <p v-if="batchDetails.cleaning" role="status">正在清理转码缓存…</p>
+              <p v-else-if="batchDetails.cache_bytes === null" role="status">无法检查缓存，请确认归档路径和磁盘权限。</p>
+              <p v-else-if="batchDetails.status === 'succeeded' && batchDetails.has_cache" role="status">
+                成片已保存，仍有残留缓存。可在「重新合并」中清理。
+              </p>
+              <p v-if="batchDetails.status === 'succeeded' && batchDetails.video_available === false" role="status">成片暂不可用，请检查归档磁盘。</p>
               <details class="merge-options">
                 <summary>{{ batchDetails.status === 'merge_failed' ? '重试合并' : '重新合并' }}</summary>
+                <button v-if="batchDetails.has_cache ?? batchDetails.cache_bytes" type="button" :disabled="batchBusy || deleting || batchDetails.cleaning" @click="changeBatch('clear-cache')">
+                  清理转码缓存{{ batchDetails.cache_bytes ? `（${(batchDetails.cache_bytes / 1048576).toFixed(1)} MiB）` : "及临时文件" }}
+                </button>
+                <label><input v-model="retryLowCpu" type="checkbox" :disabled="batchBusy || !!activeBatch"> 降低本地转码 CPU 占用</label>
+                <small v-if="batchDetails.has_cache && retryLowCpu !== !!batchDetails.low_cpu">切换 CPU 模式后，重试转码会清理不匹配的镜头缓存并重新编码。</small>
                 <label><input v-model="useLatestVideos" type="checkbox" :disabled="batchBusy || !!activeBatch"> 使用各镜头最新归档视频</label>
-                <button type="button" :disabled="batchBusy || !!activeBatch || deleting" @click="changeBatch('merge')">
+                <button type="button" :disabled="batchBusy || !!activeBatch || deleting || batchDetails.cleaning" @click="changeBatch('merge')">
                   {{ batchDetails.status === 'merge_failed' ? '重试合并' : '重新合并' }}
                 </button>
               </details>
@@ -1223,6 +1269,7 @@ async function remove(shotId?: string) {
             <label v-else><input v-model="linkBatchToProduction" type="checkbox" :disabled="batchBusy"> 关联到「{{ productionLink.title }}」</label>
             <small v-if="canLinkProduction && linkBatchToProduction">提交后同步排队、生成与合并状态。</small>
           </section>
+          <label><input v-model="lowCpu" type="checkbox" :disabled="batchBusy" /> 降低本地转码 CPU 占用（导出可能更慢）</label>
           <label v-if="batchScope === 'all' && book.voice_title">
             <input v-model="useLinkedNarration" type="checkbox" :disabled="batchBusy"> 使用关联配音 · {{ book.voice_title }}
           </label>

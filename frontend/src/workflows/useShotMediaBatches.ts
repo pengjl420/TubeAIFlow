@@ -1,6 +1,6 @@
 import { computed, onBeforeUnmount, ref, watch, type Ref } from 'vue'
 import {
-  createMediaBatch, getDefaultShotConnection, getMediaBatch, listMediaBatches, updateMediaBatch,
+  clearExportCache, createMediaBatch, getDefaultShotConnection, getMediaBatch, listMediaBatches, updateMediaBatch,
   type BookDetails, type MediaBatch, type MediaBatchDetails, type ShotImageConnection,
 } from '../api/shotBooks'
 
@@ -17,6 +17,18 @@ export function batchStatus(batch: Pick<MediaBatch, 'status' | 'paused'> & Parti
     return batch.paused ? `已暂停 · 第 ${batch.queue_position} 位` : `排队第 ${batch.queue_position} 位`
   }
   return batch.paused ? '已暂停' : batchLabels[batch.status] || batch.status
+}
+
+const mergeMethods = { copy: '极速直拼', transcode: '兼容转码', recovered: '复用已发布成片' }
+
+export function mergeDescription(batch: MediaBatchDetails) {
+  if (!batch.merge_method) return ''
+  return [mergeMethods[batch.merge_method], batch.merge_reason].filter(Boolean).join(' · ')
+}
+
+export function downloadLabel(batch: MediaBatchDetails) {
+  if (batch.status === 'merge_failed' && batch.video_available) return '下载上次成片'
+  return batch.status === 'succeeded' && batch.video_available !== false ? '下载 MP4' : ''
 }
 
 export function canPauseBatch(batch: Pick<MediaBatch, 'status'>) {
@@ -54,6 +66,8 @@ export function useShotMediaBatches({ book, batchMode, dirty, assetBusy, deletin
   const batchConfigLoading = ref(false)
   const batchConfigError = ref('')
   let batchConfigRequest = 0
+  const lowCpu = ref(false)
+  const retryLowCpu = ref(false)
   const batchScope = ref<'all' | 'selected'>('all')
   const batchShots = ref<string[]>([])
   const useLatestVideos = ref(false)
@@ -80,6 +94,8 @@ export function useShotMediaBatches({ book, batchMode, dirty, assetBusy, deletin
   let disposed = false
 
   function resetBatchState() {
+    lowCpu.value = false
+    retryLowCpu.value = false
     batchHasLoaded.value = false
     batchQuery.value = ''
     batchScope.value = 'all'
@@ -156,7 +172,11 @@ export function useShotMediaBatches({ book, batchMode, dirty, assetBusy, deletin
       if (id && batchMode.value) {
         batchId.value = id
         const result = await getMediaBatch(bookId, id)
-        if (current() && batchId.value === id) batchDetails.value = result
+        if (current() && batchId.value === id) {
+          if (batchDetails.value?.id !== id || batchDetails.value.low_cpu !== result.low_cpu)
+            retryLowCpu.value = !!result.low_cpu
+          batchDetails.value = result
+        }
       }
     } catch (reason) {
       if (current()) {
@@ -176,6 +196,7 @@ export function useShotMediaBatches({ book, batchMode, dirty, assetBusy, deletin
       const batch = await createMediaBatch(bookId, {
         request_id: batchRequestId,
         shot_ids: batchScope.value === 'selected' ? batchShots.value : undefined,
+        low_cpu: lowCpu.value,
         use_linked_narration: batchScope.value === 'all' && useLinkedNarration,
         link_production: linkProduction,
       })
@@ -193,15 +214,21 @@ export function useShotMediaBatches({ book, batchMode, dirty, assetBusy, deletin
     }
   }
 
-  async function changeBatch(action: 'pause' | 'resume' | 'merge', id = batchDetails.value?.id) {
+  async function changeBatch(action: 'pause' | 'resume' | 'merge' | 'clear-cache', id = batchDetails.value?.id) {
     if (!book.value || !id || batchBusy.value || deleting.value) return
     batchBusy.value = true
     batchResult.value = ''
     try {
       const bookId = book.value.book.id
+      if (action === 'clear-cache') {
+        if (!window.confirm('清理后重试需要重新转码。归档镜头和成片会保留。确定清理？')) return
+        await clearExportCache(bookId, id)
+        if (book.value?.book.id === bookId) await refreshBatches()
+        return
+      }
       const useLatest = useLatestVideos.value
       const input = action === 'merge' ? {
-        use_latest_videos: useLatest,
+        use_latest_videos: useLatest, low_cpu: retryLowCpu.value,
       } : undefined
       const updated = await updateMediaBatch(bookId, id, action, input)
       if (book.value?.book.id !== bookId) return
@@ -209,7 +236,14 @@ export function useShotMediaBatches({ book, batchMode, dirty, assetBusy, deletin
         useLatestVideos.value = false
       }
       batchHistory.value = batchHistory.value.map(item => item.id === updated.id ? updated : item)
-      if (batchDetails.value?.id === updated.id) batchDetails.value = { ...batchDetails.value, ...updated }
+      if (batchDetails.value?.id === updated.id) {
+        batchDetails.value = { ...batchDetails.value, ...updated }
+        if (action === 'merge') {
+          batchDetails.value.merge_method = null
+          batchDetails.value.merge_reason = null
+          batchDetails.value.video_available = false
+        }
+      }
       await refreshBatches()
     } catch (reason) {
       batchResult.value = (reason as Error).message
@@ -227,7 +261,7 @@ export function useShotMediaBatches({ book, batchMode, dirty, assetBusy, deletin
 
   return {
     batchQuery, batchMatches, allBatchMatchesSelected, toggleBatchMatches, batchBusy,
-    batchConnection, batchConfigLoading, batchConfigError, batchScope, batchShots,
+    batchConnection, batchConfigLoading, batchConfigError, lowCpu, retryLowCpu, batchScope, batchShots,
     useLatestVideos, batchHistory, batchId,
     batchDetails, batchRefreshError, batchResult, activeBatch,
     batchHistoryError, overviewBatch, queuedBatches,

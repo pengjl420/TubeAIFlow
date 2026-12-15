@@ -12,7 +12,7 @@ from sqlmodel import SQLModel
 from app.infrastructure.video_production_triggers import install_video_production_triggers
 from app.shared.time import utc_now_iso
 
-LATEST_SCHEMA_VERSION = 69
+LATEST_SCHEMA_VERSION = 71
 BASELINE_SCHEMA_VERSION = 43
 
 _COMPUTE_POWER_CONFLICT_TRIGGER = """
@@ -344,10 +344,18 @@ def _upgrade_60_onward(connection, version: int) -> None:
                 f"INSERT INTO cloud_voice_batches ({columns}) SELECT {columns} FROM temp.voice_batches_v68"
             )
             connection.exec_driver_sql("DROP TABLE temp.voice_batches_v68")
+    elif version == 70 and "low_cpu" not in _columns(connection, "shot_media_batches"):
+        connection.exec_driver_sql("ALTER TABLE shot_media_batches ADD COLUMN low_cpu BOOLEAN")
+    elif version == 71:
+        columns = _columns(connection, "shot_media_batches")
+        for name in ("merge_method", "merge_reason"):
+            if name not in columns:
+                connection.exec_driver_sql(f"ALTER TABLE shot_media_batches ADD COLUMN {name} VARCHAR")
+        # pending_export_cleanup is created by metadata.create_all in this transaction.
 
 
 def bootstrap_or_upgrade(connection, *, target_version: int, validate_fn) -> None:
-    """Create the current baseline schema on empty DBs or apply incremental v44–v69 steps."""
+    """Create the current baseline schema on empty DBs or apply incremental v44–v71 steps."""
     if target_version < BASELINE_SCHEMA_VERSION:
         raise ValueError(
             f"Legacy schema targets below v{BASELINE_SCHEMA_VERSION} are no longer supported "

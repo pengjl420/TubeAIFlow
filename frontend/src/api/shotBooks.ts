@@ -102,8 +102,11 @@ export const renameBook = async (id: string, projectTitle: string) =>
 export const saveBookReleaseDate = async (id: string, releaseDate: string | null) =>
   unwrap<{ release_date: string | null }>(await apiClient.patch(bookPath(id) + '/release-date', { release_date: releaseDate }))
 export const getShot = async (id: string, shot: string) => unwrap<ShotDetails>(await apiClient.get(shotPath(id, shot)))
-interface DeleteResult { unconfirmed_remote: number }
-async function deleteContent(path: string, terminateTasks: boolean) {
+export const pendingExportCleanup = async () => unwrap<number>(await apiClient.get('/shot-books/export-cache/abandoned'))
+export const retryExportCleanup = async () =>
+  unwrap<number>(await apiClient.post('/shot-books/export-cache/abandoned/retry', undefined, { timeout: 120000 }))
+interface DeleteResult { unconfirmed_remote: number, pending_cleanup?: number }
+async function deleteContent(path: string, terminateTasks: boolean): Promise<DeleteResult> {
   const result = unwrap<true | DeleteResult>(await apiClient.delete(path, {
     params: { terminate_tasks: terminateTasks },
     timeout: 120000,
@@ -163,6 +166,7 @@ export interface MediaBatch {
   error: string
   created_at: number
   elapsed_ms: number
+  merge_progress?: string | null
   merge_elapsed_ms: number | null
   duration_ms: number | null
 }
@@ -180,6 +184,14 @@ export interface MediaBatchQueue {
 }
 interface BatchStage { status: string; error: string; elapsed_ms: number | null }
 export interface MediaBatchDetails extends MediaBatch {
+  low_cpu?: boolean
+  has_cache?: boolean
+  cache_bytes?: number | null
+  merge_warning?: string | null
+  merge_method?: 'copy' | 'transcode' | 'recovered' | null
+  merge_reason?: string | null
+  video_available?: boolean
+  cleaning?: boolean
   image_elapsed_ms: number | null
   video_elapsed_ms: number | null
   items: { shot_id: string; reuse_shot_id?: string; image: BatchStage | null; video: BatchStage | null }[]
@@ -188,7 +200,7 @@ export interface MediaBatchDetails extends MediaBatch {
 export const getBookProduction = async (book: string) =>
   unwrap<ProductionAssociation | null>(await apiClient.get(`${bookPath(book)}/production-link`))
 export const createMediaBatch = async (book: string, input: ShotImageRequest & {
-  shot_ids?: string[], use_linked_narration?: boolean, link_production?: boolean
+  shot_ids?: string[], low_cpu?: boolean, use_linked_narration?: boolean, link_production?: boolean
 }) =>
   unwrap<MediaBatch>(await apiClient.post(mediaBatches(book), input, { timeout: 120000 }))
 export const listMediaBatches = async (book: string) =>
@@ -202,8 +214,10 @@ export const saveMediaBatchQueue = async (batchIds: string[], queueVersion: stri
 export const getMediaBatch = async (book: string, id: string) =>
   unwrap<MediaBatchDetails>(await apiClient.get(`${mediaBatches(book)}/${encodeURIComponent(id)}`))
 export const updateMediaBatch = async (book: string, id: string, action: 'pause' | 'resume' | 'merge',
-  input?: { use_latest_videos?: boolean }) =>
+  input?: { use_latest_videos?: boolean, low_cpu?: boolean }) =>
   unwrap<MediaBatch>(await apiClient.post(`${mediaBatches(book)}/${encodeURIComponent(id)}/${action}`, input))
+export const clearExportCache = async (book: string, id: string) =>
+  unwrap<boolean>(await apiClient.delete(`${mediaBatches(book)}/${encodeURIComponent(id)}/export-cache`))
 export const mediaBatchVideoUrl = (book: string, id: string) =>
   withApiAuthUrl(`${API_BASE_URL}${mediaBatches(book)}/${encodeURIComponent(id)}/video`)
 export interface ShotImageConnection extends Partial<SavedImageWorkflow & SavedVideoWorkflow> {

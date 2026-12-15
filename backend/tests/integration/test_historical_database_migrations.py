@@ -169,6 +169,28 @@ class DatabaseSchemaTests(unittest.TestCase):
             finally:
                 engine.dispose()
 
+    def test_batch_cpu_migration_rollback(self):
+        engine = create_sqlalchemy_engine("sqlite://")
+        with patch.object(database, "engine", engine):
+            database._apply_migrations(target_version=69)
+            with engine.begin() as conn:
+                for column in ("low_cpu", "merge_method", "merge_reason"):
+                    conn.exec_driver_sql(f"ALTER TABLE shot_media_batches DROP COLUMN {column}")
+                conn.exec_driver_sql("DROP TABLE pending_export_cleanup")
+
+            def columns():
+                return {c["name"] for c in inspect(engine).get_columns("shot_media_batches")}
+
+            with patch.object(database, "_validate_database", side_effect=RuntimeError("rollback")):
+                with self.assertRaisesRegex(RuntimeError, "rollback"):
+                    database._apply_migrations()
+            added = {"low_cpu", "merge_method", "merge_reason"}
+            self.assertFalse(columns() & added)
+            self.assertFalse(inspect(engine).has_table("pending_export_cleanup"))
+            database._apply_migrations()
+            self.assertTrue(added <= columns())
+            self.assertTrue(inspect(engine).has_table("pending_export_cleanup"))
+
     def test_voice_batch_migration_preserves_remote_prompt_and_rolls_back(self):
         engine = create_sqlalchemy_engine("sqlite://")
         event.listen(engine, "connect", database._enable_sqlite_foreign_keys)

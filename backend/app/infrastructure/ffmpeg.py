@@ -1,9 +1,13 @@
+import errno
 import json
 import logging
 import os
 import re
 import shutil
 import subprocess
+import threading
+import time
+from collections import deque
 from pathlib import Path
 
 from app.config import get_settings
@@ -28,7 +32,7 @@ def supports_movie_timescale(executable: str | Path) -> bool | None:
     return "-movie_timescale" in result.stdout
 
 
-def run_ffmpeg(args: list[str], project_id: str | None = None) -> None:
+def run_ffmpeg(args: list[str], project_id: str | None = None, *, monitor_directory: Path | None = None) -> None:
     settings = get_settings()
     command = [_resolve_tool(settings.ffmpeg_path), *args]
     try:
@@ -45,6 +49,8 @@ def run_ffmpeg(args: list[str], project_id: str | None = None) -> None:
                 logger.error("FFmpeg failed: %s", result.stderr)
                 raise RuntimeError(result.stderr.strip() or "FFmpeg command failed")
             return
+        if monitor_directory is not None:
+            command[1:1] = ["-nostats", "-progress", "pipe:1"]
         process = subprocess.Popen(
             command, start_new_session=os.name == "posix",
             stdout=subprocess.PIPE,
@@ -57,13 +63,77 @@ def run_ffmpeg(args: list[str], project_id: str | None = None) -> None:
         raise RuntimeError(f"FFmpeg executable was not found: {command[0]}") from exc
     task_control.register_process(project_id, process)
     try:
-        stdout, stderr = process.communicate()
+        if monitor_directory is not None:
+            stderr = _wait_for_export(process, monitor_directory, Path(args[-1]) if args[-1] != "-" else None)
+        else:
+            _, stderr = process.communicate()
     finally:
         task_control.unregister_process(project_id, process)
     task_control.check_cancelled(project_id)
     if process.returncode != 0:
         logger.error("FFmpeg failed: %s", stderr)
+        if monitor_directory is not None:
+            for marker, code in (("no space left", errno.ENOSPC), ("file too large", errno.EFBIG),
+                                 ("permission denied", errno.EACCES), ("input/output error", errno.EIO)):
+                if marker in stderr.lower():
+                    raise OSError(code, os.strerror(code))
         raise RuntimeError(stderr.strip() or "FFmpeg command failed")
+
+
+class ExportStalled(TimeoutError):
+    """FFmpeg stopped advancing during local export."""
+
+
+def _wait_for_export(process, directory: Path, output: Path | None, *, idle_timeout=300) -> str:
+    last_change = time.monotonic()
+    errors = deque(maxlen=64)
+
+    def read_progress():
+        nonlocal last_change
+        previous = {}
+        with process.stdout as stream:
+            for line in stream:
+                key, _, value = line.strip().partition("=")
+                if key in {"frame", "out_time_us", "total_size"} and previous.get(key) != value:
+                    previous[key] = value
+                    last_change = time.monotonic()
+
+    def read_errors():
+        with process.stderr as stream:
+            for line in stream:
+                errors.append(line[-2048:])
+
+    readers = [threading.Thread(target=target, daemon=True) for target in (read_progress, read_errors)]
+    for reader in readers:
+        reader.start()
+    last_write = None
+    try:
+        while True:
+            try:
+                process.wait(timeout=min(2, idle_timeout))
+                break
+            except subprocess.TimeoutExpired:
+                if shutil.disk_usage(directory).free < 512 << 20:
+                    raise OSError(errno.ENOSPC, "Insufficient free space during export")
+                # faststart can keep rewriting a large MP4 after the last encoded frame.
+                if output is not None:
+                    try:
+                        info = output.stat()
+                        current = (info.st_size, info.st_mtime_ns)
+                        if current != last_write:
+                            last_change = time.monotonic()
+                            last_write = current
+                    except FileNotFoundError:
+                        pass
+                if time.monotonic() - last_change >= idle_timeout:
+                    raise ExportStalled("FFmpeg export stalled")
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+        for reader in readers:
+            reader.join()
+    return "".join(errors)
 
 
 def probe_duration(audio_path: Path) -> float:
@@ -381,3 +451,51 @@ def _path_is_file(path: Path) -> bool:
         return path.is_file()
     except OSError:
         return False
+
+
+def media_rows(path: Path, entries: str, project_id: str, *, video_only=False, idle_timeout=60):
+    """Stream ffprobe rows without buffering an entire feature-length packet list."""
+    command = [_resolve_tool(get_settings().ffprobe_path), "-v", "error", "-protocol_whitelist", "file"]
+    if video_only:
+        command += ["-select_streams", "v:0"]
+    command += ["-show_data_hash", "sha256", "-show_entries", entries, "-of", "compact", str(path)]
+    with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                          start_new_session=os.name == "posix",
+                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) as proc:
+        stopped = threading.Event()
+        expired = threading.Event()
+        last_row = time.monotonic()
+
+        def watchdog():
+            while not stopped.wait(min(1, idle_timeout)):
+                if time.monotonic() - last_row >= idle_timeout:
+                    if proc.poll() is None:
+                        expired.set()
+                        proc.kill()
+                    return
+
+        monitor = threading.Thread(target=watchdog, daemon=True)
+        monitor.start()
+        try:
+            task_control.register_process(project_id, proc)
+            for line in proc.stdout:
+                last_row = time.monotonic()
+                task_control.check_cancelled(project_id)
+                kind, *fields = line.decode("utf-8", "replace").strip().split("|")
+                yield kind, dict(field.split("=", 1) for field in fields)
+            task_control.check_cancelled(project_id)
+            try:
+                code = proc.wait(timeout=5)
+            except subprocess.TimeoutExpired as exc:
+                raise TimeoutError(errno.ETIMEDOUT, "ffprobe exit timeout") from exc
+            task_control.check_cancelled(project_id)
+            if expired.is_set():
+                raise TimeoutError(errno.ETIMEDOUT, "ffprobe idle timeout")
+            if code:
+                raise ValueError("无法验证视频时间戳。")
+        finally:
+            stopped.set()
+            monitor.join()
+            if proc.poll() is None:
+                proc.kill()
+            task_control.unregister_process(project_id, proc)

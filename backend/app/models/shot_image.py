@@ -91,6 +91,16 @@ class ShotImageJob(SQLModel, table=True):
     created_at: str = Field(default_factory=utc_now_iso)
 
 
+class PendingExportCleanup(SQLModel, table=True):
+    """Only retain the identifiers needed to locate an abandoned export."""
+    __tablename__ = "pending_export_cleanup"
+
+    id: str = Field(primary_key=True)
+    book_id: str
+    workspace: str
+    archive_name: str
+
+
 class ShotMediaBatch(SQLModel, table=True):
     __tablename__ = "shot_media_batches"
     __table_args__ = (
@@ -114,6 +124,9 @@ class ShotMediaBatch(SQLModel, table=True):
     status: str = "images"
     queue_sequence: int = Field(default=0, sa_column_kwargs={"server_default": "0"})
     paused: bool = Field(default=False, sa_column_kwargs={"server_default": "0"})
+    low_cpu: bool | None = None
+    merge_method: str | None = None
+    merge_reason: str | None = None
     items_json: str = "[]"
     narration_id: str | None = None
     voice_audio_sha256: str = Field(default="", sa_column_kwargs={"server_default": ""})

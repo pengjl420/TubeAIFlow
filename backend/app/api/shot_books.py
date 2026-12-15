@@ -1,3 +1,4 @@
+from contextlib import ExitStack
 import json
 import time
 from collections import defaultdict
@@ -28,12 +29,14 @@ from app.integrations.comfyui import MAX_IMAGE_BYTES
 from app.models.shot_book import (
     BookAsset, BookAssetImage, BookCue, BookIssue, BookShot, BookShotAsset, BookShotCue, ShotBook, ShotFields,
 )
-from app.models.shot_image import ACTIVE_ASSET_STATUSES, BATCH_RUNNING_STATUSES, ShotImageJob, ShotMediaBatch
+from app.models.shot_image import (
+    ACTIVE_ASSET_STATUSES, BATCH_RUNNING_STATUSES, PendingExportCleanup, ShotImageJob, ShotMediaBatch,
+)
 from app.models.video_plan import VideoPlan
 from app.models.video_production import VideoProduction
 from app.models.voice_generation import VoiceGenerationTask
 from app.services.shot_image_queue import cancel_remote, image_path, inspect_image, queued_batch_positions
-from app.services.shot_media_delivery import merge_process_id
+from app.services.shot_media_delivery import merge_process_id, retry_abandoned
 from app.services.shot_references import describe_asset, image_status, load_references, reference_path, store_reference
 from app.services.shot_output_paths import book_archive_name, book_archive_path
 from app.services.shot_book_import import MAX_FILE_SIZE, parse_shot_book
@@ -292,14 +295,19 @@ def _delete_book_content(session: Session, book_id: str, shot_id: str | None = N
         ).order_by(BookShot.shot_order)).first()
         if reused_by:
             raise HTTPException(409, f"镜头 {reused_by} 正在复用此镜头，请先删除复用镜头。")
+    statuses = ("queued", "images", "videos", "merge_pending", "merging", "merge_failed")
+    if shot_id is None:
+        statuses += ("succeeded",)
     batches = session.exec(select(ShotMediaBatch).where(
         ShotMediaBatch.book_id == book_id,
-        ShotMediaBatch.status.in_(("queued", "images", "videos", "merge_pending", "merging", "merge_failed")),
+        ShotMediaBatch.status.in_(statuses),
     )).all()
     if shot_id is not None:
         batches = [batch for batch in batches if any(item["shot_id"] == shot_id for item in json.loads(batch.items_json))]
-    else:
-        batches = [batch for batch in batches if batch.status != "merge_failed"]
+    cached = [batch for batch in batches if batch.status in ("merge_failed", "merge_pending", "merging", "succeeded")]
+    if shot_id is None:
+        batches = [batch for batch in batches if batch.status not in ("merge_failed", "succeeded")]
+    abandoned = [batch.id for batch in cached]
     batch_ids = [batch.id for batch in batches]
     jobs = select(ShotImageJob.id, ShotImageJob.port, ShotImageJob.prompt_id, ShotImageJob.status).where(
         ShotImageJob.book_id == book_id,
@@ -335,16 +343,25 @@ def _delete_book_content(session: Session, book_id: str, shot_id: str | None = N
         for model in (ShotMediaBatch, BookAssetImage, BookAsset, BookCue, BookShot):
             session.exec(delete(model).where(model.book_id == book_id))
     session.delete(target)
-    session.commit()
-    if not terminate_tasks:
-        return {"success": True, "data": True}
-    for batch_id in merging:
-        process_runner.cancel(merge_process_id(batch_id))
+    for batch in cached:
+        session.add(PendingExportCleanup(id=batch.id, book_id=batch.book_id, workspace=batch.workspace,
+                                         archive_name=batch.archive_name))
+    # Commit deletion and signal cancellation before a worker can replace the MP4.
+    with ExitStack() as guards:
+        for batch_id in sorted(merging):
+            guards.enter_context(process_runner.publication_lock(merge_process_id(batch_id)))
+        session.commit()
+        for batch_id in merging:
+            process_runner.cancel(merge_process_id(batch_id))
     unconfirmed = sum(
         not cancel_remote(session, job.port, job.prompt_id)
         for job in active_jobs if job.status in ("submitting", "remote", "waiting_remote", "submission_unknown")
     )
-    return {"success": True, "data": {"unconfirmed_remote": unconfirmed}}
+    pending = retry_abandoned(session, abandoned) if abandoned else 0
+    result = {"unconfirmed_remote": unconfirmed}
+    if pending:
+        result["pending_cleanup"] = pending
+    return {"success": True, "data": result if terminate_tasks or pending else True}
 
 
 ASSETS = "/{book_id}/assets"

@@ -491,8 +491,8 @@ class InvalidVideo(ValueError):
     pass
 
 
-def video_record(path: Path) -> dict:
-    media = probe_media(path)
+def video_record(path: Path, *, timeout: float | None = None) -> dict:
+    media = probe_media(path) if timeout is None else probe_media(path, timeout=timeout)
     width, height = media["width"], media["height"]
     if (width is None or height is None or not width > height > 0
             or media["sample_aspect_ratio"] not in (None, "N/A", "1:1")

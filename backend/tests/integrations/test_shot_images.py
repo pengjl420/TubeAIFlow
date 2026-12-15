@@ -1,3 +1,4 @@
+import errno
 import hashlib
 import io
 import json
@@ -33,7 +34,7 @@ from app.models.cloud_gpu import CloudGPUInstance
 from app.models.shot_book import (
     BookAsset, BookAssetImage, BookCue, BookIssue, BookShot, BookShotAsset, BookShotCue, ShotBook, ShotFields,
 )
-from app.models.shot_image import ShotGenerationDefaults, ShotImageConnection, ShotImageJob, ShotMediaBatch
+from app.models.shot_image import PendingExportCleanup, ShotGenerationDefaults, ShotImageConnection, ShotImageJob, ShotMediaBatch
 from app.models.video_plan import VideoPlan
 from app.models.video_production import VideoProduction, VideoProductionEvent
 from app.models.voice_generation import VoiceGenerationTask
@@ -44,7 +45,7 @@ from app.services import shot_image_queue as queue
 def setup(tmp_path, monkeypatch):
     engine = create_engine(f"sqlite:///{tmp_path / 'db.sqlite'}")
     for model in (VideoPlan, VoiceGenerationTask, ShotBook, BookShot, BookAsset, BookAssetImage, BookShotAsset, BookCue, BookShotCue, BookIssue,
-                  ShotImageConnection, ShotGenerationDefaults, ShotImageJob, ShotMediaBatch, CloudGPUInstance,
+                  ShotImageConnection, ShotGenerationDefaults, ShotImageJob, ShotMediaBatch, PendingExportCleanup, CloudGPUInstance,
                   VideoProduction, VideoProductionEvent):
         model.__table__.create(engine)
     with Session(engine) as session:
@@ -243,7 +244,12 @@ def test_delete_shot_and_book_respect_dependencies_and_keep_local_files(setup, t
     assert api.delete(f"{book_url}/shots/s1").status_code == 409
     assert api.delete(book_url).status_code == 409
     with Session(engine) as session:
-        session.get(ShotMediaBatch, "batch").status = "succeeded"
+        batch = session.get(ShotMediaBatch, "batch")
+        batch.status = "succeeded"
+        cache = delivery.export_cache_dir(delivery.batch_video_path(batch))
+        cache.mkdir(parents=True)
+        stale = cache / "000000.mov"
+        stale.touch()
         session.commit()
 
     assert api.delete(f"{book_url}/shots/s2").status_code == 200
@@ -265,7 +271,9 @@ def test_delete_shot_and_book_respect_dependencies_and_keep_local_files(setup, t
     with Session(engine) as session:
         session.get(ShotImageJob, "job").status = "succeeded"
         session.commit()
+    assert stale.exists()
     assert api.delete(book_url).status_code == 200
+    assert not stale.exists()
     assert api.get(book_url).status_code == 404
     assert api.get("/api/shot-books").json()["data"] == []
     with Session(engine) as session:
@@ -357,7 +365,9 @@ def test_terminate_and_delete_book_signals_running_merge(setup, monkeypatch, tmp
     def merge(_paths, _output, process_id, **_timing):
         book_url = "/api/shot-books/book"
         assert api.delete(book_url).json()["code"] == "SHOT_DELETE_REQUIRES_TERMINATION"
-        assert api.delete(book_url, params={"terminate_tasks": True}).json()["data"] == {"unconfirmed_remote": 0}
+        assert api.delete(book_url, params={"terminate_tasks": True}).json()["data"] == {
+            "unconfirmed_remote": 0, "pending_cleanup": 1,
+        }
         delivery.process_runner.check_cancelled(process_id)
         pytest.fail("Merge did not receive the cancellation signal")
 
@@ -367,6 +377,7 @@ def test_terminate_and_delete_book_signals_running_merge(setup, monkeypatch, tmp
         assert session.get(ShotBook, "book") is None
         assert session.get(ShotMediaBatch, "batch") is None
         assert session.get(ShotImageJob, "video") is None
+        assert session.get(PendingExportCleanup, "batch") is None
 
 
 def check(api, **extra):
@@ -1614,9 +1625,43 @@ def test_media_batch_waits_for_every_image_and_preserves_order_through_merge(set
     with Session(engine) as session:
         assert delivery._process_merge(session)
     assert api.get(f"{url}/{batch_id}").json()["data"]["status"] == "merge_failed"
-    assert api.post(f"{url}/{batch_id}/merge").status_code == 200
+    assert not api.get(batch_url).json()["data"]["video_available"]
+    assert api.get(f"{batch_url}/video").status_code == 404
+    with Session(engine) as session:
+        cache = delivery.export_cache_dir(delivery.batch_video_path(session.get(ShotMediaBatch, batch_id)))
+    cache.mkdir(parents=True, exist_ok=True)
+    (cache / "000000.mov").write_bytes(b"cached")
+    (cache / "notes.txt").touch()
+    assert api.get(batch_url).json()["data"]["has_cache"]
+    assert api.get(batch_url).json()["data"]["cache_bytes"] == 6
+    with monkeypatch.context() as patch:
+        def broken_path(_batch):
+            raise ValueError("invalid archive")
+        patch.setattr(delivery, "batch_video_path", broken_path)
+        assert api.get(batch_url).json()["data"]["cache_bytes"] is None
+        assert api.delete(f"{batch_url}/export-cache").status_code == 409
+    with monkeypatch.context() as patch:
+        remove = delivery.shot_export.remove_cache
+        def while_cleaning(directory, output):
+            with Session(engine) as writer:
+                database.begin_immediate(writer)
+                writer.rollback()
+            assert api.post(f"{batch_url}/merge").status_code == 409
+            assert api.delete(f"{batch_url}/export-cache").status_code == 409
+            remove(directory, output)
+        patch.setattr(delivery.shot_export, "remove_cache", while_cleaning)
+        assert api.delete(f"{batch_url}/export-cache").status_code == 200
+    assert api.get(batch_url).json()["data"]["cache_bytes"] == 0
+    assert (cache / "notes.txt").exists() and not (cache / "000000.mov").exists()
+    (cache / "notes.txt").unlink()
+    assert api.post(f"{batch_url}/merge", json={"low_cpu": True}).status_code == 200
+    assert api.delete(f"{batch_url}/export-cache").status_code == 409
+    assert api.get(batch_url).json()["data"]["low_cpu"]
 
-    def merge(paths, output, _process_id, *, items):
+    def merge(paths, output, _process_id, *, items, low_cpu=None):
+        assert low_cpu is True
+        delivery.shot_export.decisions[_process_id] = ("transcode", "第 1 镜视频含 B 帧")
+        assert api.get(batch_url).json()["data"]["merge_method"] == "transcode"
         assert paths == archived_videos
         assert output.name == f"Example__{batch_id}.mp4"
         assert {path.parent for path in paths} == {output.parent / "视频"}
@@ -1626,10 +1671,13 @@ def test_media_batch_waits_for_every_image_and_preserves_order_through_merge(set
         return 2000
 
     monkeypatch.setattr(delivery, "_merge_clips", merge)
-    with Session(engine) as session:
+    with monkeypatch.context() as patch, Session(engine) as session:
+        patch.setattr(delivery.shot_export, "remove_cache", while_cleaning)
         assert delivery._process_merge(session)
     details = api.get(f"{url}/{batch_id}").json()["data"]
     assert details["status"] == "succeeded" and details["duration_ms"] == 2000
+    assert details["merge_method"] == "transcode" and "B 帧" in details["merge_reason"]
+    assert details["video_available"]
     assert api.post(f"{batch_url}/pause").status_code == 409
     assert details["elapsed_ms"] >= details["merge_elapsed_ms"] >= 0
     assert details["image_elapsed_ms"] == 3000
@@ -1642,8 +1690,34 @@ def test_media_batch_waits_for_every_image_and_preserves_order_through_merge(set
         legacy.narration_id = "missing-file"
         session.commit()
     assert api.post(f"{batch_url}/merge").status_code == 200
+
+    assert api.get(batch_url).json()["data"]["merge_method"] is None
+    with monkeypatch.context() as patch, Session(engine) as session:
+        patch.setattr(delivery, "_merge_clips", failed_merge)
+        assert delivery._process_merge(session)
+    failed = api.get(batch_url).json()["data"]
+    assert failed["status"] == "merge_failed" and failed["video_available"]
+    assert api.get(f"{batch_url}/video").content == b"merged mp4"
+    assert api.post(f"{batch_url}/merge").status_code == 200
+
+    def superseded(paths, output, project, *, items, low_cpu=None):
+        cache = delivery.export_cache_dir(output)
+        cache.mkdir(exist_ok=True)
+        with Session(engine) as other:
+            batch = other.get(ShotMediaBatch, batch_id)
+            batch.status = "merge_pending"
+            other.commit()
+        return 2000
+
+    monkeypatch.setattr(delivery, "_merge_clips", superseded)
     with Session(engine) as session:
         assert delivery._process_merge(session)
+        cache = delivery.export_cache_dir(delivery.batch_video_path(session.get(ShotMediaBatch, batch_id)))
+        assert cache.is_dir()
+    monkeypatch.setattr(delivery, "_merge_clips", merge)
+    with Session(engine) as session:
+        assert delivery._process_merge(session)
+    assert not cache.exists()
     assert api.get(f"{batch_url}/video").content == b"merged mp4"
     assert api.post(f"{queued_url}/pause").json()["data"]["paused"] is True
     assert not process(engine)
@@ -2145,3 +2219,597 @@ def test_project_resolution_can_change_and_reset(setup):
         assert api.patch(url + "/video-resolution", json={"video_resolution": "721x480"}).status_code == 422
         assert api.get(url).json()["data"]["book"]["video_resolution"] == size
         assert api.get("/api/shot-books/other").json()["data"]["book"]["video_resolution"] == ""
+
+
+def test_export_stream_copy_and_resume(tmp_path, monkeypatch):
+    settings = ffmpeg.get_settings()
+    if not all(shutil.which(path) for path in (settings.ffmpeg_path, settings.ffprobe_path)):
+        pytest.skip("FFmpeg and ffprobe required")
+    source = tmp_path / "中文 '镜头.mp4"
+    ffmpeg.run_ffmpeg(["-f", "lavfi", "-i", "testsrc2=s=96x64:r=30", "-frames:v", "30",
+                       "-c:v", "libx264", "-bf", "0", str(source)])
+    items = [dict(start_ms=i*1000, end_ms=(i+1)*1000, shot_id=str(i)) for i in range(2)]
+    calls = []
+    def track(args, project_id, **kwargs):
+        if "null" in args:
+            assert args[args.index("-threads") + 1] == ("1" if items[0].get("low_cpu") else "2")
+        if "libx264" in args:
+            expected = ["1", "2"] if items[0].get("low_cpu") else ["2", "0"]
+            assert [args[i + 1] for i, opt in enumerate(args) if opt == "-threads"] == expected
+        if "-c:v" in args:
+            calls.append(args[args.index("-c:v")+1])
+        ffmpeg.run_ffmpeg(args, project_id=project_id, **kwargs)
+    monkeypatch.setattr(delivery, "run_ffmpeg", track)
+    output = tmp_path / "成片.mp4"
+    def render():
+        return delivery._merge_clips([source, source], output, "shot-media-merge:resume", items=items)
+    assert render() == 2000
+    # Older FFprobe builds cannot prove progressive scan for this fixture.
+    # Exercise the native fallback, then supply only that known fixture property
+    # to exercise the full copy/resume path with the same real FFmpeg.
+    if calls != ["copy"]:
+        assert calls == ["libx264", "libx264", "copy"]
+        assert "逐行扫描" in delivery.shot_export.decisions["shot-media-merge:resume"][1]
+        def progressive_rows(*args, **kwargs):
+            from contextlib import closing
+            with closing(ffmpeg.media_rows(*args, **kwargs)) as rows:
+                for kind, row in rows:
+                    if kind == "stream" and row.get("field_order") in ("unknown", None):
+                        row["field_order"] = "progressive"
+                    yield kind, row
+        monkeypatch.setattr(delivery.shot_export, "media_rows", progressive_rows)
+        delivery.shot_export.remove_cache(delivery.export_cache_dir(output), output)
+        output.unlink()
+        calls.clear()
+        assert render() == 2000
+    assert calls == ["copy"]
+    assert delivery.shot_export.decisions["shot-media-merge:resume"] == ("copy", "")
+    original_publish = delivery._publish
+    for error in (errno.EFBIG, errno.ENOSPC, errno.EACCES, errno.EIO):
+        def storage_failure(directory, suffix, *args):
+            if suffix == "mp4":
+                raise OSError(error, "storage failure")
+            return original_publish(directory, suffix, *args)
+
+        output.unlink(missing_ok=True)
+        with monkeypatch.context() as patch:
+            patch.setattr(delivery, "_publish", storage_failure)
+            if error in (errno.EFBIG, errno.ENOSPC):
+                assert render() == 2000
+            else:
+                with pytest.raises(OSError) as failure:
+                    render()
+                assert failure.value.errno == error
+    items[0]["low_cpu"] = True
+    calls.clear()
+    assert render() == 2000
+    assert calls == ["copy"]
+
+
+    def reject_direct(directory, suffix, *args):
+        if suffix == "mp4":
+            raise RuntimeError("unsupported packet layout")
+        return original_publish(directory, suffix, *args)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(delivery, "_publish", reject_direct)
+        items[0]["low_cpu"] = True
+        calls.clear()
+        output.unlink()
+        assert render() == 2000
+        assert calls == ["libx264", "libx264", "copy"]
+    # Enough space for actual MOVs, far less than twice the source size.
+    from types import SimpleNamespace
+    monkeypatch.setattr(shutil, "disk_usage", lambda _: SimpleNamespace(free=(2 << 30) + 500_000))
+    with source.open("ab") as stream:
+        stream.write((1_000_000).to_bytes(4, "big") + b"free" + bytes(999_992))
+    calls.clear()
+    items[0]["low_cpu"] = True
+    assert render() == 2000
+    assert calls == ["libx264", "libx264", "copy"]
+    items[0]["video_resolution"] = "320x180"
+    items[0]["low_cpu"] = True
+    calls.clear()
+    def interrupted(args, project_id, **kwargs):
+        if calls:
+            raise delivery.process_runner.TaskCancelledError()
+        track(args, project_id, **kwargs)
+    monkeypatch.setattr(delivery, "run_ffmpeg", interrupted)
+    with pytest.raises(delivery.process_runner.TaskCancelledError):
+        render()
+    assert ffmpeg.probe_media(output)["width"] == 96
+    monkeypatch.setattr(delivery, "run_ffmpeg", track)
+    calls.clear()
+    assert render() == 2000
+    assert calls == ["libx264", "copy"]
+    calls.clear()
+    assert render() == 2000 and not calls  # published before database commit
+    output.unlink()
+    (delivery.export_cache_dir(output) / "000000.mov").write_bytes(b"broken")
+    calls.clear()
+    assert render() == 2000
+    assert calls == ["libx264", "copy"]
+
+    items[0]["low_cpu"] = False
+    calls.clear()
+    assert render() == 2000
+    assert calls == ["libx264", "libx264", "copy"]
+
+
+def test_export_cache_polling(tmp_path, monkeypatch):
+    export = delivery.shot_export
+    clip = tmp_path / "000000.mov"
+    clip.write_bytes(b"123")
+    from types import SimpleNamespace
+    clock = SimpleNamespace(monotonic=lambda: 1)
+    monkeypatch.setattr(export, "time", clock)
+    scans = []
+    original = export.cache_files
+    def observe(path):
+        scans.append(path)
+        return original(path)
+    monkeypatch.setattr(export, "cache_files", observe)
+    assert export.cache_info(tmp_path)[0] == export.cache_info(tmp_path)[0] == 3
+    assert scans == [tmp_path]
+    clip.write_bytes(b"12345")
+    clock.monotonic = lambda: 32
+    assert export.cache_info(tmp_path)[0] == 5
+    clip.unlink()
+    clock.monotonic = lambda: 63
+    assert export.cache_info(tmp_path)[0] == 0
+
+
+def test_export_dynamic_forecast(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    export = delivery.shot_export
+    monkeypatch.setattr(shutil, "disk_usage", lambda _: SimpleNamespace(free=(2 << 30) + 1000))
+    export.update_forecast(tmp_path, "forecast", 400, 100, 400, 100)
+    assert "forecast" in export.warnings
+    export.update_forecast(tmp_path, "forecast", 450, 50, 450, 150)
+    assert "forecast" not in export.warnings
+    export.update_forecast(tmp_path, "forecast", 400, 3600, 1 << 30, 1800)
+    assert export.warnings.pop("forecast")
+
+
+def test_export_space_guard(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    monkeypatch.setattr(shutil, "disk_usage", lambda _: SimpleNamespace(free=3 << 30))
+    delivery.shot_export.check_space(tmp_path, 1 << 30)
+    with pytest.raises(ValueError, match="空间不足"):
+        delivery.shot_export.check_space(tmp_path, 2 << 30)
+
+
+def test_export_corrupt_slice_and_rotation(tmp_path):
+    settings = ffmpeg.get_settings()
+    if not all(shutil.which(path) for path in (settings.ffmpeg_path, settings.ffprobe_path)):
+        pytest.skip("FFmpeg and ffprobe required")
+    source = tmp_path / "shot.mp4"
+    rotated = tmp_path / "rotated.mp4"
+    output = tmp_path / "result.mp4"
+    output.write_bytes(b"previous")
+    project = "shot-media-merge:strict"
+    export = delivery.shot_export
+    ffmpeg.run_ffmpeg(["-f", "lavfi", "-i", "testsrc2=s=96x64:r=30", "-frames:v", "30",
+                       "-c:v", "libx264", "-bf", "0", str(source)])
+    try:
+        ffmpeg.run_ffmpeg(["-display_rotation", "90", "-i", str(source), "-c", "copy", str(rotated)])
+    except RuntimeError:
+        ffmpeg.run_ffmpeg(["-y", "-i", str(source), "-c", "copy", "-metadata:s:v:0", "rotate=90", str(rotated)])
+    reasons = []
+    if not export.signature(source, 30, 96, 64, project, reasons=reasons):
+        assert "逐行扫描" in reasons[0]
+    reasons.clear()
+    assert not export.signature(rotated, 30, 96, 64, project, reasons=reasons)
+    assert "旋转" in reasons[0]
+    packet = list(ffmpeg.media_rows(source, "packet=pos,size", project))[10][1]
+    with source.open("r+b") as f:
+        f.seek(int(packet["pos"]) + 5)
+        f.write(bytes(int(packet["size"]) - 5))
+    with pytest.raises(ValueError, match="shot-11"):
+        delivery._merge_clips([source], output, project,
+                              items=[dict(start_ms=0, end_ms=1000, shot_id="shot-11")])
+    assert output.read_bytes() == b"previous"
+    assert not (delivery.export_cache_dir(output) / "published.json").exists()
+
+
+def test_export_cleanup_and_hash_cancel(tmp_path, monkeypatch):
+    output = tmp_path / "film[1].mp4"
+    cache = delivery.export_cache_dir(output)
+    staging = cache / "tmpabcdefgh"
+    staging.mkdir(parents=True)
+    stale = [staging / "000000.mp4", cache / ".000001.deadbeef.partial.mov",
+             tmp_path / ".film[1].deadbeef.partial.mp4"]
+    retained = [cache / "000001.mov", tmp_path / ".other.deadbeef.partial.mp4", staging / "user.txt"]
+    for path in stale + retained:
+        path.touch()
+    delivery.shot_export.clear_interrupted(cache, output, "test")
+    assert all(p.exists() for p in retained)
+    assert not any(p.exists() for p in stale)
+    output.write_bytes(bytes(3 << 20))
+    checks = []
+
+    def cancel(project):
+        checks.append(project)
+        if len(checks) == 2:
+            raise delivery.process_runner.TaskCancelledError()
+
+    monkeypatch.setattr(delivery.process_runner, "check_cancelled", cancel)
+    with pytest.raises(delivery.process_runner.TaskCancelledError):
+        delivery.shot_export.file_hash(output, "test")
+
+
+def test_export_cancel_before_replace(tmp_path):
+    runner = delivery.process_runner
+    project = delivery.merge_process_id("cancel-before-replace")
+    output = tmp_path / "film.mp4"
+    output.write_bytes(b"old")
+    runner.begin(project, "shot_media_merge")
+    ready = Event()
+    errors = []
+
+    def publish():
+        try:
+            with delivery.atomic_output_path(output, publish_guard=runner.publication_guard(project)) as part:
+                part.write_bytes(b"new")
+                ready.set()
+        except runner.TaskCancelledError:
+            errors.append("cancelled")
+
+    try:
+        with runner.publication_lock(project):
+            worker = Thread(target=publish)
+            worker.start()
+            assert ready.wait(5)
+            runner.cancel(project)
+        worker.join(5)
+        assert not worker.is_alive() and errors == ["cancelled"]
+        assert output.read_bytes() == b"old"
+        assert list(tmp_path.iterdir()) == [output]
+    finally:
+        runner.finish(project)
+
+
+def test_export_partial_size_and_cleanup(tmp_path):
+    export = delivery.shot_export
+    output = tmp_path / "film.mp4"
+    cache = delivery.export_cache_dir(output)
+    part = tmp_path / ".film.deadbeef.partial.mp4"
+    part.write_bytes(b"123")
+    assert export.cache_info(cache, output)[0] == 3
+    staging = cache / "tmpabcdefgh"
+    staging.mkdir(parents=True)
+    source = tmp_path / "original.mp4"
+    source.write_bytes(b"original")
+    (staging / "000001.mp4").hardlink_to(source)
+    part.unlink()
+    assert export.cache_info(cache, output) == (0, True)
+    part.write_bytes(b"123")
+    (cache / ".000001.deadbeef.partial.mov").write_bytes(b"1234")
+    (cache / ".000001.json.deadbeef.tmp").write_bytes(b"12")
+    (staging / ".clips.ffconcat.deadbeef.tmp").write_bytes(b"1")
+    notes = cache / ".notes.deadbeef.tmp"
+    notes.write_bytes(b"keep")
+    assert export.cache_info(cache, output)[0] == 10
+    export.remove_cache(cache, output)
+    assert not part.exists() and not staging.exists()
+    assert export.cache_info(cache, output)[0] == 0
+    assert source.read_bytes() == b"original" and notes.read_bytes() == b"keep"
+
+
+def test_export_build_digest_reuse(tmp_path, monkeypatch):
+    export = delivery.shot_export
+    tool = tmp_path / "ffmpeg"
+    tool.write_bytes(b"first")
+    calls = []
+    original = export.file_hash
+
+    def track(path, project):
+        calls.append(project)
+        return original(path, project)
+
+    monkeypatch.setattr(export, "file_hash", track)
+    first = export.build_digest(tool, "a")
+    assert first == export.build_digest(tool, "b")
+    tool.write_bytes(b"second")
+    assert first != export.build_digest(tool, "c")
+    assert calls == ["a", "c"]
+
+
+def test_export_probe_stall_and_cancel(tmp_path, monkeypatch):
+    import sys
+    import subprocess
+    runner = delivery.process_runner
+    spawn = subprocess.Popen
+    for cancel in (False, True):
+        project = f"probe-stall-{cancel}"
+        started = Event()
+        errors = []
+        processes = []
+
+        def stalled(command, **kwargs):
+            if "-show_entries" not in command:
+                return spawn(command, **kwargs)
+            proc = spawn([sys.executable, "-c", "import time; time.sleep(30)"], **kwargs)
+            processes.append(proc)
+            started.set()
+            return proc
+
+        def read():
+            try:
+                list(ffmpeg.media_rows(tmp_path, "packet=pts", project, idle_timeout=5 if cancel else 0.1))
+            except Exception as exc:
+                errors.append(exc)
+
+        monkeypatch.setattr(subprocess, "Popen", stalled)
+        runner.begin(project, "shot_media_merge")
+        try:
+            worker = Thread(target=read)
+            worker.start()
+            assert started.wait(3)
+            if cancel:
+                runner.cancel(project)
+            worker.join(15)
+            assert not worker.is_alive() and processes[0].poll() is not None
+            assert isinstance(errors[0], runner.TaskCancelledError if cancel else TimeoutError)
+        finally:
+            runner.finish(project)
+
+
+def test_export_discard_only_obsolete(tmp_path):
+    export = delivery.shot_export
+    clip = tmp_path / "000000.mov"
+    receipt = clip.with_suffix(".json")
+    clip.write_bytes(b"old")
+    receipt.write_text("{}")
+    export.discard_obsolete(clip, "a" * 64)
+    assert clip.exists()
+    receipt.write_text(json.dumps({"key": "a" * 64}))
+    export.discard_obsolete(clip, "a" * 64)
+    assert clip.exists()
+    export.discard_obsolete(clip, "b" * 64)
+    assert not clip.exists() and not receipt.exists()
+
+
+def test_export_windows_volume_limits(tmp_path, monkeypatch):
+    import ctypes
+    import sys
+    from types import SimpleNamespace
+
+    class Volume:
+        filesystem = "FAT32"
+
+        def GetVolumePathNameW(self, path, volume, size):
+            volume.value = path
+            return True
+
+        def GetVolumeInformationW(self, path, label, size, serial, length, flags, name, capacity):
+            name.value = self.filesystem
+            return True
+
+    kernel = Volume()
+    export = delivery.shot_export
+    with monkeypatch.context() as patch:
+        patch.setattr(sys, "platform", "win32")
+        patch.setattr(ctypes, "windll", SimpleNamespace(kernel32=kernel), raising=False)
+        export.check_file_limit(tmp_path, (1 << 32) - 1)
+        with pytest.raises(export.ExportLimitError):
+            export.check_file_limit(tmp_path, 1 << 32)
+        for kernel.filesystem in ("exFAT", "NTFS"):
+            export.check_file_limit(tmp_path, 1 << 32)
+
+
+@pytest.mark.parametrize("rate", [24, 30])
+def test_export_changed_source_never_commits_wrong_video(tmp_path, monkeypatch, rate):
+    settings = ffmpeg.get_settings()
+    if not all(shutil.which(path) for path in (settings.ffmpeg_path, settings.ffprobe_path)):
+        pytest.skip("FFmpeg and ffprobe required")
+    source = tmp_path / "source.mp4"
+    replacement = tmp_path / "replacement.mp4"
+    output = tmp_path / "film.mp4"
+    output.write_bytes(b"old")
+    for path, color in ((source, "red"), (replacement, "blue")):
+        ffmpeg.run_ffmpeg(["-f", "lavfi", "-i", f"color={color}:s=96x64:r={rate}:d=1",
+                           "-c:v", "libx264", "-bf", "0", str(path)])
+    original = source.read_bytes()
+    can_copy = delivery.shot_export.signature(source, 30, 96, 64, "swap") is not None
+    calls = []
+
+    def swap(args, **kwargs):
+        calls.append(args[args.index("-c:v") + 1] if "-c:v" in args else "decode")
+        if len(calls) == 1:
+            source.write_bytes(replacement.read_bytes())
+        ffmpeg.run_ffmpeg(args, **kwargs)
+
+    items = [dict(shot_id="a", start_ms=0, end_ms=1000)]
+    with monkeypatch.context() as patch:
+        patch.setattr(delivery, "run_ffmpeg", swap)
+        with pytest.raises(delivery.shot_export.InputChanged):
+            delivery._merge_clips([source], output, "swap", items=items)
+    assert calls == (["copy", "decode"] if can_copy else ["libx264"])
+    assert output.read_bytes() == b"old"
+    assert not list(delivery.export_cache_dir(output).glob("*.json"))
+    source.write_bytes(original)
+    assert delivery._merge_clips([source], output, "swap", items=items) == 1000
+
+
+def test_export_staging_cleanup_failure_preserves_success(tmp_path, monkeypatch, caplog):
+    settings = ffmpeg.get_settings()
+    if not all(shutil.which(path) for path in (settings.ffmpeg_path, settings.ffprobe_path)):
+        pytest.skip("FFmpeg and ffprobe required")
+    source = tmp_path / "source.mp4"
+    output = tmp_path / "film.mp4"
+    ffmpeg.run_ffmpeg(["-f", "lavfi", "-i", "color=red:s=96x64:r=30:d=1",
+                       "-c:v", "libx264", "-bf", "0", str(source)])
+
+    def locked(_self):
+        raise PermissionError("locked staging")
+
+    monkeypatch.setattr(delivery.shot_export.TemporaryDirectory, "cleanup", locked)
+    assert delivery._merge_clips([source], output, "locked",
+                                 items=[dict(shot_id="a", start_ms=0, end_ms=1000)]) == 1000
+    assert "Unable to remove export staging files" in caplog.text
+    assert ffmpeg.probe_media(output)["frame_count"] == 30
+    assert (delivery.export_cache_dir(output) / "published.json").is_file()
+
+
+def test_export_progress_stall_terminates_child(tmp_path):
+    import subprocess
+    import sys
+
+    command = "import time\nwhile True:\n print('frame=1', flush=True)\n time.sleep(.02)"
+    with subprocess.Popen([sys.executable, "-c", command], stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, text=True) as child:
+        with pytest.raises(ffmpeg.ExportStalled):
+            ffmpeg._wait_for_export(child, tmp_path, None, idle_timeout=0.2)
+        assert child.poll() is not None
+
+
+def test_export_rejects_redirected_cache_and_staging(tmp_path, monkeypatch):
+    export = delivery.shot_export
+    output = tmp_path / "film.mp4"
+    cache = delivery.export_cache_dir(output)
+    staging = cache / "tmpabcdefgh"
+    staging.mkdir(parents=True)
+    files = [cache / "000001.mov", staging / "000001.mp4"]
+    for path in files:
+        path.write_bytes(b"keep")
+    monkeypatch.setattr(Path, "is_junction", lambda path: path in (cache, staging), raising=False)
+    with pytest.raises(ValueError, match="重定向"):
+        export.remove_cache(cache, output)
+    assert export.cache_info(cache, output) == (0, False)
+    assert all(path.exists() for path in files)
+    monkeypatch.setattr(Path, "is_junction", lambda path: path == staging)
+    export.remove_cache(cache, output)
+    assert not files[0].exists() and files[1].read_bytes() == b"keep"
+
+
+def test_export_bulk_cleanup_scans_archive_once(tmp_path, monkeypatch):
+    index = delivery.shot_export.PartialIndex()
+    scans = []
+    original = Path.iterdir
+
+    def observe(path):
+        if path == tmp_path:
+            scans.append(path)
+        return original(path)
+
+    monkeypatch.setattr(Path, "iterdir", observe)
+    for stem in ("a", "b", "unrelated"):
+        (tmp_path / f".{stem}.deadbeef.partial.mp4").touch()
+    for stem in ("a", "b"):
+        output = tmp_path / f"{stem}.mp4"
+        cache = delivery.export_cache_dir(output)
+        cache.mkdir()
+        (cache / "000001.mov").touch()
+        delivery.cleanup_export(output, stem, index)
+        assert not cache.exists() and not (tmp_path / f".{stem}.deadbeef.partial.mp4").exists()
+    assert scans == [tmp_path]
+    assert (tmp_path / ".unrelated.deadbeef.partial.mp4").exists()
+
+
+@pytest.mark.parametrize("reuse", [False, True])
+def test_export_substituted_clip_does_not_publish(tmp_path, monkeypatch, reuse):
+    settings = ffmpeg.get_settings()
+    if not all(shutil.which(path) for path in (settings.ffmpeg_path, settings.ffprobe_path)):
+        pytest.skip("FFmpeg and ffprobe required")
+    source = tmp_path / "red.mp4"
+    replacement = tmp_path / "blue.mov"
+    output = tmp_path / "result.mp4"
+    cache = delivery.export_cache_dir(output)
+    for path, color, rate in ((source, "red", 24), (replacement, "blue", 30)):
+        ffmpeg.run_ffmpeg(["-f", "lavfi", "-i", f"color={color}:s=96x64:r={rate}:d=1",
+                           "-c:v", "libx264", "-bf", "0", "-video_track_timescale", "90000", str(path)])
+
+    def render():
+        return delivery._merge_clips([source], output, "clip-swap", items=[
+            dict(shot_id="a", start_ms=0, end_ms=1000),
+        ])
+
+    if reuse:
+        assert render() == 1000
+        (cache / "published.json").unlink()
+    output.write_bytes(b"previous")
+    with monkeypatch.context() as patch:
+        if reuse:
+            original_publish = delivery._publish
+
+            def swap_before(*args):
+                replacement.replace(cache / "000000.mov")
+                return original_publish(*args)
+
+            patch.setattr(delivery, "_publish", swap_before)
+            patch.setattr(delivery, "run_ffmpeg", lambda *a, **kw: pytest.fail("must stop before mux"))
+        else:
+            def swap_during(args, **kwargs):
+                if "concat" in args:
+                    replacement.replace(cache / "000000.mov")
+                ffmpeg.run_ffmpeg(args, **kwargs)
+
+            patch.setattr(delivery, "run_ffmpeg", swap_during)
+        with pytest.raises(delivery.shot_export.InputChanged):
+            render()
+    assert output.read_bytes() == b"previous"
+    assert not (cache / "published.json").exists()
+    assert render() == 1000
+
+
+@pytest.mark.parametrize("archive", ["Example__book", ""])
+def test_export_output_link_cannot_redirect_cleanup(setup, tmp_path, archive):
+    api, engine = setup
+    a, b = [ShotMediaBatch(id=name, book_id="book", workspace=str(tmp_path), port=8189,
+                           created_at=1, status="merge_failed", archive_name=archive) for name in ("a", "b")]
+    output = delivery.batch_video_path(a)
+    target = delivery.batch_video_path(b)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(b"previous")
+    try:
+        output.symlink_to(target)
+    except OSError:
+        pytest.skip("File symlinks not available")
+    cache = delivery.export_cache_dir(target)
+    cache.mkdir()
+    other = cache / "000000.mov"
+    other.write_bytes(b"keep")
+    with Session(engine) as session:
+        session.add(a)
+        session.commit()
+    url = "/api/shot-books/book/media-batches/a"
+    assert api.get(url).json()["data"]["cache_bytes"] is None
+    assert api.get(url + "/video").status_code == 404
+    assert api.delete(url + "/export-cache").status_code == 409
+    assert api.delete("/api/shot-books/book").json()["data"]["pending_cleanup"] == 1
+    assert api.post("/api/shot-books/export-cache/abandoned/retry").json()["data"] == 1
+    output.unlink()
+    assert api.post("/api/shot-books/export-cache/abandoned/retry").json()["data"] == 0
+    assert other.read_bytes() == b"keep"
+    assert target.read_bytes() == b"previous"
+
+
+def test_export_abandoned_cleanup_survives_failed_deletion(setup, tmp_path, monkeypatch):
+    api, engine = setup
+    batch = ShotMediaBatch(id="deleted", book_id="book", workspace=str(tmp_path), port=8189,
+                           created_at=1, status="succeeded", archive_name="Example__book")
+    output = delivery.batch_video_path(batch)
+    cache = delivery.export_cache_dir(output)
+    cache.mkdir(parents=True)
+    output.write_bytes(b"previous")
+    (cache / "000000.mov").touch()
+    (cache / "notes").touch()
+    with Session(engine) as session:
+        session.add(batch)
+        session.commit()
+
+    def locked(*args):
+        raise PermissionError("busy")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(delivery.shot_export, "remove_cache", locked)
+        assert api.delete("/api/shot-books/book").json()["data"]["pending_cleanup"] == 1
+        assert api.get("/api/shot-books/export-cache/abandoned").json()["data"] == 1
+        assert api.post("/api/shot-books/export-cache/abandoned/retry").json()["data"] == 1
+    assert api.post("/api/shot-books/export-cache/abandoned/retry").json()["data"] == 0
+    assert api.get("/api/shot-books/export-cache/abandoned").json()["data"] == 0
+    assert not (cache / "000000.mov").exists()
+    assert (cache / "notes").exists()
+    assert output.read_bytes() == b"previous"

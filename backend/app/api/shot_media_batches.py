@@ -20,11 +20,11 @@ from app.infrastructure.output_names import new_record_id
 from app.integrations.tts.runner_io import sha256_file
 from app.models.shot_book import BookShot, ShotBook
 from app.models.shot_image import (
-    ACTIVE_ASSET_STATUSES, BATCH_GPU_STATUSES, BATCH_RUNNING_STATUSES, ShotImageJob, ShotMediaBatch,
+    ACTIVE_ASSET_STATUSES, BATCH_GPU_STATUSES, BATCH_RUNNING_STATUSES, PendingExportCleanup, ShotImageJob, ShotMediaBatch,
 )
 from app.models.video_production import VideoProduction, VideoProductionEvent
 from app.models.voice_generation import VoiceGenerationTask
-from app.services import shot_image_queue, shot_media_delivery
+from app.services import shot_export, shot_image_queue, shot_media_delivery
 from app.services.narration.voice_generation_queue import task_workspace
 
 from app.services.video_production_service import shot_book_release_dates
@@ -46,11 +46,13 @@ BATCHES = "/shot-books/{book_id}/media-batches"
 class MediaBatchRequest(ImageRequest):
     shot_ids: list[str] | None = Field(default=None, min_length=1)
     use_linked_narration: bool = False
+    low_cpu: bool = False
     link_production: bool | None = None
 
 
 class MediaMergeRequest(BaseModel):
     use_latest_videos: bool = False
+    low_cpu: bool | None = None
 
 
 class QueuePositionRequest(BaseModel):
@@ -80,6 +82,7 @@ def _batch_summary(batch: ShotMediaBatch, queue_position: int | None = None) -> 
             "queue_position": queue_position,
             "created_at": batch.created_at, "elapsed_ms": shot_image_queue.elapsed_ms(
                 batch.created_at, batch.finished_at),
+            "merge_progress": shot_export.progress.get(shot_media_delivery.merge_process_id(batch.id)),
             "merge_elapsed_ms": shot_image_queue.elapsed_ms(
                 batch.merge_started_at, time.time() if batch.status == "merging" else batch.finished_at),
             "duration_ms": batch.duration_ms}
@@ -161,6 +164,7 @@ def create_media_batch(book_id: str, payload: MediaBatchRequest, session: Sessio
     if book.video_resolution:
         for item in items:
             item["video_resolution"] = book.video_resolution
+    batch.low_cpu = payload.low_cpu
     _validate_batch_timing(items)
     narration_path = None
     snapshot_committed = False
@@ -308,6 +312,28 @@ def list_media_batches(book_id: str, session: Session = Depends(get_session)):
     return {"success": True, "data": [_batch_summary(batch, position) for batch, position in batches]}
 
 
+@router.get("/shot-books/export-cache/abandoned")
+def pending_export_cleanup(session: Session = Depends(get_session)):
+    return {"success": True, "data": session.exec(select(func.count()).select_from(PendingExportCleanup)).one()}
+
+
+@router.post("/shot-books/export-cache/abandoned/retry")
+def retry_export_cleanup(session: Session = Depends(get_session)):
+    return {"success": True, "data": shot_media_delivery.retry_abandoned(session)}
+
+
+def _available_video(batch: ShotMediaBatch) -> Path | None:
+    if batch.status not in ("succeeded", "merge_failed"):
+        return None
+    try:
+        path = shot_media_delivery.batch_video_path(batch)
+        if path.is_file() and path.stat().st_size > 0:
+            return path
+    except (OSError, ValueError, RuntimeError):
+        pass
+    return None
+
+
 @router.get(BATCHES + "/{batch_id}")
 def get_media_batch(book_id: str, batch_id: str, session: Session = Depends(get_session)):
     batch = _require_batch(session, book_id, batch_id)
@@ -319,6 +345,16 @@ def get_media_batch(book_id: str, batch_id: str, session: Session = Depends(get_
         if job.remote_elapsed_ms is not None:
             durations[job.media_kind] = durations.get(job.media_kind, 0) + job.remote_elapsed_ms
     raw_items = json.loads(batch.items_json)
+    process_id = shot_media_delivery.merge_process_id(batch.id)
+    method, reason = shot_export.decisions.get(process_id, (batch.merge_method, batch.merge_reason))
+    cache_bytes, has_cache = None, False
+    if batch.status in ("merge_failed", "succeeded"):
+        try:
+            output = shot_media_delivery.batch_video_path(batch)
+            cache_bytes, has_cache = shot_export.cache_info(shot_media_delivery.export_cache_dir(output), output)
+        except (OSError, ValueError, RuntimeError):
+            # Optional metadata must not prevent reading a historical batch.
+            pass
     external_source_ids = {
         item["source_image_id"]
         for item in raw_items
@@ -356,6 +392,12 @@ def get_media_batch(book_id: str, batch_id: str, session: Session = Depends(get_
         items.append(shot)
     return {"success": True, "data": {
         **_batch_summary(batch, _batch_position(session, batch)), "items": items,
+        "low_cpu": batch.low_cpu if batch.low_cpu is not None else bool(raw_items and raw_items[0].get("low_cpu")),
+        "cache_bytes": cache_bytes, "has_cache": has_cache,
+        "merge_method": method, "merge_reason": reason,
+        "video_available": _available_video(batch) is not None,
+        "cleaning": shot_export.cleaning(batch_id),
+        "merge_warning": shot_export.warnings.get(process_id),
         "image_elapsed_ms": durations.get("image"),
         "video_elapsed_ms": durations.get("video"),
         "has_recoverable_jobs": any(job.status in ("waiting_remote", "waiting_download") for job in jobs.values()),
@@ -471,6 +513,10 @@ def _restore_failed_batch(session: Session, batch: ShotMediaBatch) -> None:
     batch.finished_at = 0
 
 
+# Single local engine. Claim under BEGIN IMMEDIATE so a retry cannot slip
+# between the terminal-state check and registration. Never hold SQLite during deletion.
+
+
 @router.post(BATCHES + "/{batch_id}/merge")
 def retry_media_merge(book_id: str, batch_id: str, payload: MediaMergeRequest | None = None,
                       session: Session = Depends(get_session)):
@@ -479,8 +525,12 @@ def retry_media_merge(book_id: str, batch_id: str, payload: MediaMergeRequest | 
     try:
         if batch.status not in ("succeeded", "merge_failed"):
             raise HTTPException(409, "当前任务无法重新合并。")
+        if shot_export.cleaning(batch_id):
+            raise HTTPException(409, "正在清理转码缓存，请稍后重试。")
         items = shot_media_delivery.batch_timing(session, book_id, json.loads(batch.items_json))
         _validate_batch_timing(items)
+        if payload and payload.low_cpu is not None:
+            batch.low_cpu = payload.low_cpu
         if payload and payload.use_latest_videos:
             for item in items:
                 candidates = session.exec(select(ShotImageJob).where(
@@ -496,6 +546,7 @@ def retry_media_merge(book_id: str, batch_id: str, payload: MediaMergeRequest | 
         batch.paused = False
         batch.finished_at = batch.merge_started_at = 0
         batch.duration_ms = None
+        batch.merge_method = batch.merge_reason = None
         session.commit()
     except ValueError as exc:
         session.rollback()
@@ -512,7 +563,26 @@ def retry_media_merge(book_id: str, batch_id: str, payload: MediaMergeRequest | 
 @router.get(BATCHES + "/{batch_id}/video")
 def get_media_batch_video(book_id: str, batch_id: str, session: Session = Depends(get_session)):
     batch = _require_batch(session, book_id, batch_id)
-    path = shot_media_delivery.batch_video_path(batch)
-    if batch.status != "succeeded" or not path.is_file():
+    path = _available_video(batch)
+    if path is None:
         raise HTTPException(404, "合并视频不可用。")
     return FileResponse(path, media_type="video/mp4", filename=path.name if batch.archive_name else f"TubeAiFolw-{batch.id}.mp4")
+
+
+@router.delete(BATCHES + "/{batch_id}/export-cache")
+def clear_export_cache(book_id: str, batch_id: str, session: Session = Depends(get_session)):
+    begin_immediate(session)
+    batch = _require_batch(session, book_id, batch_id)
+    if batch.status not in ("merge_failed", "succeeded"):
+        raise HTTPException(409, "仅可清理已结束的合并任务。")
+    snapshot = batch.model_copy()
+    with shot_export.claim_cleanup(batch_id) as acquired:
+        if not acquired:
+            raise HTTPException(409, "正在清理转码缓存，请稍后重试。")
+        session.rollback()
+        try:
+            output = shot_media_delivery.batch_video_path(snapshot)
+            shot_export.remove_cache(shot_media_delivery.export_cache_dir(output), output)
+        except (OSError, ValueError, RuntimeError) as exc:
+            raise HTTPException(409, "清理未完成，请检查归档路径、文件占用及磁盘权限。") from exc
+    return {"success": True, "data": True}

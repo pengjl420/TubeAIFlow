@@ -172,8 +172,23 @@ def cancel_local_workers() -> None:
         cancel(key)
 
 
+# Keep file publication independent of unrelated tasks and the process registry.
+_publication_locks = tuple(threading.RLock() for _ in range(64))
+
+
+def publication_lock(project_id: str):
+    return _publication_locks[hash(project_id) % len(_publication_locks)]
+
+
+@contextmanager
+def publication_guard(project_id: str):
+    with publication_lock(project_id):
+        check_cancelled(project_id)
+        yield
+
+
 def cancel(project_id: str) -> dict:
-    with _lock:
+    with publication_lock(project_id), _lock:
         state = _states.get(project_id)
         if state is None:
             return {"cancelled": False, "stage": None}

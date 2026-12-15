@@ -12,7 +12,18 @@ def foreign_path(value: str | Path) -> bool:
     return MAC and bool(PureWindowsPath(value).drive)
 
 
+def packaged_tool(value: str) -> str | None:
+    name = value.lower().removesuffix(".exe")
+    if name not in {"ffmpeg", "ffprobe", "deno", "yt-dlp"}:
+        return None
+    directory = Path(__file__).resolve().parents[3] / "media-tools"
+    return shutil.which(str(directory / (name + ".exe" if os.name == "nt" else name)))
+
+
 def find_tool(value: str) -> str | None:
+    packaged = packaged_tool(value)
+    if packaged:
+        return packaged
     if not MAC:
         return shutil.which(value)
     path = Path(value).expanduser()

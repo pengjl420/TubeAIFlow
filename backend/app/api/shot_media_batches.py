@@ -449,6 +449,11 @@ def resume_media_batch(book_id: str, batch_id: str, session: Session = Depends(g
         elif batch.status not in ("queued", "images", "videos", "merge_pending"):
             raise HTTPException(409, "当前阶段无法继续。")
         if batch.status in ("images", "videos"):
+            if session.exec(select(ShotMediaBatch.id).where(
+                ShotMediaBatch.id != batch.id, ShotMediaBatch.status.in_(("images", "videos")),
+                ShotMediaBatch.paused.is_(False),
+            )).first():
+                raise HTTPException(409, "已有分镜正在生成图片或视频，请等待完成后再继续。")
             for waiting, ready in (("waiting_remote", "remote"), ("waiting_download", "downloading")):
                 session.exec(update(ShotImageJob).where(
                     ShotImageJob.batch_id == batch.id, ShotImageJob.status == waiting,

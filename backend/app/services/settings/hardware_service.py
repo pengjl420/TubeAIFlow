@@ -303,7 +303,7 @@ def _resolve_executable(value: str) -> str | None:
     path = Path(value)
     if path.is_file():
         return str(path.resolve())
-    return shutil.which(path.name or value)
+    return find_tool(path.name or value)
 
 
 def _existing_parent(path: Path) -> Path:

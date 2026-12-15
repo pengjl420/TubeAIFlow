@@ -18,6 +18,10 @@ cd desktop-tauri/src-tauri
 
 ## 打包和检查
 
+macOS Apple Silicon 和 Windows x64 原生构建会随引擎打包 FFmpeg、ffprobe、yt-dlp 和 Deno。首次在新机器上构建前，在仓库根目录运行 `python3 desktop-tauri/media_tools.py`（Windows 使用 `python`），或复制已准备好的 `desktop-tauri/media-tools/cache/`。下载脚本根据 [版本清单](media-tools.json) 校验 SHA-256，并在 `media-tools/macos-arm64/` 和 `media-tools/windows-x64/` 解压可执行文件。整个 `media-tools/` 目录由 Git 忽略。
+
+构建直接读取缓存，重新校验并解压本机版本到 `engine/media-tools/`，检查四个工具的版本命令。更新工具时同步更新清单并移走旧缓存。其他架构仍需自行配置工具。发布前请核对第三方许可、源码分发、签名和公证要求。
+
 以下命令在 `desktop-tauri/src-tauri` 运行。首次构建需要联网获取 Rust 依赖、uv 管理的 Python 和依赖包。构建会自动执行前端构建及 `prepare_engine.py`，在临时目录验证依赖和新库初始化后替换生成的 `engine/`。请勿在该目录中存放用户文件。
 
 Windows 构建 NSIS 安装包，检查构建目录中的引擎。
@@ -45,4 +49,4 @@ python3 ../check_engine.py target/release/bundle/macos/TubeAiFolw.app/Contents/R
 - Windows 使用 `%LOCALAPPDATA%\com.tubeaifolw.desktop`。
 - macOS 使用 `~/Library/Application Support/com.tubeaifolw.desktop`。
 
-模型和独立配音环境分别使用数据目录下的 `models/`、`runtimes/`。发布包不含模型、配音环境、可选字幕对齐依赖、FFmpeg、ffprobe、yt-dlp 或 Deno。按需另行安装和配置。
+模型和独立配音环境分别使用数据目录下的 `models/`、`runtimes/`。发布包不含模型、配音环境和可选字幕对齐依赖。按需另行安装和配置。

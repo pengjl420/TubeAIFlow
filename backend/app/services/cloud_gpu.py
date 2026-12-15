@@ -13,7 +13,7 @@ from app.integrations import comfyui, ssh_tunnel
 from app.models.cloud_gpu import CloudGPUInstance
 from app.models.cloud_tts import CloudTTSTest
 from app.models.cloud_voice_batch import CloudVoiceBatch
-from app.models.shot_image import ShotImageJob, ShotMediaBatch
+from app.models.shot_image import BATCH_GPU_STATUSES, ShotImageJob, ShotMediaBatch
 from app.models.voice_generation import VoiceGenerationTask
 
 
@@ -59,6 +59,8 @@ def phase_allowed(session: Session, phase: str) -> bool:
             or _has(session, CloudVoiceBatch, CloudVoiceBatch.status.in_(NARRATION_REMOTE))
             or _has(session, CloudTTSTest, CloudTTSTest.status.in_(("queued", *NARRATION_REMOTE)))):
         return False
+    if _has(session, batch, batch.status == "videos", batch.paused.is_(False)):
+        return phase == "video"
     if phase == "image":
         return True
     ready = select(batch.id).where(
@@ -72,6 +74,11 @@ def phase_allowed(session: Session, phase: str) -> bool:
 
 def can_submit_locked(session: Session, port: int, role: str, batch_id: str | None = None) -> bool:
     """Recheck in the same SQLite transaction that marks a prompt as submitting."""
+    if role == "visual" and _has(
+        session, ShotMediaBatch, ShotMediaBatch.status.in_(BATCH_GPU_STATUSES),
+        ShotMediaBatch.paused.is_(False), ShotMediaBatch.id.is_distinct_from(batch_id),
+    ):
+        return False
     instance = session.get(CloudGPUInstance, port, populate_existing=True)
     if instance is None:
         return True

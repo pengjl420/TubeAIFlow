@@ -665,7 +665,7 @@ def test_media_batch_queue_order_is_shared_by_position_api_and_dispatch(setup, t
         queue._start_queued_batches(session)
         session.commit()
     assert api.get(third_url).json()["data"]["queue_position"] is None
-    assert api.get(f"{base}/parallel/media-batches/d").json()["data"]["status"] == "images"
+    assert api.get(f"{base}/parallel/media-batches/d").json()["data"]["status"] == "queued"
     assert api.patch(f"{third_url}/queue-position", json={
         "position": 1, "queue_version": latest["queue_version"],
     }).status_code == 409
@@ -695,7 +695,7 @@ def test_media_batch_queue_order_is_shared_by_position_api_and_dispatch(setup, t
     assert book["batch_status"]["status"] == "merging"
     assert book["queued_batches"] == [
         {"id": "a", "paused": True, "queue_position": 1},
-        {"id": "extra", "paused": False, "queue_position": 2},
+        {"id": "extra", "paused": False, "queue_position": 3},
     ]
 
 

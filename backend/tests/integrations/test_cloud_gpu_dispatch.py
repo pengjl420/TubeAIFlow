@@ -188,7 +188,7 @@ def test_global_priority_and_unknown_voice_across_ports(database):
         assert cloud_gpu.phase_allowed(session, "video")
 
 
-def test_next_book_images_precede_pending_video_on_same_port(database, tmp_path):
+def test_next_book_waits_until_video_finishes(database, tmp_path):
     from app.services import shot_image_queue
 
     with Session(database) as session:
@@ -203,8 +203,22 @@ def test_next_book_images_precede_pending_video_on_same_port(database, tmp_path)
         session.commit()
         cloud_gpu.lock_database(session)
         shot_image_queue._start_queued_batches(session)
-        assert session.get(ShotMediaBatch, "next").status == "images"
+        assert session.get(ShotMediaBatch, "next").status == "queued"
+        assert cloud_gpu.phase_allowed(session, "video")
+        assert not cloud_gpu.phase_allowed(session, "image")
+        # Recover a database left by the former overlapping scheduler.
+        session.get(ShotMediaBatch, "next").status = "images"
+        incoming = session.get(ShotImageJob, "next-shot")
+        incoming.status, incoming.prompt_id = "remote", "accepted"
+        shot_image_queue._start_queued_batches(session)
+        assert session.get(ShotMediaBatch, "next").status == "queued"
         assert not cloud_gpu.phase_allowed(session, "video")
+        assert incoming.prompt_id == "accepted"
+        incoming.status = "succeeded"
+        session.get(ShotImageJob, "shot").status = "succeeded"
+        session.get(ShotMediaBatch, "batch").status = "merge_pending"
+        shot_image_queue._start_queued_batches(session)
+        assert session.get(ShotMediaBatch, "next").status == "images"
 
 
 def test_cancelled_local_voice_holds_phase_until_worker_exit(database):
@@ -266,7 +280,7 @@ def test_phase_index_upgrade_is_atomic(tmp_path, monkeypatch):
     engine.dispose()
 
 
-def test_single_video_owns_shot_but_not_other_books(database):
+def test_single_video_blocks_next_batch(database):
     from app.services import shot_image_queue as queue
 
     with Session(database) as session:
@@ -281,7 +295,7 @@ def test_single_video_owns_shot_but_not_other_books(database):
                                    created_at=2, status="queued"))
         queue._start_queued_batches(session)
         assert batch.status == job.status == "queued"
-        assert session.get(ShotMediaBatch, "other").status == "images"
+        assert session.get(ShotMediaBatch, "other").status == "queued"
 
 
 @pytest.mark.parametrize("batch_id", [None, "batch"])

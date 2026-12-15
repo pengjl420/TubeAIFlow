@@ -6,6 +6,8 @@ import subprocess
 import sys
 import tempfile
 
+from media_tools import native_target, unpack
+
 ROOT = Path(__file__).resolve().parents[1]
 TAURI = ROOT / "desktop-tauri" / "src-tauri"
 WINDOWS = sys.platform == "win32"
@@ -21,6 +23,11 @@ def prepare() -> None:
     destination = TAURI / "engine"
     with tempfile.TemporaryDirectory(dir=TAURI, prefix=".engine-") as scratch:
         staging = Path(scratch) / "engine"
+        target = native_target()
+        if target:
+            unpack(target, staging / "media-tools")
+        else:
+            print("No bundled media tools for this architecture")
         runtime = staging / "python"
         ignore = shutil.ignore_patterns("__pycache__", "*.pyc", "site-packages", "Scripts", "include")
         if WINDOWS:

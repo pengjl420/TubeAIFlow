@@ -45,3 +45,5 @@ dist/
 *.mkv
 *.avi
 /tests/fixtures/*/work/
+
+/desktop-tauri/media-tools/

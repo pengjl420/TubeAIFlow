@@ -218,7 +218,7 @@ def _find_executable(configured: str) -> Path | None:
     candidate = Path(configured).expanduser()
     if candidate.is_file():
         return candidate.resolve()
-    found = shutil.which(configured)
+    found = find_tool(configured)
     return Path(found).resolve() if found else None
 
 

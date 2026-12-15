@@ -403,7 +403,7 @@ def _resolve_tool(configured: str) -> str:
         return str(configured_path)
 
     executable_name = configured_path.name or configured
-    found = shutil.which(executable_name)
+    found = find_tool(executable_name)
     if found:
         return found
 

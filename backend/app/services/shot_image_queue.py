@@ -26,7 +26,7 @@ from app.infrastructure.ffmpeg import probe_media
 from app.integrations import comfy_ltx23, comfyui, flux_pair, ssh_tunnel
 from app.models.shot_book import BookShot
 from app.models.shot_image import (
-    ACTIVE_ASSET_STATUSES, BATCH_RUNNING_STATUSES, ShotImageConnection, ShotImageJob,
+    ACTIVE_ASSET_STATUSES, BATCH_GPU_STATUSES, BATCH_RUNNING_STATUSES, ShotImageConnection, ShotImageJob,
     ShotMediaBatch,
 )
 from app.services import cloud_gpu, comfy_memory
@@ -639,36 +639,41 @@ def queued_batch_positions():
 
 
 def _start_queued_batches(session: Session) -> None:
-    queued = session.exec(select(ShotMediaBatch).where(ShotMediaBatch.status == "queued")
-                          .order_by(*queued_batch_order())).all()
-    if not queued:
+    # Older versions admitted images while previous videos were still running.
+    # Keep accepted prompts intact and drain them via the independent poller.
+    active = session.exec(select(ShotMediaBatch).where(
+        ShotMediaBatch.status.in_(BATCH_GPU_STATUSES), ShotMediaBatch.paused.is_(False),
+    ).order_by((ShotMediaBatch.status == "videos").desc(), *queued_batch_order())).all()
+    if active:
+        for extra in active[1:]:
+            extra.status = "queued"
+        session.flush()
         return
-    running = session.exec(select(ShotMediaBatch.port, ShotMediaBatch.book_id, ShotMediaBatch.status, ShotMediaBatch.paused).where(
+    if session.exec(select(ShotImageJob.id).where(
+        ShotImageJob.status.in_(REMOTE_STATUSES + ARCHIVE_STATUSES)
+        | (ShotImageJob.batch_id.is_(None) & ShotImageJob.status.in_(("pending", "waiting_references"))),
+    ).limit(1)).first():
+        return
+    books = set(session.exec(select(ShotMediaBatch.book_id).where(
         ShotMediaBatch.status.in_(BATCH_RUNNING_STATUSES),
-    )).all()
-    busy = session.exec(select(ShotImageJob.port, ShotImageJob.book_id, ShotImageJob.media_kind).where(
-        ShotImageJob.status.in_((*ACTIVE_ASSET_STATUSES, "waiting_references")),
-        ~ShotImageJob.status.in_(("pending", "waiting_references")) | _can_start_job(),
-    ).distinct()).all()
-    # Videos release the port for other books, but still own their shots.
-    ports = {port for port, _, kind in busy if kind == "image"}
-    books = {book for _, book, _ in busy}
-    ports.update(port for port, _, status, paused in running if status == "images" and not paused)
-    books.update(book for _, book, _, _ in running)
+    )))
+    queued = session.exec(select(ShotMediaBatch).where(
+        ShotMediaBatch.status == "queued", ShotMediaBatch.paused.is_(False),
+    ).order_by(*queued_batch_order())).all()
     for batch in queued:
-        if batch.paused or batch.book_id in books:
+        if batch.book_id in books:
             continue
-        books.add(batch.book_id)
-        if batch.port in ports:
-            continue
-        ports.add(batch.port)
         jobs = session.exec(select(ShotImageJob).where(
             ShotImageJob.batch_id == batch.id, ShotImageJob.status == "queued",
         ))
         for job in jobs:
             has_dependencies = any(ref.get("dependency_id") for ref in json.loads(job.references_json))
             job.status = "waiting_references" if has_dependencies else "pending"
-        batch.status = "images"
+        has_video = session.exec(select(ShotImageJob.id).where(
+            ShotImageJob.batch_id == batch.id, ShotImageJob.media_kind == "video",
+        ).limit(1)).first()
+        batch.status = "videos" if has_video else "images"
+        break
     session.flush()
 
 
@@ -758,7 +763,7 @@ def _advance_batches(session: Session) -> set[str]:
                                 if current_jobs[item[key]].status == "waiting_references"), None)
                 if waiting:
                     runnable_ids.add(waiting)
-    # Admit the next book's images before a just-created video can claim the port.
+    # Local merging can overlap the next book.
     session.flush()
     _start_queued_batches(session)
     session.commit()
@@ -778,7 +783,11 @@ def process_next(session: Session, archive_ready: Event | None = None) -> bool:
     ).order_by(ShotImageJob.next_check, ShotImageJob.created_at)).first()
     if job is None:
         runnable_ids = _advance_batches(session)
-        allowed = ShotImageJob.batch_id.is_(None) | ShotImageJob.id.in_(runnable_ids)
+        allowed = ShotImageJob.id.in_(runnable_ids) | (
+            ShotImageJob.batch_id.is_(None) & ~select(ShotMediaBatch.id).where(
+                ShotMediaBatch.status.in_(BATCH_GPU_STATUSES), ShotMediaBatch.paused.is_(False),
+            ).exists()
+        )
         job = session.exec(select(ShotImageJob).where(
             ShotImageJob.status == "waiting_references", ShotImageJob.next_check <= now, allowed,
         ).order_by(ShotImageJob.next_check, ShotImageJob.created_at)).first()

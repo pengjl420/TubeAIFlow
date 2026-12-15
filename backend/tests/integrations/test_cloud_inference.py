@@ -392,3 +392,47 @@ def test_narration_timeout_and_live_metrics(cuda, monkeypatch, tmp_path):
     monkeypatch.setattr(subprocess, "check_output", lambda *a, **kw: "37\n")
     assert nodes["batch_progress"](key) == dict(size=4, completed=0, gpu=37)
     assert nodes["batch_progress"]("*") == {}
+
+
+def test_mixed_prompts_reused_across_groups_and_split_retry(cuda, tmp_path, monkeypatch):
+    calls, references = [], []
+
+    def prompt(ref_audio, **kwargs):
+        references.append(Path(ref_audio).stem)
+        return [references[-1]]
+
+    def generate(text, voice_clone_prompt, **kwargs):
+        calls.append((text, voice_clone_prompt))
+        if len(calls) == 3:
+            raise MemoryError()
+        return text, 24000
+
+    model = NS(generate_voice_clone=generate, create_voice_clone_prompt=prompt)
+    monkeypatch.setitem(sys.modules, "qwen_tts", NS(Qwen3TTSModel=NS(from_pretrained=lambda *a, **k: model)))
+    monkeypatch.setitem(sys.modules, "soundfile", NS(write=lambda path, wav, rate: Path(path).write_text(wav)))
+    monkeypatch.setattr(sys, "path", sys.path.copy())
+    monkeypatch.setenv("NARRATION_TTS_BATCH", "8")
+    manifest = tmp_path / "input"
+    (tmp_path / "second.txt").write_text("second voice")
+    manifest.write_text(json.dumps([dict(segment_id=str(i), text=str(i), second=i > 9,
+                                         output_path=str(tmp_path / str(i))) for i in range(1, 13)]))
+    monkeypatch.setattr(sys, "argv", ["tts", "--qwen-root", str(tmp_path), "--model-dir", ".", "--require-gpu",
+                                    "--voice", "first.wav", "--language", "English", "--batch-file", str(manifest),
+                                    "--result-file", str(tmp_path / "result"), "--progress-file", str(tmp_path / "progress")])
+    assert qwen3_tts_runner.main() == 0
+    assert references == ["first", "second"]
+    assert [len(text) for text, _ in calls] == [4, 4, 4, 2, 2]
+    assert calls[2] == (["9", "10", "11", "12"], ["first", "second", "second", "second"])
+    assert calls[3][1] == ["first", "second"] and calls[4][1] == ["second", "second"]
+
+
+def test_shared_progress_is_local_to_task(monkeypatch):
+    from app.services.narration import cloud_voice
+
+    monkeypatch.setattr(cloud_voice, "_samples", {})
+    data = dict(completed=8, size=4, finished_ids=list(range(1, 9)), active_ids=[9, 10, 11, 12], gpu=19)
+    http = NS(get=lambda *a, **kw: NS(status_code=200, json=lambda: data))
+    for name, offset, size, completed, active in [("A", 0, 9, 8, 1), ("B", 9, 3, 0, 3)]:
+        items = [dict(shared=dict(key="A", offset=offset, total=12))] + [{}] * (size - 1)
+        cloud_voice._sample_progress(http, NS(id=name, items_json=json.dumps(items)))
+        assert cloud_voice.live_progress(name) == dict(completed=completed, size=active, gpu=19)

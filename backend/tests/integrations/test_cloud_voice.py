@@ -272,3 +272,93 @@ def test_invalid_snapshot_and_distinct_forwards():
         assert cloud_voice._queue_heads(session) == {"1"}
         assert cloud_voice._forward_port(session, 8189) == 18191
         assert cloud_voice._forward_port(session, 8190) == 18192
+
+
+@pytest.mark.parametrize("uncertain", [False, True])
+def test_qwen_tail_shared_submission(tmp_path, monkeypatch, uncertain):
+    store = create_engine(f"sqlite:///{tmp_path / 'mixed.db'}")
+    SQLModel.metadata.create_all(store)
+    root = SimpleNamespace(workspace_dir=tmp_path)
+    monkeypatch.setattr(cloud_voice, "get_settings", lambda: root)
+    monkeypatch.setattr(voice_generation_queue, "get_settings", lambda: root)
+    monkeypatch.delenv("NARRATION_SUBMIT_BATCH", raising=False)
+    monkeypatch.setattr(cloud_voice, "_open_connection", lambda *_: httpx.Client())
+    monkeypatch.setattr(cloud_voice, "_upload", lambda _, path, name: path.read_text())
+    monkeypatch.setattr(cloud_voice.cloud_tts, "readiness", lambda _: dict(
+        batch=True, cuda_visible=True, long_batch=True, mixed_qwen=True, qwen_speed=True,
+        engines={"Qwen3-TTS": True}))
+    submitted = []
+
+    def submit(_, workflow, key):
+        submitted.append(key)
+        spec = workflow["2"]["inputs"]
+        assert [workflow[k]["inputs"]["audio"] for k in ("1", "3")] == ["A", "B"]
+        assert spec["second_speed"] == 0.9
+        rows = json.loads(spec["manifest"])
+        assert [row["index"] for row in rows] == list(range(1, 13))
+        assert [row.get("second", False) for row in rows] == [False] * 9 + [True] * 3
+        if uncertain:
+            raise comfyui.SubmissionUnknown("lost response")
+        return "prompt"
+
+    monkeypatch.setattr(comfyui, "submit", submit)
+    monkeypatch.setattr(cloud_voice.cloud_tts, "_find_prompt", lambda _, key: "prompt" if key == submitted[0] else "")
+    def audio(i):
+        return dict(filename=f"{i:032x}.wav", type="output", subfolder="TubeAiFolwNarration")
+
+    def download(http, item, target):
+        target.write_text(item["filename"])
+        return 1.0
+
+    monkeypatch.setattr(cloud_voice.cloud_tts, "download_wav", download)
+    rows = [dict(index=i, audio=audio(i)) for i in range(12, 0, -1)]
+    monkeypatch.setattr(comfyui, "completed_outputs", lambda *_: {
+        "2": {"device": ["cuda:0"], "segments": [json.dumps(rows)]}})
+    clock = SimpleNamespace(now=100.0)
+    monkeypatch.setattr(cloud_voice, "time", SimpleNamespace(time=lambda: clock.now))
+    with Session(store) as session:
+        session.add(ShotImageConnection(port=8189, credential_id="fixture", ssh_host="fixture"))
+        for name, count in (("A", 9), ("B", 11)):
+            ref = tmp_path / f"{name}.wav"
+            ref.write_text(name)
+            session.add(VoiceProfile(id=name, name=name, reference_audio_path=str(ref),
+                                     config_json=json.dumps({"tts_engine": "qwen3_tts", "language": "en-US"})))
+            session.commit()
+            data = video_plans.create_plan_and_generate_audio(video_plans.VideoPlanRequest(
+                title=name, original_transcript="Hello world.", voice_profile_id=name, cloud_port=8189,
+            ), session)["data"]
+            task = session.get(VoiceGenerationTask, data["id"])
+            task.cloud_config_json = json.dumps(dict(json.loads(task.cloud_config_json), speed=0.9))
+            for i in range(2, count + 1):
+                session.add(VideoTranscriptSegment(plan_id=data["plan_id"], position=i, text=f"{name}{i}"))
+            session.commit()
+        for _ in range(2):
+            assert cloud_voice.process_next(session)
+        assert len(submitted) == 1
+        voice_generation_queue.pause_task(session, task)
+        cloud_voice.recover_interrupted_batches(session)
+        for _ in range(4 if uncertain else 2):
+            clock.now += 10
+            assert cloud_voice.process_next(session)
+        batches = session.exec(select(CloudVoiceBatch)).all()
+        assert len(batches) == 2 and len(submitted) == 1
+        for batch in batches:
+            assert batch.status == "downloading"
+            expected = range(10, 13) if batch.task_id == task.id else range(1, 10)
+            assert json.loads(batch.results_json) == [
+                dict(index=i, audio=audio(n)) for i, n in enumerate(expected, 1)]
+        assert task.status == "paused"
+        for _ in range(2):
+            clock.now += 10
+            assert cloud_voice.process_next(session)
+        for batch in batches:
+            assert batch.status == "done"
+            owner = session.get(VoiceGenerationTask, batch.task_id)
+            expected = range(10, 13) if owner.id == task.id else range(1, 10)
+            for i, n in enumerate(expected, 1):
+                assert cloud_voice._wav_path(owner, i).read_text() == audio(n)["filename"]
+        assert task.status == "paused"
+        voice_generation_queue.resume_task(session, task)
+        cloud_voice._schedule(session, task)
+        remaining = session.exec(select(CloudVoiceBatch).where(CloudVoiceBatch.status == "queued")).one()
+        assert [row["index"] for row in json.loads(remaining.items_json)] == list(range(4, 12))

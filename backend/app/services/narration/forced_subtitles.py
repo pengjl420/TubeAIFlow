@@ -12,6 +12,7 @@ from typing import Literal
 from app.config import PROJECT_MODELS_DIR
 from app.infrastructure import ffmpeg, gpu_resource
 from app.services.narration.transcript_segments import MAX_WAV_SECONDS as MAX_AUDIO_SECONDS
+from app.services.narration import subtitle_segmenter
 from app.shared.time import seconds_to_srt_time
 
 
@@ -80,7 +81,7 @@ def _subtitle_chunks(text: str, mode: SubtitleMode) -> list[str]:
     return [part.strip() for part in _SPOKEN_BREAKS.split(source) if any(char.isalnum() for char in part)]
 
 
-def _cue_groups(chunks: list[str], items, mode: SubtitleMode) -> list[tuple[float, float, str]]:
+def _cue_groups(chunks: list[str], items, mode: SubtitleMode, duration: float) -> list[tuple[float, float, str]]:
     if not items or "".join(item.text for item in items) != _spoken_chars(" ".join(chunks)):
         raise ValueError("模型返回的对齐内容与原文不匹配，请检查逐字稿和语言")
 
@@ -89,23 +90,19 @@ def _cue_groups(chunks: list[str], items, mode: SubtitleMode) -> list[tuple[floa
         token_ends.append((token_ends[-1] if token_ends else 0) + len(item.text))
 
     cues = []
+    words = []
     char_end = token_start = 0
     for chunk in chunks:
         char_end += len(_spoken_chars(chunk))
         token_end = bisect_right(token_ends, char_end)
         if token_end == token_start or token_ends[token_end - 1] != char_end:
             raise ValueError("模型未能在字幕分段处对齐，请核对逐字稿")
-        content = chunk
         if mode == "spoken":
-            content = "".join(char for char in chunk if not unicodedata.category(char).startswith("P"))
-            content = " ".join(content.split())
-        cues.append((
-            items[token_start].start_time,
-            items[token_end - 1].end_time,
-            content,
-        ))
+            words.extend(subtitle_segmenter.aligned_words(chunk, items[token_start:token_end], _spoken_chars))
+        else:
+            cues.append((items[token_start].start_time, items[token_end - 1].end_time, chunk))
         token_start = token_end
-    return cues
+    return subtitle_segmenter.plan(words, duration) if mode == "spoken" else cues
 
 
 def audio_duration(path: Path) -> float:
@@ -151,7 +148,7 @@ def srt_from_spoken_segments(sources) -> str:
         if not chunks or not items or not math.isfinite(duration) or round(duration * 1000) < 1:
             raise ValueError(f"第 {index} 段没有可用的字幕对齐结果")
         previous_end = _append_srt_blocks(
-            blocks, _cue_groups(chunks, items, "spoken"), offset, duration, previous_end, index,
+            blocks, _cue_groups(chunks, items, "spoken", duration), offset, duration, previous_end, index,
         )
         offset += duration
     if not blocks:
@@ -180,7 +177,7 @@ def generate_srt(sources: Iterable[tuple[Path, str]], mode: SubtitleMode, langua
             alignment_text = text if mode == "original" else " ".join(chunks)
             items = aligner.align(audio=str(path), text=alignment_text, language=language)[0].items
             previous_end = _append_srt_blocks(
-                blocks, _cue_groups(chunks, items, mode), offset, duration, previous_end, index,
+                blocks, _cue_groups(chunks, items, mode, duration), offset, duration, previous_end, index,
             )
             offset += duration
     if not blocks:

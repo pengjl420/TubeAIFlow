@@ -84,6 +84,7 @@ def readiness(http: httpx.Client) -> dict:
         "engines": {name: data.get("engines", {}).get(name) is True for name in ENGINES.values()},
         "alignment": data.get("alignment") is True and "TubeAiFolwNarrationAlign" in nodes,
         "qwen_speed": data.get("qwen_speed") is True,
+        "mixed_qwen": data.get("mixed_qwen") is True,
         "long_batch": data.get("long_batch") is True,
         "dedicated_gpu": data.get("dedicated_gpu") is True,
         "batch": data.get("batch_protocol") == 1 and "TubeAiFolwNarrationBatch" in nodes,

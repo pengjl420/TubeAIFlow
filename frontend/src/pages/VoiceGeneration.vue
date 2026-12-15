@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { generationTime } from '../utils/voiceTime'
 import { AudioLines as EmptyIcon } from 'lucide-vue-next'
 import ListEmpty from '../components/common/ListEmpty.vue'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
@@ -890,7 +891,9 @@ onBeforeUnmount(() => {
           <header class="task-heading">
             <div class="task-title">
               <h3 :title="task.display_name">{{ task.display_name }}</h3>
-              <p><strong>{{ task.execution === 'cloud' ? '云 GPU' : '本地' }}</strong> · {{ task.voice_profile_name }} · {{ voiceTagText(task.tts_engine, task.language) }} · {{ taskSegmentCount(task) }} 段</p>
+              <p><strong>{{ task.execution === 'cloud' ? '云 GPU' : '本地' }}</strong> · {{ task.voice_profile_name }} · {{ voiceTagText(task.tts_engine, task.language) }} · {{ taskSegmentCount(task) }} 段
+                · <strong title="本次执行从开始到结束的耗时，不含开始前排队">TTS 总耗时 {{ generationTime(task, releaseCalendar) }}</strong>
+              </p>
             </div>
             <div class="task-badges">
               <button type="button" class="taf-release-tag taf-release-edit" title="设置发布日期"
@@ -1167,7 +1170,7 @@ onBeforeUnmount(() => {
                 <p class="segment-transcript">{{ segment.text }}</p>
               </details>
               <div v-if="segment.audio_url" class="segment-audio">
-                <audio controls preload="none" :aria-label="`试听第 ${segment.index} 段`" :src="voiceGenerationSegmentAudioUrl(segment)"
+                <audio controls preload="metadata" :aria-label="`试听第 ${segment.index} 段`" :src="voiceGenerationSegmentAudioUrl(segment)"
                   @play="audioStarted" @error="audioErrors[drawerTask.id + '/' + segment.index] = true" @loadedmetadata="delete audioErrors[drawerTask.id + '/' + segment.index]" />
                 <small v-if="audioErrors[drawerTask.id + '/' + segment.index]" class="invalid audio-error">无法播放此分段，请检查文件是否存在。</small>
               </div>
@@ -1186,6 +1189,7 @@ onBeforeUnmount(() => {
           </div>
           <div v-else-if="taskPanel === 'details'" class="task-detail">
             <div class="task-actions">
+              <p>TTS 总耗时 {{ generationTime(drawerTask, releaseCalendar) }}</p>
               <p class="task-detail-id">任务 ID <code>{{ drawerTask.id }}</code></p>
               <button class="voice-button compact" type="button" @click="copyText(drawerTask.id, '任务 ID 已复制')"><Copy :size="14" /> 复制任务 ID</button>
               <button class="voice-button compact" type="button" @click="copyText(drawerTask.text, '逐字稿已复制')"><Copy :size="14" /> 复制逐字稿</button>

@@ -31,6 +31,9 @@ def batch_progress(key):
         path = next((ROOT / "tmp").glob(f"{key}-*/progress.json"))
         data = json.loads(path.read_text(encoding="utf-8"))
         result = {"completed": data["completed"], "size": data.get("batch_size", 0)}
+        if "segment_results" in data:
+            result["finished_ids"] = [int(item["segment_id"]) for item in data["segment_results"] if item["success"]]
+            result["active_ids"] = data.get("active_ids", [])
     except (StopIteration, OSError, ValueError, KeyError, TypeError):
         return {}
     try:
@@ -71,14 +74,14 @@ async def gpu(_request):
     return web.json_response(await asyncio.to_thread(managed_gpu_status))
 
 
-def compatible_runner(name):
+def compatible_runner(name, marker="BATCH_RUNNER_PROTOCOL"):
     # Inspect isolated scripts without importing their model dependencies.
     try:
         tree = ast.parse((ROOT / "runners" / name).read_text(encoding="utf-8"))
     except (OSError, SyntaxError, ValueError):
         return False
     return any(isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name)
-               and node.targets[0].id == "BATCH_RUNNER_PROTOCOL"
+               and node.targets[0].id == marker
                and isinstance(node.value, ast.Constant) and node.value.value == 2 for node in tree.body)
 
 
@@ -96,6 +99,7 @@ async def readiness(_request):
         "protocol": 1,
         "batch_protocol": 1,
         "long_batch": align and qwen,
+        "mixed_qwen": align and qwen and compatible_runner("qwen3_tts_runner.py", "MIXED_QWEN_PROTOCOL"),
         "dedicated_gpu": os.getenv("NARRATION_DEDICATED_GPU") == "1",
         "qwen_speed": supports_tempo(),
         "engines": {
@@ -299,6 +303,8 @@ class NarrationBatch:
             "language": (["English", "Chinese", "Cantonese"],),
         }, "optional": {
             "reference_audio": ("AUDIO",), "reference_text": ("STRING",),
+            "second_audio": ("AUDIO",), "second_text": ("STRING",),
+            "second_speed": ("FLOAT", {"default": 1.0, "min": 0.5, "max": 2.0}),
             "speed": ("FLOAT", {"default": 1.0, "min": 0.5, "max": 2.0}),
         }}
 
@@ -307,7 +313,8 @@ class NarrationBatch:
     OUTPUT_NODE = True
     CATEGORY = "TubeAiFolw/Narration"
 
-    def generate(self, manifest, job_key, engine, language, reference_audio=None, reference_text="", speed=1.0):
+    def generate(self, manifest, job_key, engine, language, reference_audio=None, reference_text="", speed=1.0,
+                 second_audio=None, second_text="", second_speed=1.0):
         rows = json.loads(manifest)
         limit = 20 if engine in ("Qwen3-TTS", "alignment") else 4
         if not re.fullmatch(r"[0-9a-f]{32}", job_key) or not isinstance(rows, list) or not 1 <= len(rows) <= limit:
@@ -320,6 +327,12 @@ class NarrationBatch:
             ids.add(idx)
         with tempfile.TemporaryDirectory(prefix=f"{job_key}-", dir=ROOT / "tmp") as directory:
             work = Path(directory)
+            if any(row.get("second") for row in rows):
+                if engine != "Qwen3-TTS" or second_audio is None or not compatible_runner(
+                        "qwen3_tts_runner.py", "MIXED_QWEN_PROTOCOL"):
+                    raise ValueError("Missing second Qwen reference")
+                save_audio(second_audio, work / "second.wav")
+                (work / "second.txt").write_text(second_text, encoding="utf-8")
             device, failures = "", {}
             if engine != "alignment":
                 device, failures = self._synthesize(work, rows, engine, reference_audio, reference_text, speed)
@@ -335,7 +348,7 @@ class NarrationBatch:
                     wav = work / f"{idx}.wav"
                     if wav.is_file() and device.startswith("cuda:"):
                         if engine == "Qwen3-TTS":
-                            adjust_tempo(wav, speed)
+                            adjust_tempo(wav, second_speed if row.get("second") else speed)
                         result["audio"] = self._publish(wav)
                     else:
                         result["failure"] = failures.get(str(idx), "inference")
@@ -355,7 +368,8 @@ class NarrationBatch:
         voice, batch, device = (work / name for name in ("voice.wav", "batch.json", "device.json"))
         save_audio(reference_audio, voice)
         batch.write_text(json.dumps([
-            {"segment_id": str(row["index"]), "text": row["text"], "output_path": str(work / f"{row['index']}.wav")}
+            {"segment_id": str(row["index"]), "text": row["text"], "second": bool(row.get("second")),
+             "output_path": str(work / f"{row['index']}.wav")}
             for row in rows
         ]), encoding="utf-8")
         common = ["--batch-file", batch, "--voice", voice, "--device-report", device, "--require-gpu",

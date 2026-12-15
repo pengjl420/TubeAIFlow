@@ -13,6 +13,7 @@ except ImportError:
 
 
 BATCH_RUNNER_PROTOCOL = 2
+MIXED_QWEN_PROTOCOL = 2
 
 
 def progress_payload(
@@ -84,9 +85,22 @@ def main() -> int:
         x_vector_only_mode=reference_text is None,
     )
 
+    tasks = json.loads(Path(args.batch_file).resolve().read_text(encoding="utf-8"))
+    prompts = {False: prompt}
+    if any(row.get("second") for row in tasks):
+        work = Path(args.batch_file).resolve().parent
+        second_text = (work / "second.txt").read_text(encoding="utf-8").strip() or None
+        second_voice = work / "second.wav"
+        if second_text == reference_text and sha256_file(second_voice) == sha256_file(Path(args.voice)):
+            prompts[True] = prompt
+        else:
+            prompts[True] = model.create_voice_clone_prompt(
+                ref_audio=str(second_voice), ref_text=second_text, x_vector_only_mode=second_text is None,
+            )
+        if len(prompt) != 1 or len(prompts[True]) != 1:
+            raise ValueError("Expected one prompt per reference")
     if args.require_gpu:
         print(f"narration stage=TTS_SETUP seconds={time.monotonic()-started:.3f}", flush=True)
-    tasks = json.loads(Path(args.batch_file).resolve().read_text(encoding="utf-8"))
     result_file = Path(args.result_file).resolve()
     progress_file = Path(args.progress_file).resolve()
     results = []
@@ -100,13 +114,14 @@ def main() -> int:
         size = len(group)
         payload = progress_payload(total, segment_ids, results, task["segment_id"], len(results) + 1, "running")
         payload["batch_size"] = size
+        payload["active_ids"] = [int(row["segment_id"]) for row in group if str(row["segment_id"]).isdigit()]
         write_json(progress_file, payload)
         if args.require_gpu:
             print(f"narration stage=TTS_START size={size} budget={budget}", flush=True)
         wavs, rate = model.generate_voice_clone(
             text=[row["text"] for row in group] if size > 1 else task["text"],
             language=[args.language] * size if size > 1 else args.language,
-            voice_clone_prompt=prompt * size if size > 1 else prompt,
+            voice_clone_prompt=[prompts[bool(row.get("second"))][0] for row in group],
             max_new_tokens=args.max_new_tokens,
         )
         return [(wav, rate) for wav in wavs]
@@ -121,7 +136,7 @@ def main() -> int:
         except (RuntimeError, AttributeError):
             pass
     batches = inference_batches(tasks, generate, stage="TTS", gpu=args.device.startswith("cuda"),
-                                length=lambda row: len(row["text"]), budget=budget, maximum=8, enabled=args.require_gpu)
+                                length=lambda row: len(row["text"]), budget=budget, maximum=4, enabled=args.require_gpu)
     for index, (task, output, error) in enumerate(batches, start=1):
         output_path = Path(task["output_path"]).resolve()
         try:

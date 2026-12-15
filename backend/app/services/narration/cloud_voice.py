@@ -294,6 +294,59 @@ def _forward_port(session, port):
     raise ValueError("没有可用的配音转发端口")
 
 
+def _tail_partner(session, task, config, slots):
+    """Only borrow from the next waiting task on this endpoint."""
+    if not slots:
+        return None
+    waiting = session.exec(select(VoiceGenerationTask).where(
+        VoiceGenerationTask.status == "queued", VoiceGenerationTask.id != task.id,
+        VoiceGenerationTask.cloud_config_json != "",
+    ).order_by(VoiceGenerationTask.queue_sequence, VoiceGenerationTask.id))
+    for other in waiting:
+        try:
+            peer = json.loads(other.cloud_config_json)
+            if peer["port"] != config["port"]:
+                continue
+            if any(peer.get(k) != config.get(k) for k in (
+                "engine", "language", "comfy_target", "gpu_uuid", "instance_id", "local_port", "remote_port",
+            )) or peer.get("narration_forward", config.get("narration_forward")) != config.get("narration_forward"):
+                return None
+            if session.exec(select(CloudVoiceBatch.id).where(
+                CloudVoiceBatch.task_id == other.id, CloudVoiceBatch.status.in_(ACTIVE),
+            )).first():
+                return None
+            ref = directory(other) / f"cloud-reference{peer['reference_extension']}"
+            if sha256_file(ref) != peer["reference_sha256"]:
+                return None
+            rows = []
+            for segment in _segments(session, other):
+                if not _entry(other, segment, verify=False):
+                    rows.append({"index": segment.position, "text": segment.text})
+                    if len(rows) == slots:
+                        break
+            if rows:
+                return other.id, other.cloud_config_json, rows, ref
+        except (OSError, ValueError, TypeError, KeyError):
+            pass
+        return None
+    return None
+
+
+def _shared(batch):
+    return json.loads(batch.items_json)[0].get("shared") if getattr(batch, "items_json", "") else None
+
+
+def _job_key(batch):
+    return (_shared(batch) or {}).get("key", batch.id)
+
+
+def _start(task):
+    if task.status == "queued":
+        task.status = "running"
+        task.started_at = task.updated_at = utc_now_iso()
+        task.attempt_count += 1
+
+
 def _submit(session, http, task, batch, config, claim):
     try:
         ready = cloud_tts.readiness(http)
@@ -324,7 +377,12 @@ def _submit(session, http, task, batch, config, claim):
         raise comfyui.ComfyError("云端需要支持批量配音的托管节点，请更新部署")
     rows = json.loads(batch.items_json)
     # Negotiate before uploading. Persist the exact submitted subset for reconciliation.
-    rows = rows[:_batch_limit(20 if ready.get("dedicated_gpu") else 4)]
+    mixed = (batch.kind == "tts" and config["engine"] == "Qwen3-TTS"
+             and ready.get("long_batch") and ready.get("mixed_qwen"))
+    limit = _batch_limit(20 if mixed or ready.get("dedicated_gpu") else 4)
+    rows = rows[:limit]
+    partner = None
+    sibling = None
     if not ready.get("long_batch"):
         count = 0
         for index, row in enumerate(rows):
@@ -360,6 +418,28 @@ def _submit(session, http, task, batch, config, claim):
                 return False
             index = row["index"]
             row["filename"] = _upload(http, _wav_path(task, index), f"tubeaifolw-batch-{batch.id}-{index}.wav")
+    if mixed:
+        partner = _tail_partner(session, task, config, min(limit - len(rows), -len(rows) % 4))
+    if partner and not ready.get("qwen_speed") and json.loads(partner[1])["speed"] != 1:
+        partner = None
+    if partner:
+        peer_id, snapshot, extra, ref = partner
+        peer = json.loads(snapshot)
+        cloud_tts.check_speed(ready, peer["engine"], peer["speed"])
+        if not claim.renew(session, batch):
+            return False
+        filename = _upload(http, ref, f"tubeaifolw-batch-{peer_id}{ref.suffix}")
+        workflow["3"] = {"class_type": "LoadAudio", "inputs": {"audio": filename}}
+        inputs.update(second_audio=["3", 0], second_text=peer["reference_text"], second_speed=peer["speed"])
+        # Wire indices are local to this prompt. Each task keeps its original positions.
+        shared = {"key": batch.id, "total": len(rows) + len(extra)}
+        primary = json.loads(negotiated)
+        primary[0]["shared"] = dict(shared, offset=0)
+        negotiated = json.dumps(primary, ensure_ascii=False)
+        secondary = [dict(row, second=True, spoken=forced_subtitles.spoken_alignment_text(row["text"]))
+                     for row in extra]
+        extra[0]["shared"] = dict(shared, offset=len(rows))
+        rows = [dict(row, index=i) for i, row in enumerate(rows + secondary, 1)]
     inputs["manifest"] = json.dumps(rows, ensure_ascii=False)
     if not claim.lock(session):
         return False
@@ -373,15 +453,39 @@ def _submit(session, http, task, batch, config, claim):
     if current.id not in _queue_heads(session):
         session.rollback()
         return False
-    if current.status == "queued":
-        current.status = "running"
-        current.started_at = current.updated_at = utc_now_iso()
-        current.attempt_count += 1
+    if partner:
+        other = session.get(VoiceGenerationTask, peer_id, populate_existing=True)
+        if (not other or other.status != "queued" or other.cloud_config_json != snapshot
+                or session.exec(select(CloudVoiceBatch.id).where(
+                    CloudVoiceBatch.task_id == peer_id, CloudVoiceBatch.status.in_(ACTIVE))).first()):
+            session.rollback()
+            return False
+        if "narration_forward" in config:
+            peer["narration_forward"] = config["narration_forward"]
+            other.cloud_config_json = json.dumps(peer, ensure_ascii=False)
+        sibling = CloudVoiceBatch(id=uuid4().hex, task_id=peer_id, port=batch.port, kind="tts",
+                                  items_json=json.dumps(extra, ensure_ascii=False), status="submitting",
+                                  next_check=time.time() + 120)
+        session.add(sibling)
+        _start(other)
+    _start(current)
     batch.items_json = negotiated
     claim.status = batch.status = "submitting"
     claim.deadline = batch.next_check = time.time() + 120
     session.commit()
-    batch.prompt_id = comfyui.submit(http, workflow, batch.id)
+    try:
+        batch.prompt_id = comfyui.submit(http, workflow, batch.id)
+    except comfyui.SubmissionUnknown:
+        if sibling:
+            sibling.status, sibling.next_check = "submission_unknown", time.time()
+        raise
+    except (comfyui.SubmissionNotSent, comfyui.ComfyError):
+        if sibling:
+            sibling.status = "failed"
+            batch.items_json = json.dumps([{"index": r["index"], "text": r["text"]} for r in primary])
+        raise
+    if sibling:
+        sibling.prompt_id, sibling.status, sibling.next_check = batch.prompt_id, "remote", time.time() + 2
     batch.status, batch.error = "remote", ""
 
 
@@ -395,7 +499,7 @@ def live_progress(batch_id):
 
 def _sample_progress(http, batch):
     try:
-        response = http.get(f"/tubeaifolw/narration/progress/{batch.id}", timeout=2)
+        response = http.get(f"/tubeaifolw/narration/progress/{_job_key(batch)}", timeout=2)
         if response.status_code != 200:
             return
         data = response.json()
@@ -403,6 +507,12 @@ def _sample_progress(http, batch):
             return
         sample = {key: data[key] for key, limit in (("size", 20), ("completed", 20), ("gpu", 100))
                   if type(data.get(key)) is int and 0 <= data[key] <= limit}
+        shared = _shared(batch)
+        if shared:
+            start = shared["offset"] + 1
+            ids = set(range(start, start + len(json.loads(batch.items_json))))
+            for key, field in (("completed", "finished_ids"), ("size", "active_ids")):
+                sample[key] = len(ids.intersection(data.get(field, [])))
         if "completed" in sample:
             if len(_samples) >= 128:
                 _samples.pop(next(iter(_samples)), None)
@@ -427,9 +537,15 @@ def _receive(http, batch):
     if batch.kind == "tts" and not str((output.get("device") or [""])[0]).startswith("cuda:"):
         raise ValueError("云端未确认批次使用 GPU")
     rows = json.loads(output["segments"][0])
-    expected = {row["index"] for row in json.loads(batch.items_json)}
+    local = json.loads(batch.items_json)
+    shared = local[0].get("shared")
+    expected = set(range(1, shared["total"] + 1)) if shared else {row["index"] for row in local}
     if not isinstance(rows, list) or len(rows) != len(expected) or {row["index"] for row in rows} != expected:
         raise ValueError("云端结果和批次分段不一致")
+    if shared:
+        by_index = {row["index"]: row for row in rows}
+        rows = [dict(by_index[i], index=item["index"])
+                for i, item in enumerate(local, shared["offset"] + 1)]
     batch.results_json = json.dumps(rows, ensure_ascii=False)
     batch.status = "downloading"
 
@@ -541,7 +657,7 @@ def reconcile_missing_submission(session: Session, task: VoiceGenerationTask) ->
     config = json.loads(task.cloud_config_json)
     try:
         with _open_connection(session, batch.port, config) as http:
-            prompt = cloud_tts._find_prompt(http, batch_id)
+            prompt = cloud_tts._find_prompt(http, _job_key(batch))
             if not prompt:
                 cloud_gpu.require_empty_queue(http)
     except (httpx.HTTPError, ValueError, comfyui.ComfyError, ssh_tunnel.TunnelError, cloud_gpu.InstanceBusy):
@@ -652,7 +768,7 @@ def process_next(session: Session) -> bool:
                     if _submit(session, http, task, batch, config, owner) is False:
                         return True
                 elif phase == "submission_unknown":
-                    prompt = cloud_tts._find_prompt(http, batch.id)
+                    prompt = cloud_tts._find_prompt(http, _job_key(batch))
                     if prompt:
                         batch.prompt_id, batch.status, batch.error = prompt, "remote", ""
                     else:

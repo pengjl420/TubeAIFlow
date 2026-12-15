@@ -91,7 +91,9 @@ def inference_batches(rows, infer, *, stage, gpu, length, budget=None, default=4
         print(f"narration stage={stage} CUDA statistics unavailable, using 1", file=sys.stderr)
 
     retries = []
-    pending = sorted(rows, key=length, reverse=True) if limit > 1 else list(rows)
+    # Keep the next task at the tail of a shared prompt, even on retry.
+    mixed = stage == "TTS" and any(isinstance(row, dict) and row.get("second") for row in rows)
+    pending = sorted(rows, key=length, reverse=True) if limit > 1 and not mixed else list(rows)
     while pending:
         size = min(limit, retries.pop() if retries else len(pending))
         requested = size
@@ -106,6 +108,11 @@ def inference_batches(rows, infer, *, stage, gpu, length, budget=None, default=4
             try:
                 free, total = torch.cuda.mem_get_info()
                 reserve = min(4 * 1024**3, total // 5)
+                if stage == "TTS" and free < reserve and size > 1:
+                    # A previous long group can leave most of the card in the CUDA cache.
+                    gc.collect()
+                    torch.cuda.empty_cache()
+                    free, _ = torch.cuda.mem_get_info()
                 if free < reserve:
                     size = 1
                 baseline = torch.cuda.memory_allocated()

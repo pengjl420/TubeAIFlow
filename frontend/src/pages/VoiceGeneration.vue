@@ -148,7 +148,7 @@ watch([text, englishMode, previewRevision], ([transcript, mode], _, onCleanup) =
   previewError.value = ''
   previewCanRetry.value = false
   previewSource.value = ''
-  if (!transcriptLines.value.length || transcriptLength.value > 50000) return
+  if (!transcriptLines.value.length) return
   const controller = new AbortController()
   const timer = window.setTimeout(async () => {
     try {
@@ -195,7 +195,7 @@ const validation = computed(() => {
   if (!voices.value.some(voice => voice.id === voiceProfileId.value)) return '请选择参考音色。'
   if (filenameError.value) return filenameError.value
   if (!transcriptLines.value.length) return '请粘贴或输入已分段的逐字稿。'
-  if (transcriptLength.value > 50000) return '请将逐字稿缩短至 50,000 字符以内。'
+
   if (previewSource.value === text.value && previewError.value) return previewError.value
   if (!currentPreview.value) return '正在计算配音分段。'
   return ''
@@ -1035,10 +1035,10 @@ onBeforeUnmount(() => {
                 <select v-model="englishMode"><option value="auto">自动分段（350～500 词）</option><option value="lines">按行手动分段</option></select>
               </label>
               <textarea id="voice-transcript" v-model="text" required aria-describedby="transcript-hint transcript-count"
-                :aria-invalid="transcriptLength > 50000 || !!previewError" placeholder="粘贴逐字稿，可按自然段换行。" />
+                :aria-invalid="!!previewError" placeholder="粘贴逐字稿，可按自然段换行。" />
               <div class="editor-footer">
-                <small id="transcript-hint" :class="{ invalid: transcriptLength > 50000 || !!previewError }">{{ previewError || (transcriptLength > 50000 ? '已超过字符上限，请缩短逐字稿。' : (/[\p{Script=Han}]/u.test(text) ? '中文逐字稿每段 600～1100 字。' : englishMode === 'lines' ? '每个非空行生成一个分段。' : '英文稿用空行区分自然段，自动分段优先保留完整段落。')) }}</small>
-                <small id="transcript-count" :class="{ invalid: transcriptLength > 50000 }">{{ transcriptLength.toLocaleString() }} / 50,000 字符</small>
+                <small id="transcript-hint" :class="{ invalid: !!previewError }">{{ previewError || (/[\p{Script=Han}]/u.test(text) ? '中文逐字稿会优先按换行和标点自动分段。' : englishMode === 'lines' ? '每个非空行生成一个分段。' : '英文稿用空行区分自然段，自动分段优先保留完整段落。') }}</small>
+                <small id="transcript-count">{{ transcriptLength.toLocaleString() }} 字符</small>
               </div>
             </div>
           </fieldset>

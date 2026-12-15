@@ -21,10 +21,6 @@ def character_count(text: str) -> int:
     return sum(not char.isspace() for char in text)
 
 
-def valid_segment_length(text: str) -> bool:
-    return MIN_CHARS <= character_count(text) <= MAX_CHARS
-
-
 def _cut_points(text: str) -> tuple[list[int], list[int]]:
     offsets = [index for index, char in enumerate(text) if not char.isspace()]
     offsets.append(len(text))
@@ -65,21 +61,18 @@ def plan_transcript(text: str, english_mode: str = "auto") -> tuple[list[str], b
     content = "\n".join(lines)
     offsets, priorities = _cut_points(content)
     total = len(offsets) - 1
-    if total < MIN_CHARS:
-        raise ValueError(f"中文逐字稿共 {total} 字，请补充至少 {MIN_CHARS - total} 字")
-    if MAX_CHARS < total < 2 * MIN_CHARS:
-        raise ValueError(
-            f"中文逐字稿共 {total} 字，无法切成每段 {MIN_CHARS}～{MAX_CHARS} 字。"
-            f"请删减至少 {total - MAX_CHARS} 字，或补充至少 {2 * MIN_CHARS - total} 字"
-        )
+    if total <= MAX_CHARS:
+        return [content], True
+    # Allow two shorter segments when the usual minimum would leave a gap.
+    minimum = min(MIN_CHARS, total // 2)
 
     # For each endpoint, choose the best reachable previous cut within the length bounds.
     # Prefer fewer hard cuts, then fewer clause cuts, then fewer sentence cuts.
     scores = {0: (0, 0, 0, 0)}
     previous = {}
     candidates = []
-    for end in range(MIN_CHARS, total + 1):
-        start = end - MIN_CHARS
+    for end in range(minimum, total + 1):
+        start = end - minimum
         if start in scores:
             heapq.heappush(candidates, (scores[start], -start))
         while candidates and -candidates[0][1] < end - MAX_CHARS:

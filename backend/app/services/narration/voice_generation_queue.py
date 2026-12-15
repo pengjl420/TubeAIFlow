@@ -26,7 +26,7 @@ from app.models.video_production import VideoProduction, VideoProductionEvent
 from app.models.voice_generation import VoiceGenerationTask
 from app.services import cloud_gpu
 from app.services.narration import cloud_voice, forced_subtitles, tts_service, voice_profile_service
-from app.services.narration.transcript_segments import plan_transcript, split_transcript_lines, valid_segment_length
+from app.services.narration.transcript_segments import plan_transcript, split_transcript_lines
 from app.services.narration.output_paths import resolve_task_workspace, voice_output_directory
 from app.services.narration.tts_checkpoint import checkpoint_durations
 from app.shared.time import elapsed_seconds, utc_now_iso
@@ -70,8 +70,6 @@ def enqueue(
     content = text.strip()
     if not content:
         raise ValueError("请输入需要生成配音的文本")
-    if len(content) > 50000:
-        raise ValueError("单次配音文本不能超过 50000 个字符")
     with _queue_state_lock:
         if plan:
             if plan in session.new:
@@ -154,7 +152,7 @@ def plan_segments(session: Session, plan_id: str) -> list[VideoTranscriptSegment
 
 def _segments_for_generation(session: Session, plan: VideoPlan) -> list[VideoTranscriptSegment]:
     segments = plan_segments(session, plan.id)
-    if not plan.enforce_segment_limits or (segments and all(valid_segment_length(row.text) for row in segments)):
+    if segments or not plan.enforce_segment_limits:
         return segments
 
     texts, _ = plan_transcript(plan.original_transcript)

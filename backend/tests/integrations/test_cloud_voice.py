@@ -205,9 +205,12 @@ def test_qwen_cloud_speed_survives_profile_edits(tmp_path, monkeypatch):
         session.add(ShotImageConnection(port=8189, credential_id="fixture"))
         session.commit()
         response = video_plans.create_plan_and_generate_audio(video_plans.VideoPlanRequest(
-            title="English", original_transcript="A short narration.", voice_profile_id="voice", cloud_port=8189,
+            title="English", original_transcript="narration " * 600, english_mode="lines",
+            voice_profile_id="voice", cloud_port=8189,
         ), session)["data"]
         voice.config_json = json.dumps({**config, "qwen_speed": 1.15})
         session.commit()
         task = session.get(VoiceGenerationTask, response["id"])
         assert json.loads(task.cloud_config_json)["speed"] == 0.85
+        segments = voice_generation_queue.plan_segments(session, task.plan_id)
+        assert [row.text for row in segments] == [("narration " * 600).strip()]

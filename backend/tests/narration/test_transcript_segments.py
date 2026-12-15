@@ -18,9 +18,11 @@ def test_chinese_transcript_stays_within_bounds_and_keeps_all_text(length):
 
 
 @pytest.mark.parametrize("length", [599, 1101, 1150, 1199])
-def test_chinese_transcript_rejects_totals_that_cannot_be_partitioned(length):
-    with pytest.raises(ValueError, match=f"共 {length} 字"):
-        transcript_segments.plan_transcript("字" * length)
+def test_chinese_transcript_accepts_short_and_in_between_lengths(length):
+    text = "字" * length
+    segments, _ = transcript_segments.plan_transcript(text)
+    assert "".join(segments) == text
+    assert all(segments)
 
 
 def test_planner_prefers_newlines_then_sentence_ends_and_counts_non_whitespace():

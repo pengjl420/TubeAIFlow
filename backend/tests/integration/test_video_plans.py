@@ -163,10 +163,10 @@ def test_plan_feeds_tts_queue_and_keeps_segment_results(tmp_path, monkeypatch, d
         preview = video_plans.preview_transcript(payload)["data"]
         assert [row["text"] for row in preview["segments"]] == expected_texts
         assert [row["character_count"] for row in preview["segments"]] == [1000, 800]
-        with pytest.raises(HTTPException) as error:
-            video_plans.save_plan(payload.model_copy(update={"original_transcript": "字" * 1150}), session)
-        assert error.value.status_code == 400
-        assert "补充至少 50 字" in error.value.detail
+        for length in (1150, 50001):
+            long_payload = video_plans.VideoPlanRequest(**{**payload.model_dump(), "original_transcript": "字" * length})
+            rows = video_plans.preview_transcript(long_payload)["data"]["segments"]
+            assert "".join(row["text"] for row in rows) == long_payload.original_transcript
         if direct:
             reference.unlink()
             with pytest.raises(HTTPException) as error:
@@ -200,6 +200,8 @@ def test_plan_feeds_tts_queue_and_keeps_segment_results(tmp_path, monkeypatch, d
             saved_segments = queue.plan_segments(session, plan_id)
             saved_segments[0].text = expected_texts[0] + second[:200]
             saved_segments[1].text = second[200:]
+            # Keep saved boundaries even when a segment exceeds the current split target.
+            expected_texts = [row.text for row in saved_segments]
             session.commit()
 
     with Session(engine) as session:

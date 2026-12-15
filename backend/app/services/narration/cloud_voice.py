@@ -32,7 +32,7 @@ from app.models.shot_image import ShotImageConnection
 from app.services import cloud_gpu, shot_image_queue
 from app.services.narration import cloud_tts, forced_subtitles, tts_service, voice_profile_service
 from app.services.narration.output_paths import resolve_task_workspace, voice_output_directory
-from app.services.narration.transcript_segments import MAX_CHARS, character_count
+from app.services.narration.transcript_segments import character_count
 from app.shared.time import utc_now_iso
 
 
@@ -83,8 +83,8 @@ def snapshot(session: Session, task: VoiceGenerationTask, plan: VideoPlan, profi
     if model == "CosyVoice2" and not reference_text:
         raise ValueError("CosyVoice2 需要音色参考原稿")
     segments = plan_segments(session, plan.id)
-    if not segments or any(character_count(s.text) > MAX_CHARS or len(s.text) > 4800 for s in segments):
-        raise ValueError(f"云端配音需要有效分段，每段最多 {MAX_CHARS} 个非空白字符")
+    if not segments or any(not s.text.strip() for s in segments):
+        raise ValueError("云端配音需要非空的逐字稿分段")
     source = Path(profile.reference_audio_path)
     extension = source.suffix.lower()
     if extension not in voice_profile_service.SUPPORTED_AUDIO_EXTENSIONS:
@@ -187,7 +187,7 @@ def _schedule(session: Session, task: VoiceGenerationTask) -> None:
             if kind == "alignment" and entry is None:
                 raise ValueError("有分段 WAV 已移动或损坏，无法单独重试字幕")
             length = character_count(segment.text)
-            if len(rows) == 20 or (not long_batch and (len(rows) == 4 or count + length > 2400)):
+            if len(rows) == 20 or (not long_batch and (len(rows) == 4 or (rows and count + length > 2400))):
                 break
             rows.append({"index": segment.position, "text": segment.text})
             count += length
@@ -305,11 +305,11 @@ def _submit(session, http, task, batch, config, claim):
         count = 0
         for index, row in enumerate(rows):
             count += character_count(row["text"])
-            if index == 4 or count > 2400:
+            if index == 4 or (index > 0 and count > 2400):
                 rows = rows[:index]
                 break
     if not rows:
-        raise ValueError("分段超出旧版云端节点的字符限制")
+        raise ValueError("没有可提交的云端分段")
     negotiated = json.dumps(rows, ensure_ascii=False)
     for row in rows:
         row["spoken"] = forced_subtitles.spoken_alignment_text(row["text"])

@@ -441,7 +441,7 @@ class VoiceGenerationQueueTests(unittest.TestCase):
             self.assertEqual(task.status, "paused")
             self.assertIsNone(task.finished_at)
 
-    def test_rejects_text_longer_than_fifty_thousand_characters(self) -> None:
+    def test_accepts_text_longer_than_fifty_thousand_characters(self) -> None:
         with Session(self.engine) as session:
             session.add(
                 VoiceProfile(
@@ -450,13 +450,11 @@ class VoiceGenerationQueueTests(unittest.TestCase):
             )
             session.commit()
 
-            with self.assertRaisesRegex(ValueError, "50000"):
-                voice_generation_queue.enqueue(
-                    session,
-                    voice_profile_id="voice",
-                    text="字" * 50001,
-                    output_filename="too-long.wav",
-                )
+            text = "字" * 50001
+            task = voice_generation_queue.enqueue(
+                session, voice_profile_id="voice", text=text, output_filename="long.wav",
+            )
+            assert task.text == text
 
     def test_segmented_generation_names_segments_from_output_and_merges_full_audio(self) -> None:
         profile = VoiceProfile(

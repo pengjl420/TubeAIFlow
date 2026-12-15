@@ -23,7 +23,7 @@ from app.services.narration import voice_profile_service
 from app.services.narration.output_paths import voice_output_directory
 from app.services.narration.tts_checkpoint import TTSCheckpoint, batch_wav_path, read_json
 from app.services.narration.transcript_segments import (
-    MAX_CHARS, MAX_WAV_SECONDS, MIN_CHARS, character_count, rebalance_pair, valid_segment_length,
+    MAX_WAV_SECONDS, character_count, rebalance_pair,
 )
 
 
@@ -44,8 +44,6 @@ def generate_segmented_audio(
     with task_log_context(task_id):
         if not texts:
             raise ValueError("逐字稿按换行切分后没有可生成的文本")
-        if enforce_segment_limits and any(not valid_segment_length(text) for text in texts):
-            raise ValueError(f"中文配音的每个分段必须为 {MIN_CHARS}～{MAX_CHARS} 字")
 
         settings = get_settings()
         profile_config = voice_profile_service.load_profile_config(profile)

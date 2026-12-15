@@ -20,7 +20,7 @@ router = APIRouter(prefix="/tools/voice-generation/plans", tags=["video-plans"])
 
 class TranscriptRequest(BaseModel):
     english_mode: Literal["auto", "lines"] = "auto"
-    original_transcript: str = Field(min_length=1, max_length=50000)
+    original_transcript: str = Field(min_length=1)
 
 
 class ExecutionRequest(BaseModel):

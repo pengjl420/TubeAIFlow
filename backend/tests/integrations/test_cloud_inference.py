@@ -435,4 +435,8 @@ def test_shared_progress_is_local_to_task(monkeypatch):
     for name, offset, size, completed, active in [("A", 0, 9, 8, 1), ("B", 9, 3, 0, 3)]:
         items = [dict(shared=dict(key="A", offset=offset, total=12))] + [{}] * (size - 1)
         cloud_voice._sample_progress(http, NS(id=name, items_json=json.dumps(items)))
-        assert cloud_voice.live_progress(name) == dict(completed=completed, size=active, gpu=19)
+        assert cloud_voice.live_progress(name) == dict(
+            completed=completed, size=active, gpu=19, shared_size=4, shared_total=12)
+    data = dict(completed=8, size=4, gpu=19)
+    cloud_voice._sample_progress(http, NS(id="B", items_json=json.dumps(items)))
+    assert cloud_voice.live_progress("B") == dict(shared_size=4, shared_total=12, gpu=19)

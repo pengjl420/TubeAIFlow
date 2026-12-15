@@ -294,8 +294,11 @@ def _forward_port(session, port):
     raise ValueError("没有可用的配音转发端口")
 
 
-def _tail_partner(session, task, config, slots):
+def _tail_partner(session, task, config, slots, *, mixed, speed_supported):
     """Only borrow from the next waiting task on this endpoint."""
+    def skip(reason):
+        logger.info("Qwen tail task=%s slots=%s skipped: %s", task.id, slots, reason)
+
     if not slots:
         return None
     waiting = session.exec(select(VoiceGenerationTask).where(
@@ -310,14 +313,19 @@ def _tail_partner(session, task, config, slots):
             if any(peer.get(k) != config.get(k) for k in (
                 "engine", "language", "comfy_target", "gpu_uuid", "instance_id", "local_port", "remote_port",
             )) or peer.get("narration_forward", config.get("narration_forward")) != config.get("narration_forward"):
-                return None
+                return skip("endpoint or language mismatch")
+            same_voice = all(peer[k] == config[k] for k in ("reference_sha256", "reference_text", "speed"))
+            if not same_voice and not mixed:
+                return skip("different voice settings require mixed_qwen")
+            if not speed_supported and peer["speed"] != 1:
+                return skip("unsupported speed")
             if session.exec(select(CloudVoiceBatch.id).where(
                 CloudVoiceBatch.task_id == other.id, CloudVoiceBatch.status.in_(ACTIVE),
             )).first():
-                return None
+                return skip("peer already has an active batch")
             ref = directory(other) / f"cloud-reference{peer['reference_extension']}"
             if sha256_file(ref) != peer["reference_sha256"]:
-                return None
+                return skip("reference changed")
             rows = []
             for segment in _segments(session, other):
                 if not _entry(other, segment, verify=False):
@@ -325,11 +333,11 @@ def _tail_partner(session, task, config, slots):
                     if len(rows) == slots:
                         break
             if rows:
-                return other.id, other.cloud_config_json, rows, ref
+                return other.id, other.cloud_config_json, rows, None if same_voice else ref
         except (OSError, ValueError, TypeError, KeyError):
-            pass
-        return None
-    return None
+            return skip("invalid peer snapshot or reference")
+        return skip("no pending segments")
+    return skip("no waiting task on this port")
 
 
 def _shared(batch):
@@ -377,8 +385,9 @@ def _submit(session, http, task, batch, config, claim):
         raise comfyui.ComfyError("云端需要支持批量配音的托管节点，请更新部署")
     rows = json.loads(batch.items_json)
     # Negotiate before uploading. Persist the exact submitted subset for reconciliation.
-    mixed = (batch.kind == "tts" and config["engine"] == "Qwen3-TTS"
-             and ready.get("long_batch") and ready.get("mixed_qwen"))
+    qwen = batch.kind == "tts" and config["engine"] == "Qwen3-TTS"
+    can_share = qwen and ready.get("long_batch")
+    mixed = can_share and ready.get("mixed_qwen")
     limit = _batch_limit(20 if mixed or ready.get("dedicated_gpu") else 4)
     rows = rows[:limit]
     partner = None
@@ -392,6 +401,16 @@ def _submit(session, http, task, batch, config, claim):
                 break
     if not rows:
         raise ValueError("没有可提交的云端分段")
+    slots = min(limit - len(rows), -len(rows) % 4)
+    if can_share and slots:
+        partner = _tail_partner(session, task, config, slots, mixed=mixed,
+                                speed_supported=ready.get("qwen_speed"))
+    elif qwen and len(rows) % 4:
+        logger.info("Qwen tail task=%s skipped: %s", task.id,
+                    "batch limit" if can_share else "long_batch unavailable")
+    # Leave only an incomplete group for a later dispatch if a peer may arrive.
+    if mixed and not partner and not ready.get("dedicated_gpu") and len(rows) > 4 and len(rows) % 4:
+        rows = rows[:len(rows) // 4 * 4]
     negotiated = json.dumps(rows, ensure_ascii=False)
     for row in rows:
         row["spoken"] = forced_subtitles.spoken_alignment_text(row["text"])
@@ -418,26 +437,27 @@ def _submit(session, http, task, batch, config, claim):
                 return False
             index = row["index"]
             row["filename"] = _upload(http, _wav_path(task, index), f"tubeaifolw-batch-{batch.id}-{index}.wav")
-    if mixed:
-        partner = _tail_partner(session, task, config, min(limit - len(rows), -len(rows) % 4))
-    if partner and not ready.get("qwen_speed") and json.loads(partner[1])["speed"] != 1:
-        partner = None
     if partner:
         peer_id, snapshot, extra, ref = partner
         peer = json.loads(snapshot)
-        cloud_tts.check_speed(ready, peer["engine"], peer["speed"])
-        if not claim.renew(session, batch):
-            return False
-        filename = _upload(http, ref, f"tubeaifolw-batch-{peer_id}{ref.suffix}")
-        workflow["3"] = {"class_type": "LoadAudio", "inputs": {"audio": filename}}
-        inputs.update(second_audio=["3", 0], second_text=peer["reference_text"], second_speed=peer["speed"])
+        if ref is not None:
+            cloud_tts.check_speed(ready, peer["engine"], peer["speed"])
+            if not claim.renew(session, batch):
+                return False
+            filename = _upload(http, ref, f"tubeaifolw-batch-{peer_id}{ref.suffix}")
+            workflow["3"] = {"class_type": "LoadAudio", "inputs": {"audio": filename}}
+            inputs.update(second_audio=["3", 0], second_text=peer["reference_text"], second_speed=peer["speed"])
+        logger.info("Qwen shared request task=%s peer=%s segments=%s+%s", task.id, peer_id, len(rows), len(extra))
         # Wire indices are local to this prompt. Each task keeps its original positions.
         shared = {"key": batch.id, "total": len(rows) + len(extra)}
         primary = json.loads(negotiated)
         primary[0]["shared"] = dict(shared, offset=0)
         negotiated = json.dumps(primary, ensure_ascii=False)
-        secondary = [dict(row, second=True, spoken=forced_subtitles.spoken_alignment_text(row["text"]))
+        secondary = [dict(row, spoken=forced_subtitles.spoken_alignment_text(row["text"]))
                      for row in extra]
+        if ref is not None:
+            for row in secondary:
+                row["second"] = True
         extra[0]["shared"] = dict(shared, offset=len(rows))
         rows = [dict(row, index=i) for i, row in enumerate(rows + secondary, 1)]
     inputs["manifest"] = json.dumps(rows, ensure_ascii=False)
@@ -509,11 +529,17 @@ def _sample_progress(http, batch):
                   if type(data.get(key)) is int and 0 <= data[key] <= limit}
         shared = _shared(batch)
         if shared:
+            sample["shared_total"] = shared["total"]
+            sample["shared_size"] = sample.get("size", 0)
             start = shared["offset"] + 1
             ids = set(range(start, start + len(json.loads(batch.items_json))))
             for key, field in (("completed", "finished_ids"), ("size", "active_ids")):
-                sample[key] = len(ids.intersection(data.get(field, [])))
-        if "completed" in sample:
+                if isinstance(data.get(field), list):
+                    sample[key] = len(ids.intersection(data[field]))
+                else:
+                    # Older nodes report aggregate counts only.
+                    sample.pop(key, None)
+        if "completed" in sample or "shared_total" in sample:
             if len(_samples) >= 128:
                 _samples.pop(next(iter(_samples)), None)
             _samples[batch.id] = (time.monotonic(), sample)

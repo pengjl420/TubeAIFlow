@@ -913,8 +913,9 @@ onBeforeUnmount(() => {
               <strong v-if="task.completed_segments != null">{{ task.completed_segments }} / {{ taskSegmentCount(task) }} 段</strong>
             </div>
             <div v-if="task.cloud_state === 'remote' && samples[task.id]">
-              <span>本批已生成 {{ samples[task.id].completed }} 段</span>
-              <span v-if="samples[task.id].size">正在同时推理 {{ samples[task.id].size }} 段</span>
+              <span v-if="samples[task.id].completed != null">本批已生成 {{ samples[task.id].completed }} 段</span>
+              <span v-if="samples[task.id].shared_total">联合批次 {{ samples[task.id].shared_total }} 段<template v-if="samples[task.id].shared_size">，正在推理 {{ samples[task.id].shared_size }} 段</template></span>
+              <span v-else-if="samples[task.id].size">正在同时推理 {{ samples[task.id].size }} 段</span>
               <span v-if="samples[task.id].gpu != null">GPU 利用率 {{ samples[task.id].gpu }}%</span>
             </div>
             <progress :value="task.completed_segments ?? undefined" :max="taskSegmentCount(task) || 1"

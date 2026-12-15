@@ -50,7 +50,7 @@ export async function searchTranscripts(query: string) {
 }
 
 export async function cloudProgress() {
-  return unwrap<Record<string, { size?: number, completed: number, gpu?: number }>>(
+  return unwrap<Record<string, { size?: number, shared_total?: number, shared_size?: number, completed?: number, gpu?: number }>>(
     await apiClient.get('/tools/voice-generation/cloud-progress'),
   )
 }

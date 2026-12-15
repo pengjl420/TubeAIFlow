@@ -275,7 +275,8 @@ def test_invalid_snapshot_and_distinct_forwards():
 
 
 @pytest.mark.parametrize("uncertain", [False, True])
-def test_qwen_tail_shared_submission(tmp_path, monkeypatch, uncertain):
+@pytest.mark.parametrize("legacy,same_voice", [(False, False), (True, True), (False, True)])
+def test_qwen_tail_shared_submission(tmp_path, monkeypatch, uncertain, legacy, same_voice):
     store = create_engine(f"sqlite:///{tmp_path / 'mixed.db'}")
     SQLModel.metadata.create_all(store)
     root = SimpleNamespace(workspace_dir=tmp_path)
@@ -285,18 +286,32 @@ def test_qwen_tail_shared_submission(tmp_path, monkeypatch, uncertain):
     monkeypatch.setattr(cloud_voice, "_open_connection", lambda *_: httpx.Client())
     monkeypatch.setattr(cloud_voice, "_upload", lambda _, path, name: path.read_text())
     monkeypatch.setattr(cloud_voice.cloud_tts, "readiness", lambda _: dict(
-        batch=True, cuda_visible=True, long_batch=True, mixed_qwen=True, qwen_speed=True,
+        batch=True, cuda_visible=True, long_batch=True, mixed_qwen=not legacy, qwen_speed=True,
         engines={"Qwen3-TTS": True}))
     submitted = []
+    primary_count = 1 if same_voice else 9
+    total = primary_count + 3
+
+    created = set()
+    initial = {}
 
     def submit(_, workflow, key):
+        if same_voice and not submitted and "B" not in created:
+            indices = [row["index"] for row in json.loads(workflow["2"]["inputs"]["manifest"])]
+            start = 1 + sum(map(len, initial.values()))
+            assert indices == list(range(start, start + (4 if legacy else 12)))
+            initial[key] = indices
+            return key
         submitted.append(key)
         spec = workflow["2"]["inputs"]
-        assert [workflow[k]["inputs"]["audio"] for k in ("1", "3")] == ["A", "B"]
-        assert spec["second_speed"] == 0.9
+        if same_voice:
+            assert "3" not in workflow and "second_audio" not in spec
+        else:
+            assert [workflow[k]["inputs"]["audio"] for k in ("1", "3")] == ["A", "B"]
+            assert spec["second_speed"] == 0.9
         rows = json.loads(spec["manifest"])
-        assert [row["index"] for row in rows] == list(range(1, 13))
-        assert [row.get("second", False) for row in rows] == [False] * 9 + [True] * 3
+        assert [row["index"] for row in rows] == list(range(1, total + 1))
+        assert [row.get("second", False) for row in rows] == ([False] * 4 if same_voice else [False] * 9 + [True] * 3)
         if uncertain:
             raise comfyui.SubmissionUnknown("lost response")
         return "prompt"
@@ -311,16 +326,18 @@ def test_qwen_tail_shared_submission(tmp_path, monkeypatch, uncertain):
         return 1.0
 
     monkeypatch.setattr(cloud_voice.cloud_tts, "download_wav", download)
-    rows = [dict(index=i, audio=audio(i)) for i in range(12, 0, -1)]
-    monkeypatch.setattr(comfyui, "completed_outputs", lambda *_: {
-        "2": {"device": ["cuda:0"], "segments": [json.dumps(rows)]}})
+    rows = [dict(index=i, audio=audio(i)) for i in range(total, 0, -1)]
+    monkeypatch.setattr(comfyui, "completed_outputs", lambda _, key: {
+        "2": {"device": ["cuda:0"], "segments": [json.dumps(
+            [dict(index=i, audio=audio(i)) for i in initial[key]] if key in initial else rows)]}})
     clock = SimpleNamespace(now=100.0)
     monkeypatch.setattr(cloud_voice, "time", SimpleNamespace(time=lambda: clock.now))
     with Session(store) as session:
         session.add(ShotImageConnection(port=8189, credential_id="fixture", ssh_host="fixture"))
-        for name, count in (("A", 9), ("B", 11)):
+        for name, count in (("A", 13 if same_voice else 9), ("B", 11)):
+            created.add(name)
             ref = tmp_path / f"{name}.wav"
-            ref.write_text(name)
+            ref.write_text("A" if same_voice else name)
             session.add(VoiceProfile(id=name, name=name, reference_audio_path=str(ref),
                                      config_json=json.dumps({"tts_engine": "qwen3_tts", "language": "en-US"})))
             session.commit()
@@ -332,6 +349,20 @@ def test_qwen_tail_shared_submission(tmp_path, monkeypatch, uncertain):
             for i in range(2, count + 1):
                 session.add(VideoTranscriptSegment(plan_id=data["plan_id"], position=i, text=f"{name}{i}"))
             session.commit()
+            if name == "A" and same_voice:
+                # Submit before B arrives. Leave A13 available for the next dispatch.
+                for group in range(3 if legacy else 1):
+                    for _ in range(2):
+                        clock.now += 10
+                        assert cloud_voice.process_next(session)
+                    if legacy and group < 2:
+                        for _ in range(2):
+                            clock.now += 10
+                            assert cloud_voice.process_next(session)
+        if same_voice:
+            for _ in range(2):
+                clock.now += 10
+                assert cloud_voice.process_next(session)
         for _ in range(2):
             assert cloud_voice.process_next(session)
         assert len(submitted) == 1
@@ -340,13 +371,15 @@ def test_qwen_tail_shared_submission(tmp_path, monkeypatch, uncertain):
         for _ in range(4 if uncertain else 2):
             clock.now += 10
             assert cloud_voice.process_next(session)
-        batches = session.exec(select(CloudVoiceBatch)).all()
+        batches = session.exec(select(CloudVoiceBatch).where(CloudVoiceBatch.status != "done")).all()
         assert len(batches) == 2 and len(submitted) == 1
         for batch in batches:
             assert batch.status == "downloading"
-            expected = range(10, 13) if batch.task_id == task.id else range(1, 10)
+            peer = batch.task_id == task.id
+            expected = range(primary_count + 1, total + 1) if peer else range(1, primary_count + 1)
+            start = 13 if same_voice and not peer else 1
             assert json.loads(batch.results_json) == [
-                dict(index=i, audio=audio(n)) for i, n in enumerate(expected, 1)]
+                dict(index=i, audio=audio(n)) for i, n in enumerate(expected, start)]
         assert task.status == "paused"
         for _ in range(2):
             clock.now += 10
@@ -354,8 +387,10 @@ def test_qwen_tail_shared_submission(tmp_path, monkeypatch, uncertain):
         for batch in batches:
             assert batch.status == "done"
             owner = session.get(VoiceGenerationTask, batch.task_id)
-            expected = range(10, 13) if owner.id == task.id else range(1, 10)
-            for i, n in enumerate(expected, 1):
+            peer = batch.task_id == task.id
+            expected = range(primary_count + 1, total + 1) if peer else range(1, primary_count + 1)
+            start = 13 if same_voice and not peer else 1
+            for i, n in enumerate(expected, start):
                 assert cloud_voice._wav_path(owner, i).read_text() == audio(n)["filename"]
         assert task.status == "paused"
         voice_generation_queue.resume_task(session, task)

@@ -132,7 +132,11 @@ def test_long_cloud_narration_resumes_and_retries_alignment(tmp_path, monkeypatc
             with Session(store) as session:
                 assert cloud_voice.process_next(session)
 
-    tick(3 if segment_seconds == 100 else 2)  # Persist an interrupted submission, then restart with fresh sessions.
+    tick(1)
+    with Session(store) as session:
+        task = session.get(VoiceGenerationTask, task_id)
+        assert (task.status, task.started_at, task.attempt_count) == ("queued", None, 0)
+    tick(2 if segment_seconds == 100 else 1)  # Persist an interrupted submission.
     with Session(store) as session:
         task = session.get(VoiceGenerationTask, task_id)
         voice_generation_queue.pause_task(session, task)
@@ -214,3 +218,57 @@ def test_qwen_cloud_speed_survives_profile_edits(tmp_path, monkeypatch):
         assert json.loads(task.cloud_config_json)["speed"] == 0.85
         segments = voice_generation_queue.plan_segments(session, task.plan_id)
         assert [row.text for row in segments] == [("narration " * 600).strip()]
+
+
+def test_serial_queue_recovers_waiters_and_keeps_port_between_batches():
+    store = create_engine("sqlite://")
+    SQLModel.metadata.create_all(store)
+    with Session(store) as session:
+        for seq, port in enumerate((8189, 8189, 8190), 1):
+            session.add(VoiceGenerationTask(
+                id=str(seq), voice_profile_id="v", voice_profile_name="Voice", text="test",
+                output_filename="test.wav", queue_sequence=seq, cloud_config_json=json.dumps({"port": port}),
+                status="running", started_at="old", attempt_count=1,
+            ))
+        active = CloudVoiceBatch(id="a", task_id="1", port=8189, kind="tts", items_json="[]",
+                                 status="remote", prompt_id="prompt")
+        waiting = CloudVoiceBatch(id="b", task_id="2", port=8189, kind="tts", items_json="[]")
+        session.add_all([active, waiting])
+        session.commit()
+        cloud_voice.recover_interrupted_batches(session)
+        second = session.get(VoiceGenerationTask, "2")
+        assert (second.status, second.started_at, second.attempt_count) == ("queued", None, 0)
+        assert cloud_voice._queue_heads(session) == {"1", "3"}
+        active.next_check = cloud_voice.time.time() + 300
+        other = session.get(VoiceGenerationTask, "3")
+        other.status = "completed"
+        session.commit()
+        assert not cloud_voice.process_next(session)
+        other.status = "running"
+        first = session.get(VoiceGenerationTask, "1")
+        first.status = "paused"
+        session.commit()
+        assert cloud_voice._queue_heads(session) == {"1", "3"}
+        active.status = "done"
+        first.status = "running"
+        session.commit()
+        assert cloud_voice._queue_heads(session) == {"1", "3"}
+        first.status = "completed"
+        session.commit()
+        assert cloud_voice._queue_heads(session) == {"2", "3"}
+
+
+def test_invalid_snapshot_and_distinct_forwards():
+    store = create_engine("sqlite://")
+    SQLModel.metadata.create_all(store)
+    with Session(store) as session:
+        for i, raw in enumerate(("{}", '{"port":8189,"narration_forward":18191}')):
+            session.add(VoiceGenerationTask(id=str(i), voice_profile_id="v", voice_profile_name="Voice",
+                                            text="test", output_filename="v.wav", queue_sequence=i,
+                                            cloud_config_json=raw))
+        session.commit()
+        cloud_voice.recover_interrupted_batches(session)
+        assert session.get(VoiceGenerationTask, "0").status == "failed"
+        assert cloud_voice._queue_heads(session) == {"1"}
+        assert cloud_voice._forward_port(session, 8189) == 18191
+        assert cloud_voice._forward_port(session, 8190) == 18192

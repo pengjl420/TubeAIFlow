@@ -29,3 +29,4 @@ class CloudTTSTest(SQLModel, table=True):
     created_at: float
     updated_at: float
     next_check: float = 0
+    missing_since: float = Field(default=0, sa_column_kwargs={"server_default": "0"})

@@ -55,9 +55,20 @@ def test_alignment_isolates_errors(cuda, monkeypatch, tmp_path):
     assert {k: v[0]["text"] for k, v in json.loads(result.read_text()).items()} == {"2": "2", "3": "3"}
 
 
-def test_tts_batch_mapping(cuda, monkeypatch, tmp_path):
+@pytest.mark.parametrize("free,expected", [(24, [2]), (10, [2]), (9, [1, 1])])
+def test_tts_batch_mapping(cuda, monkeypatch, tmp_path, free, expected):
+    cuda.mem_get_info = lambda: (free << 30, 32 << 30)
+    texts = {"x": "x" * 2499, "long": "y" * 2571}
+    sizes = []
+
     def generate(text, language, voice_clone_prompt, **kwargs):
-        assert text == ["long", "x"] and language == ["English"] * 2 and voice_clone_prompt == ["ref"] * 2
+        if isinstance(text, str):
+            assert language == "English"
+            text = [text]
+        else:
+            assert text == [texts["long"], texts["x"]] and language == ["English"] * 2
+        sizes.append(len(text))
+        assert voice_clone_prompt == ["ref"] * len(text)
         return text, 24000
 
     model = NS(generate_voice_clone=generate, create_voice_clone_prompt=lambda **k: ["ref"])
@@ -65,12 +76,13 @@ def test_tts_batch_mapping(cuda, monkeypatch, tmp_path):
     monkeypatch.setitem(sys.modules, "soundfile", NS(write=lambda path, wav, rate: Path(path).write_text(wav)))
     monkeypatch.setattr(sys, "path", sys.path.copy())
     manifest = tmp_path / "input"
-    manifest.write_text(json.dumps([dict(segment_id=i, text=i, output_path=str(tmp_path / i)) for i in ["x", "long"]]))
+    manifest.write_text(json.dumps([dict(segment_id=i, text=texts[i], output_path=str(tmp_path / i)) for i in ["x", "long"]]))
     monkeypatch.setattr(sys, "argv", ["tts", "--qwen-root", str(tmp_path), "--model-dir", ".", "--require-gpu",
                                     "--voice", "ref", "--language", "English", "--batch-file", str(manifest),
                                     "--result-file", str(tmp_path / "result"), "--progress-file", str(tmp_path / "progress")])
     assert qwen3_tts_runner.main() == 0
-    assert (tmp_path / "x").read_text() == "x" and (tmp_path / "long").read_text() == "long"
+    assert sizes == expected
+    assert all((tmp_path / key).read_text() == value for key, value in texts.items())
     assert json.loads((tmp_path / "progress").read_text())["completed"] == 2
 
 
@@ -90,6 +102,8 @@ def test_submit_persists_negotiated_manifest(monkeypatch, modern, dedicated, set
     monkeypatch.setattr(service, "_wav_path", lambda task, index: index)
     monkeypatch.setattr(service.cloud_gpu, "lock_database", lambda _: None)
     task = NS(id=1, status="completed", subtitle_status="cloud_queued")
+    monkeypatch.setattr(service.cloud_gpu, "phase_allowed", lambda *_: True)
+    monkeypatch.setattr(service, "_queue_heads", lambda _: {task.id})
     rows = [dict(index=i, text="a" * width) for i in range(1, 21)]
     batch = NS(id="a" * 32, kind="alignment", items_json=json.dumps(rows))
     committed = []
@@ -323,3 +337,58 @@ def test_alignment_recovers_interrupted_runner(cuda, monkeypatch, tmp_path, time
     result = run(tmp_path, [dict(id=x, wav=x, text=x) for x in "ab"], "English")
     assert result["a"][0]["text"] == "a"
     assert result["b"] == {"failure": "timeout" if timeout else "process"}
+
+
+@pytest.mark.parametrize("width", [2, 3, 4])
+def test_long_segments_share_inference(cuda, monkeypatch, width):
+    monkeypatch.setenv("NARRATION_TTS_BATCH", str(width))
+    rows = [2581, 2495, 2614, 2707][:width]
+    sizes = []
+
+    def infer(group):
+        sizes.append(len(group))
+        return group
+
+    list(runner_io.inference_batches(rows, infer, stage="TTS", gpu=True, length=int, budget=12000))
+    assert sizes == [width]
+
+
+def test_progress_sample_is_scoped_and_expires(monkeypatch):
+    from app.services.narration import cloud_voice
+    monkeypatch.setattr(cloud_voice, "_samples", {})
+    monkeypatch.setattr(cloud_voice, "time", NS(monotonic=lambda: 10))
+    response = NS(status_code=200, json=lambda: dict(size=4, gpu=42, completed=1, text="private"))
+    cloud_voice._sample_progress(NS(get=lambda *a, **kw: response), NS(id="first"))
+    assert cloud_voice.live_progress("first") == dict(size=4, gpu=42, completed=1)
+    assert not cloud_voice.live_progress("second")
+    monkeypatch.setattr(cloud_voice.time, "monotonic", lambda: 21)
+    assert not cloud_voice.live_progress("first")
+
+
+def test_narration_timeout_and_live_metrics(cuda, monkeypatch, tmp_path):
+    import subprocess
+
+    routes = NS(get=lambda path: lambda func: func)
+    monkeypatch.setitem(sys.modules, "server", NS(PromptServer=NS(instance=NS(routes=routes))))
+    for module in ("folder_paths", "soundfile", "aiohttp"):
+        monkeypatch.setitem(sys.modules, module, NS(web=NS()))
+    root = Path(__file__).resolve().parents[3] / "scripts/cloud_narration"
+    nodes = runpy.run_path(str(root / "nodes.py"))
+    run = nodes["run_engine"]
+    monkeypatch.setitem(run.__globals__, "ROOT", tmp_path)
+    monkeypatch.setitem(run.__globals__, "ENV_ROOT", tmp_path)
+    python = tmp_path / "align/bin/python"
+    python.parent.mkdir(parents=True)
+    python.touch()
+    deadlines = []
+    monkeypatch.setattr(subprocess, "run", lambda *a, **kw: deadlines.append(kw["timeout"]))
+    run("align", ["qwen3_tts_runner.py"], segments=4)
+    run("align", ["align.py"], segments=4)
+    assert deadlines == [2400, 600]
+    key = "a" * 32
+    work = tmp_path / "tmp" / (key + "-abc")
+    work.mkdir(parents=True)
+    (work / "progress.json").write_text(json.dumps(dict(batch_size=4, completed=0, text="private")))
+    monkeypatch.setattr(subprocess, "check_output", lambda *a, **kw: "37\n")
+    assert nodes["batch_progress"](key) == dict(size=4, completed=0, gpu=37)
+    assert nodes["batch_progress"]("*") == {}

@@ -81,6 +81,10 @@ class ConnectionError(ComfyError):
     pass
 
 
+class ExecutionFailed(ComfyError):
+    """History confirms the prompt ended without a usable result."""
+
+
 class RemoteWorkLost(ComfyError):
     pass
 
@@ -259,10 +263,10 @@ def _completed_history(http: httpx.Client, prompt_id: str) -> dict | None:
             node = str(detail.get("node_id", ""))
             suffix = f"（节点 {node}）" if re.fullmatch(r"[0-9:]+", node) else ""
             if "outofmemory" in str(detail.get("exception_type", "")).lower():
-                raise ComfyError(f"云端 GPU 显存不足{suffix}，请检查实例负载或降低工作流分辨率。")
-            raise ComfyError(f"ComfyUI 执行失败{suffix}，请查看云端执行记录。")
+                raise ExecutionFailed(f"云端 GPU 显存不足{suffix}，请检查实例负载或降低工作流分辨率。")
+            raise ExecutionFailed(f"ComfyUI 执行失败{suffix}，请查看云端执行记录。")
     if status.get("status_str") == "error":
-        raise ComfyError("ComfyUI 执行失败，请查看云端执行记录。")
+        raise ExecutionFailed("ComfyUI 执行失败，请查看云端执行记录。")
     if status.get("completed") is not True:
         return None
     return entry

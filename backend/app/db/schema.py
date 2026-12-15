@@ -12,7 +12,7 @@ from sqlmodel import SQLModel
 from app.infrastructure.video_production_triggers import install_video_production_triggers
 from app.shared.time import utc_now_iso
 
-LATEST_SCHEMA_VERSION = 71
+LATEST_SCHEMA_VERSION = 74
 BASELINE_SCHEMA_VERSION = 43
 
 _COMPUTE_POWER_CONFLICT_TRIGGER = """
@@ -352,10 +352,27 @@ def _upgrade_60_onward(connection, version: int) -> None:
             if name not in columns:
                 connection.exec_driver_sql(f"ALTER TABLE shot_media_batches ADD COLUMN {name} VARCHAR")
         # pending_export_cleanup is created by metadata.create_all in this transaction.
+    elif version == 72 and inspect(connection).has_table("shot_media_batches"):
+        # Video batches wait behind all runnable images without reserving the port.
+        connection.exec_driver_sql("DROP INDEX IF EXISTS ix_shot_media_batch_active_port")
+        connection.exec_driver_sql("""
+            CREATE UNIQUE INDEX ix_shot_media_batch_active_port ON shot_media_batches (port)
+            WHERE status = 'images' AND paused = 0
+        """)
+
+    elif version == 73 and inspect(connection).has_table("shot_image_jobs"):
+        columns = _columns(connection, "shot_image_jobs")
+        for name in ("remote_client_id", "remote_output_node"):
+            if name not in columns:
+                connection.exec_driver_sql(f"ALTER TABLE shot_image_jobs ADD COLUMN {name} VARCHAR NOT NULL DEFAULT ''")
+
+    elif version == 74:
+        if inspect(connection).has_table("cloud_tts_tests") and "missing_since" not in _columns(connection, "cloud_tts_tests"):
+            connection.exec_driver_sql("ALTER TABLE cloud_tts_tests ADD COLUMN missing_since FLOAT NOT NULL DEFAULT 0")
 
 
 def bootstrap_or_upgrade(connection, *, target_version: int, validate_fn) -> None:
-    """Create the current baseline schema on empty DBs or apply incremental v44–v71 steps."""
+    """Create the current baseline schema on empty DBs or apply incremental v44–v74 steps."""
     if target_version < BASELINE_SCHEMA_VERSION:
         raise ValueError(
             f"Legacy schema targets below v{BASELINE_SCHEMA_VERSION} are no longer supported "

@@ -129,7 +129,8 @@ def _submit(session: Session, http: httpx.Client, task: CloudTTSTest) -> None:
     if (result.get("name"), result.get("subfolder"), result.get("type")) != (filename, "", "input"):
         raise comfyui.ComfyError("云端没有确认保存参考音频。")
     cloud_gpu.lock_database(session)
-    if not cloud_gpu.can_submit_locked(session, task.connection_port, "narration"):
+    if (not cloud_gpu.phase_allowed(session, "narration")
+            or not cloud_gpu.can_submit_locked(session, task.connection_port, "narration")):
         session.rollback()
         return
     task.status = "submitting"
@@ -150,7 +151,16 @@ _find_prompt = find_prompt
 def _receive(http: httpx.Client, task: CloudTTSTest) -> None:
     outputs = comfyui.completed_outputs(http, task.prompt_id)
     if outputs is None:
-        return
+        if comfyui.prompt_queue_state(http, task.prompt_id):
+            task.missing_since = 0
+            return
+        task.missing_since = task.missing_since or time.time()
+        if time.time() - task.missing_since < 60:
+            return
+        outputs = comfyui.completed_outputs(http, task.prompt_id)
+        if outputs is None:
+            raise comfyui.ComfyError("云端队列和历史持续找不到原测试，已结束等待，未重新提交。")
+    task.missing_since = 0
     saved = outputs.get("3", {})
     audio = saved.get("audio", [])
     devices = saved.get("device", [])
@@ -262,7 +272,8 @@ def process_next(session: Session) -> bool:
     if task is None:
         return False
     phase = task.status
-    if phase == "queued" and not cloud_gpu.prepare_dispatch(session, task.connection_port, "narration"):
+    if phase == "queued" and (not cloud_gpu.phase_allowed(session, "narration")
+                              or not cloud_gpu.prepare_dispatch(session, task.connection_port, "narration")):
         session.exec(update(CloudTTSTest).where(
             CloudTTSTest.id == task.id, CloudTTSTest.status == "queued", CloudTTSTest.next_check <= now,
         ).values(next_check=time.time() + cloud_gpu.RETRY_SECONDS))
@@ -286,11 +297,15 @@ def process_next(session: Session) -> bool:
             else:
                 task.prompt_id = _find_prompt(http, task.id)
                 task.status = "remote" if task.prompt_id else "submission_unknown"
-                if not task.prompt_id:
+                if task.prompt_id:
+                    task.missing_since = 0
+                else:
+                    task.missing_since = task.missing_since or time.time()
                     task.error = "尚未在云端队列或最近的记录中找到原任务。"
     except comfyui.SubmissionUnknown as exc:
         task.status, task.error = "submission_unknown", str(exc)
     except (httpx.HTTPError, ssh_tunnel.TunnelError) as exc:
+        task.missing_since = 0
         task.status = "failed" if phase == "queued" else phase
         task.error = str(exc) if isinstance(exc, ssh_tunnel.TunnelError) else (
             "无法访问云端配音服务，请核对 SSH 隧道和独立实例。"

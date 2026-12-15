@@ -223,13 +223,14 @@ def reserve_generation(session: Session, book_id: str, port: int) -> None:
         select(ShotMediaBatch.id).where(
             (
                 ShotMediaBatch.status.in_(BATCH_GPU_STATUSES)
-                & ((ShotMediaBatch.book_id == book_id) | (ShotMediaBatch.port == port))
+                & ((ShotMediaBatch.book_id == book_id) | ((ShotMediaBatch.port == port)
+                   & (ShotMediaBatch.status == "images") & ShotMediaBatch.paused.is_(False)))
             )
             | (
                 (ShotMediaBatch.status == "queued")
                 & (
                     (ShotMediaBatch.book_id == book_id)
-                    | ((ShotMediaBatch.port == port) & ~waiting_for_merge)
+                    | ((ShotMediaBatch.port == port) & ~waiting_for_merge & ShotMediaBatch.paused.is_(False))
                 )
             )
         )

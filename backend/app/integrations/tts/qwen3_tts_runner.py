@@ -97,10 +97,12 @@ def main() -> int:
 
     def generate(group):
         task = group[0]
-        write_json(progress_file, progress_payload(
-            total, segment_ids, results, task["segment_id"], len(results) + 1, "running"
-        ))
         size = len(group)
+        payload = progress_payload(total, segment_ids, results, task["segment_id"], len(results) + 1, "running")
+        payload["batch_size"] = size
+        write_json(progress_file, payload)
+        if args.require_gpu:
+            print(f"narration stage=TTS_START size={size} budget={budget}", flush=True)
         wavs, rate = model.generate_voice_clone(
             text=[row["text"] for row in group] if size > 1 else task["text"],
             language=[args.language] * size if size > 1 else args.language,
@@ -109,8 +111,17 @@ def main() -> int:
         )
         return [(wav, rate) for wav in wavs]
 
+    budget = 4400
+    if args.require_gpu and args.device.startswith("cuda"):
+        # Check headroom after loading the model and the voice prompt.
+        try:
+            free, total_bytes = torch.cuda.mem_get_info()
+            if total_bytes >= 30 << 30 and free >= 10 << 30:
+                budget = 12000
+        except (RuntimeError, AttributeError):
+            pass
     batches = inference_batches(tasks, generate, stage="TTS", gpu=args.device.startswith("cuda"),
-                                length=lambda row: len(row["text"]), budget=4400, maximum=8, enabled=args.require_gpu)
+                                length=lambda row: len(row["text"]), budget=budget, maximum=8, enabled=args.require_gpu)
     for index, (task, output, error) in enumerate(batches, start=1):
         output_path = Path(task["output_path"]).resolve()
         try:

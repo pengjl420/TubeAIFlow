@@ -353,10 +353,12 @@ def _delete_book_content(session: Session, book_id: str, shot_id: str | None = N
         session.commit()
         for batch_id in merging:
             process_runner.cancel(merge_process_id(batch_id))
-    unconfirmed = sum(
-        not cancel_remote(session, job.port, job.prompt_id)
-        for job in active_jobs if job.status in ("submitting", "remote", "waiting_remote", "submission_unknown")
-    )
+    # A paired image prompt belongs to two shots in the same terminated batch.
+    targets = {(job.port, job.prompt_id) for job in active_jobs
+               if job.prompt_id and job.status in ("remote", "waiting_remote")}
+    unconfirmed = sum(job.status in ("submitting", "submission_unknown") or
+                      (not job.prompt_id and job.status in ("remote", "waiting_remote")) for job in active_jobs)
+    unconfirmed += sum(not cancel_remote(session, port, prompt) for port, prompt in targets)
     pending = retry_abandoned(session, abandoned) if abandoned else 0
     result = {"unconfirmed_remote": unconfirmed}
     if pending:

@@ -52,6 +52,14 @@ def transcript_search(payload: dict[str, str], session: Session = Depends(get_se
     return {"success": True, "data": [key for key, text in rows if query in text.casefold()]}
 
 
+@router.get("/cloud-progress")
+def cloud_progress(session: Session = Depends(get_session)) -> dict:
+    batch = cloud_voice.CloudVoiceBatch
+    rows = session.exec(select(batch.task_id, batch.id).where(batch.status == "remote", batch.kind == "tts"))
+    return {"success": True, "data": {task: sample for task, key in rows
+                                      if (sample := cloud_voice.live_progress(key))}}
+
+
 @router.get("/active-progress")
 def active_progress(session: Session = Depends(get_session), include_waiting: bool = False) -> dict:
     task = VoiceGenerationTask

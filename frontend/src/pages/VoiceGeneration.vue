@@ -33,7 +33,7 @@ import {
 } from '../api/voiceGeneration'
 import { getDefaultShotConnection } from '../api/shotBooks'
 import { createPlanAndGenerateAudio, generatePlanAudio, listVideoPlans, previewTranscript, type TranscriptPreview, type VideoPlanSummary } from '../api/videoPlans'
-import { activeProgress, searchTranscripts } from '../api/voiceGeneration'
+import { activeProgress, cloudProgress, searchTranscripts } from '../api/voiceGeneration'
 import { ApiError } from '../api/client'
 import { confirmAction, dismissToast, showToast, type ToastOptions } from '../services/feedback'
 
@@ -406,9 +406,15 @@ async function refreshTasks(manual = false, poll = false) {
   await taskRequest
 }
 
+const samples = ref<Awaited<ReturnType<typeof cloudProgress>>>({})
 let progressRevision = 0
 async function updateProgress(rows: VoiceGenerationTask[], includeWaiting: boolean) {
   const revision = ++progressRevision
+  if (rows.some(row => row.execution === 'cloud' && row.status === 'running')) {
+    void cloudProgress().catch(() => ({})).then(data => {
+      if (mounted && revision === progressRevision) samples.value = data
+    })
+  } else samples.value = {}
   const active = rows.filter(row => row.execution !== 'cloud' && (row.status === 'running'
     || (includeWaiting && row.attempt_count && ['paused', 'queued'].includes(row.status))))
   if (!active.length) return
@@ -626,9 +632,19 @@ async function submitTask(plan?: VideoPlanSummary) {
   }
 }
 
+// 接口的 queue_position 包含生成中的任务，页面只给等待中的任务编号。
+const waitingPositions = computed(() => {
+  const waiting = tasks.value.filter(task => task.status === 'queued')
+    .sort((a, b) => a.queue_sequence - b.queue_sequence)
+  return new Map(waiting.map((task, index) => [task.id, index + 1]))
+})
+
 function statusText(task: VoiceGenerationTask) {
   if (task.status === 'running') return '生成中'
-  if (task.status === 'queued') return task.queue_position ? `排队第 ${task.queue_position} 位` : '排队中'
+  if (task.status === 'queued') {
+    const position = waitingPositions.value.get(task.id)
+    return position ? `排队第 ${position} 位` : '排队中'
+  }
   if (task.status === 'paused') return '已暂停'
   return task.status === 'completed' ? '生成完成' : '生成失败'
 }
@@ -892,6 +908,11 @@ onBeforeUnmount(() => {
             <div>
               <span>{{ task.completed_segments == null ? '正在准备配音' : task.completed_segments === taskSegmentCount(task) ? '正在检查并合并音频' : '分段配音进度' }}</span>
               <strong v-if="task.completed_segments != null">{{ task.completed_segments }} / {{ taskSegmentCount(task) }} 段</strong>
+            </div>
+            <div v-if="task.cloud_state === 'remote' && samples[task.id]">
+              <span>本批已生成 {{ samples[task.id].completed }} 段</span>
+              <span v-if="samples[task.id].size">正在同时推理 {{ samples[task.id].size }} 段</span>
+              <span v-if="samples[task.id].gpu != null">GPU 利用率 {{ samples[task.id].gpu }}%</span>
             </div>
             <progress :value="task.completed_segments ?? undefined" :max="taskSegmentCount(task) || 1"
               :aria-label="task.completed_segments == null ? '正在准备配音' : '已生成配音分段'" />

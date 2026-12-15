@@ -20,7 +20,7 @@ from app.infrastructure.output_names import new_record_id
 from app.integrations.tts.runner_io import sha256_file
 from app.models.shot_book import BookShot, ShotBook
 from app.models.shot_image import (
-    ACTIVE_ASSET_STATUSES, BATCH_GPU_STATUSES, BATCH_RUNNING_STATUSES, PendingExportCleanup, ShotImageJob, ShotMediaBatch,
+    ACTIVE_ASSET_STATUSES, BATCH_RUNNING_STATUSES, PendingExportCleanup, ShotImageJob, ShotMediaBatch,
 )
 from app.models.video_production import VideoProduction, VideoProductionEvent
 from app.models.voice_generation import VoiceGenerationTask
@@ -488,12 +488,13 @@ def _restore_failed_batch(session: Session, batch: ShotMediaBatch) -> None:
     if missing_jobs:
         raise HTTPException(409, "原批次的镜头任务已缺失，无法继续。")
     if session.exec(select(ShotMediaBatch.id).where(
-        ((ShotMediaBatch.port == batch.port) & ShotMediaBatch.status.in_(BATCH_GPU_STATUSES))
+        ((ShotMediaBatch.port == batch.port) & (ShotMediaBatch.status == "images")
+         & ShotMediaBatch.paused.is_(False) & (not videos_exist))
         | ((ShotMediaBatch.book_id == batch.book_id) & ShotMediaBatch.status.in_(BATCH_RUNNING_STATUSES)),
     )).first() or session.exec(select(ShotImageJob.id).where(
         ShotImageJob.batch_id.is_distinct_from(batch.id),
         ShotImageJob.status.in_((*ACTIVE_ASSET_STATUSES, "waiting_references")),
-        (ShotImageJob.port == batch.port) | (ShotImageJob.book_id == batch.book_id),
+        ShotImageJob.book_id == batch.book_id,
     )).first():
         raise HTTPException(409, "请先完成或处理此分镜和云端连接上的其他生成任务。")
     for job in jobs.values():
@@ -501,6 +502,7 @@ def _restore_failed_batch(session: Session, batch: ShotMediaBatch) -> None:
             continue
         has_dependencies = any(ref.get("dependency_id") for ref in json.loads(job.references_json))
         job.status = "waiting_references" if has_dependencies else "pending"
+        job.remote_client_id = job.remote_output_node = ""
         job.error = job.prompt_id = ""
         job.outputs_json = job.images_json = "[]"
         job.started_at = job.finished_at = job.deadline = job.next_check = 0

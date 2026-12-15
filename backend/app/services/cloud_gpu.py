@@ -8,6 +8,7 @@ import httpx
 from sqlmodel import Session, select
 
 from app.database import begin_immediate
+from app.infrastructure import process_runner
 from app.integrations import comfyui, ssh_tunnel
 from app.models.cloud_gpu import CloudGPUInstance
 from app.models.cloud_tts import CloudTTSTest
@@ -43,28 +44,30 @@ def busy(session: Session, port: int, role: str, *, include_archive: bool = Fals
             or _has(session, CloudVoiceBatch, CloudVoiceBatch.port == port, CloudVoiceBatch.status.in_(statuses)))
 
 
-def _visual_stage(session: Session, instance: CloudGPUInstance) -> bool:
-    batch = session.get(ShotMediaBatch, instance.visual_batch_id) if instance.visual_batch_id else None
-    return bool(batch and batch.status == instance.visual_phase and not batch.paused)
-
-
-def _opposite_waiting(session: Session, port: int, role: str) -> bool:
-    if role == "visual":
-        active_task = select(VoiceGenerationTask.id).where(
-            VoiceGenerationTask.id == CloudVoiceBatch.task_id,
-            VoiceGenerationTask.status.in_(("queued", "running")) | (
-                (VoiceGenerationTask.status == "completed") & (VoiceGenerationTask.subtitle_status == "cloud_queued")
-            ),
-        ).exists()
-        return (_has(session, CloudTTSTest, CloudTTSTest.connection_port == port, CloudTTSTest.status == "queued")
-                or _has(session, CloudVoiceBatch, CloudVoiceBatch.port == port,
-                        CloudVoiceBatch.status == "queued", active_task))
-    batch_ready = select(ShotMediaBatch.id).where(
-        ShotMediaBatch.id == ShotImageJob.batch_id,
-        ShotMediaBatch.status.in_(("images", "videos")), ShotMediaBatch.paused.is_(False),
+def phase_allowed(session: Session, phase: str) -> bool:
+    """Global production order. Recheck under BEGIN IMMEDIATE before claiming work."""
+    job, batch = ShotImageJob, ShotMediaBatch
+    # Pausing a parent does not withdraw an already accepted prompt.
+    if _has(session, job, job.status.in_(VISUAL_REMOTE), job.media_kind != phase):
+        return False
+    if phase == "narration":
+        return True
+    voice = VoiceGenerationTask
+    if (process_runner.stage_running("tts")
+            or _has(session, voice, voice.status.in_(("queued", "running")) |
+                    ((voice.status == "completed") & (voice.subtitle_status == "cloud_queued")))
+            or _has(session, CloudVoiceBatch, CloudVoiceBatch.status.in_(NARRATION_REMOTE))
+            or _has(session, CloudTTSTest, CloudTTSTest.status.in_(("queued", *NARRATION_REMOTE)))):
+        return False
+    if phase == "image":
+        return True
+    ready = select(batch.id).where(
+        batch.id == job.batch_id, batch.status == "images", batch.paused.is_(False),
     ).exists()
-    return _has(session, ShotImageJob, ShotImageJob.port == port, ShotImageJob.status == "pending",
-                ShotImageJob.batch_id.is_(None) | batch_ready)
+    return phase == "video" and not _has(
+        session, job, job.media_kind == "image", job.status == "pending",
+        job.batch_id.is_(None) | ready,
+    )
 
 
 def can_submit_locked(session: Session, port: int, role: str, batch_id: str | None = None) -> bool:
@@ -77,9 +80,6 @@ def can_submit_locked(session: Session, port: int, role: str, batch_id: str | No
     opposite = "narration" if role == "visual" else "visual"
     if busy(session, port, opposite) or (role == "narration" and busy(session, port, role)):
         return False
-    if _opposite_waiting(session, port, role) and not instance.first_dispatch:
-        if role != "visual" or instance.visual_batch_id != batch_id or not _visual_stage(session, instance):
-            return False
     instance.message = ""
     instance.first_dispatch = False
     if role == "visual":
@@ -182,9 +182,8 @@ def prepare_dispatch(session: Session, port: int, role: str, batch_id: str | Non
         # Keep the final submission transaction as the sole writer of admission state.
         session.rollback()
         return allowed
-    if (row.owner and ((row.first_dispatch and _opposite_waiting(session, port, role))
-                       or busy(session, port, row.owner)
-                       or (row.owner == "visual" and _visual_stage(session, row)))):
+    # Global phase priority supersedes the old alternating per-port policy.
+    if row.owner and busy(session, port, row.owner):
         session.rollback()
         return False
 

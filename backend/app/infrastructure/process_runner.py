@@ -243,6 +243,12 @@ def _terminate_process_tree(process: subprocess.Popen) -> None:
         pass
 
 
+def stage_running(stage: str) -> bool:
+    """Include cancelled workers until their controlled context actually exits."""
+    with _lock:
+        return any(state.stage == stage for state in _states.values())
+
+
 def status(project_id: str) -> dict:
     with _lock:
         state = _states.get(project_id)

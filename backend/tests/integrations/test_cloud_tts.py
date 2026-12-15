@@ -14,7 +14,7 @@ from app.integrations import comfyui
 from app.models.cloud_gpu import CloudGPUInstance
 from app.models.cloud_tts import CloudTTSTest
 from app.models.narration import VoiceProfile
-from app.models.shot_image import ShotImageConnection
+from app.models.shot_image import ShotImageConnection, ShotImageJob
 from app.services.narration import cloud_tts
 
 
@@ -49,7 +49,7 @@ def test_qwen_english_cloud_workflow():
 @pytest.mark.parametrize("include_alignment", [True, False])
 def test_cloud_tts_snapshots_voice_and_recovers_unknown_submission(tmp_path, monkeypatch, include_alignment):
     db = create_engine(f"sqlite:///{tmp_path / 'test.sqlite'}")
-    for model in (CloudTTSTest, VoiceProfile, ShotImageConnection, CloudGPUInstance):
+    for model in (CloudTTSTest, VoiceProfile, ShotImageConnection, CloudGPUInstance, ShotImageJob):
         model.__table__.create(db)
     original = tmp_path / "voice.wav"
     original.write_bytes(_wav_bytes())

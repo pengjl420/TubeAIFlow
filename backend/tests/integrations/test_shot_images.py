@@ -31,6 +31,8 @@ from app.infrastructure import ffmpeg
 from app.integrations import comfyui, ssh_password, ssh_tunnel
 from app.main import app
 from app.models.cloud_gpu import CloudGPUInstance
+from app.models.cloud_tts import CloudTTSTest
+from app.models.cloud_voice_batch import CloudVoiceBatch
 from app.models.shot_book import (
     BookAsset, BookAssetImage, BookCue, BookIssue, BookShot, BookShotAsset, BookShotCue, ShotBook, ShotFields,
 )
@@ -46,7 +48,7 @@ def setup(tmp_path, monkeypatch):
     engine = create_engine(f"sqlite:///{tmp_path / 'db.sqlite'}")
     for model in (VideoPlan, VoiceGenerationTask, ShotBook, BookShot, BookAsset, BookAssetImage, BookShotAsset, BookCue, BookShotCue, BookIssue,
                   ShotImageConnection, ShotGenerationDefaults, ShotImageJob, ShotMediaBatch, PendingExportCleanup, CloudGPUInstance,
-                  VideoProduction, VideoProductionEvent):
+                  VideoProduction, VideoProductionEvent, CloudTTSTest, CloudVoiceBatch):
         model.__table__.create(engine)
     with Session(engine) as session:
         session.add(ShotBook(id="book", workbook_name="shots.xlsx", project_title="Example", schema_version="1",
@@ -1589,6 +1591,8 @@ def test_media_batch_waits_for_every_image_and_preserves_order_through_merge(set
     next_response = api.post(next_url, json={"request_id": str(uuid4())})
     assert next_response.status_code == 202, next_response.text
     next_id = next_response.json()["data"]["id"]
+    # Explicitly hold the other book until this merge. A paused book no longer reserves its port.
+    assert api.post(f"{next_url}/{next_id}/pause").status_code == 200
     assert not process(engine)
     assert api.post(f"{batch_url}/resume").json()["data"]["paused"] is False
 
@@ -1613,6 +1617,8 @@ def test_media_batch_waits_for_every_image_and_preserves_order_through_merge(set
     assert calls == [("ref", "reference"), ("s2", "image"), ("s1", "image"), ("s2", "video"), ("s1", "video")]
     assert api.post(f"{batch_url}/pause").json()["data"]["status"] == "merge_pending"
     assert api.get(queued_url).json()["data"]["items"][0]["image"]["status"] == "queued"
+    assert api.post(f"{next_url}/{next_id}/resume").status_code == 200
+    assert process(engine)
     assert api.get(f"{next_url}/{next_id}").json()["data"]["items"][0]["image"]["status"] == "remote"
     with Session(engine) as session:
         assert not delivery._process_merge(session)
@@ -2813,3 +2819,115 @@ def test_export_abandoned_cleanup_survives_failed_deletion(setup, tmp_path, monk
     assert not (cache / "000000.mov").exists()
     assert (cache / "notes").exists()
     assert output.read_bytes() == b"previous"
+
+
+def _klein_graph(seed, refs=0):
+    from app.integrations import flux_pair
+
+    graph = {str(i): {"class_type": name, "inputs": {}} for i, name in flux_pair.BASE.items()}
+    graph["1"]["inputs"]["unet_name"] = "flux3-image-klein-int8-convrot.safetensors"
+    graph["2"]["inputs"]["type"] = "flux3"
+    for k in ("4", "5"):
+        graph[k]["inputs"] = {"text": f"prompt-{seed}-{k}", "clip": ["2", 0]}
+    graph["6"]["inputs"] = dict(width=1280, height=720, batch_size=1)
+    graph["7"]["inputs"] = dict(model=["1", 0], positive=["4", 0], negative=["5", 0], latent_image=["6", 0],
+                               steps=8, cfg=1, sampler_name="euler", scheduler="simple", seed=seed, denoise=1)
+    graph["8"]["inputs"] = dict(samples=["7", 0], vae=["3", 0])
+    graph["9"]["inputs"] = dict(images=["8", 0], filename_prefix=f"shot-{seed}")
+    shot_workflows._prepare_flux_klein(graph, refs, vary_seed=False)
+    return graph
+
+
+def test_flux_pair_reference_isolation():
+    from app.integrations import flux_pair
+
+    a, b = _klein_graph(1, 2), _klein_graph(2, 2)
+    graph = flux_pair.combine(a, b)
+    assert graph["117"]["inputs"]["images.image1"] == ["132", 0]
+    assert graph["17"]["inputs"]["images.image1"] == ["32", 0]
+    assert graph["7"]["inputs"]["positive_b"] == ["117", 0]
+    assert graph["7"]["inputs"]["negative_b"] == ["117", 1]
+    assert graph["109"]["inputs"]["images"] == ["108", 0]
+    assert b == _klein_graph(2, 2)
+    for incompatible in (_klein_graph(3), _klein_graph(3, 1)):
+        with pytest.raises(ValueError):
+            flux_pair.combine(a, incompatible)
+    b["7"]["inputs"]["cfg"] = 2
+    assert flux_pair.signature(b) is None
+
+
+@pytest.mark.parametrize("mode", ["normal", "unknown", "oom", "no_node", "paused"])
+def test_flux_pair_dispatch_and_recovery(setup, monkeypatch, tmp_path, mode):
+    _, engine = setup
+    with Session(engine) as session:
+        session.add(ShotImageConnection(port=8189, credential_id="test"))
+        session.add(ShotMediaBatch(id="pair", book_id="book", port=8189, workspace=str(tmp_path), created_at=1,
+                                   items_json=json.dumps([dict(image_id=i, shot_id=i) for i in ("a", "b")])))
+        for seed, key in enumerate(("a", "b"), 2):
+            session.add(BookShot(book_id="book", shot_id=key, shot_order=seed, start_ms=0, end_ms=1000,
+                                 duration_ms=1000, visual_source="generate_image", visual_description=key))
+            session.add(ShotImageJob(id=key, shot_id=key, book_id="book", port=8189, request_id=key,
+                                     batch_id="pair", workspace=str(tmp_path), output_node="9", created_at=key,
+                                     workflow_json=json.dumps(_klein_graph(seed)), workflow_sha256="test"))
+        session.commit()
+    posts = []
+
+    def remote(request):
+        path = request.url.path
+        if path == "/system_stats":
+            return httpx.Response(200, json={"devices": []})
+        if path.startswith("/object_info/"):
+            if mode == "paused":
+                with Session(engine) as session:
+                    session.get(ShotMediaBatch, "pair").paused = True
+                    session.commit()
+            return httpx.Response(200, json={} if mode == "no_node" else {"TubeAiFolwFluxPairV1": {}})
+        if path == "/prompt":
+            posts.append(json.loads(request.content))
+            if mode == "unknown":
+                raise httpx.ReadTimeout("timeout")
+            return httpx.Response(200, json={"prompt_id": "shared"})
+        if path == "/queue":
+            return httpx.Response(200, json={"queue_running": [[0, "shared", {}, {"client_id": posts[0]["client_id"]}]],
+                                             "queue_pending": []})
+        assert path == "/history/shared"
+        status = {"completed": True}
+        if mode == "oom":
+            status = {"messages": [["execution_error", {"exception_type": "OutOfMemoryError"}]]}
+        return httpx.Response(200, json={"shared": {"status": status, "outputs": {
+            node: {"images": [dict(filename=node + ".png", subfolder="", type="output")]} for node in ("9", "109")
+        }}})
+
+    mock_http(monkeypatch, remote)
+    monkeypatch.setattr(queue.credential_store, "load_secret", lambda _: TOKEN)
+    with Session(engine) as session:
+        assert queue.process_next(session)
+    with Session(engine) as session:
+        jobs = [session.get(ShotImageJob, k) for k in ("a", "b")]
+        if mode == "paused":
+            assert not posts and all(j.status == "pending" for j in jobs)
+            return
+        if mode == "no_node":
+            assert posts[0]["prompt"]["7"]["class_type"] == "KSampler"
+            assert jobs[1].status == "pending"
+            return
+        inputs = posts[0]["prompt"]["7"]["inputs"]
+        assert (inputs["seed_a"], inputs["seed_b"]) == (2, 3)
+        assert jobs[0].remote_client_id == jobs[1].remote_client_id == posts[0]["client_id"]
+        if mode == "unknown":
+            for j in jobs:
+                assert j.status == "submission_unknown"
+                j.next_check = 0
+            session.commit()
+            queue._recover_submission(session, jobs[0])
+            session.commit()
+            assert jobs[1].status == "remote"
+        for j in jobs:
+            assert j.prompt_id == "shared"
+            queue._poll(session, j)
+            session.commit()
+        assert len(posts) == 1
+        if mode == "oom":
+            assert all(j.status == "pending" and j.archive_attempt == 1 and not j.remote_client_id for j in jobs)
+        else:
+            assert [json.loads(j.outputs_json)[0]["filename"] for j in jobs] == ["9.png", "109.png"]

@@ -49,6 +49,12 @@ export async function searchTranscripts(query: string) {
   return unwrap<string[]>(await apiClient.post('/tools/voice-generation/transcript-search', { query }))
 }
 
+export async function cloudProgress() {
+  return unwrap<Record<string, { size?: number, completed: number, gpu?: number }>>(
+    await apiClient.get('/tools/voice-generation/cloud-progress'),
+  )
+}
+
 export async function activeProgress(includeWaiting: boolean) {
   return unwrap<Record<string, number | null>>(await apiClient.get('/tools/voice-generation/active-progress', { params: { include_waiting: includeWaiting } }))
 }

@@ -25,6 +25,7 @@ from app.infrastructure.file_storage import ensure_inside_workspace
 from app.integrations import comfyui, ssh_tunnel
 from app.integrations.tts.runner_io import sha256_file, write_json
 from app.models.cloud_gpu import CloudGPUInstance
+from app.models.cloud_tts import CloudTTSTest
 from app.models.cloud_voice_batch import CloudVoiceBatch
 from app.models.video_plan import VideoPlan, VideoTranscriptSegment
 from app.models.voice_generation import VoiceGenerationTask
@@ -212,10 +213,6 @@ def _schedule(session: Session, task: VoiceGenerationTask) -> None:
         ).limit(1)).first() is not None:
             session.rollback()
             return
-        if current.status == "queued":
-            current.status = "running"
-            current.started_at = utc_now_iso()
-            current.attempt_count += 1
         session.add(batch)
     else:
         if result:
@@ -270,6 +267,33 @@ class _BatchClaim:
         return True
 
 
+def _forward_port(session, port):
+    reserved = set(session.exec(select(ShotImageConnection.port)))
+    reserved.update(session.exec(select(CloudGPUInstance.narration_local_port)))
+    reserved.update(session.exec(select(CloudTTSTest.local_port).where(CloudTTSTest.connection_port != port)))
+    previous = None
+    for raw in session.exec(select(VoiceGenerationTask.cloud_config_json).where(
+        VoiceGenerationTask.cloud_config_json.contains("narration_forward")
+    )):
+        try:
+            config = json.loads(raw)
+            local = config["narration_forward"]
+            if type(local) is not int or not 1024 <= local <= 65535:
+                continue
+            if config["port"] == port:
+                previous = local
+            else:
+                reserved.add(local)
+        except (ValueError, TypeError, KeyError):
+            continue
+    if previous and previous not in reserved:
+        return previous
+    for local in range(18191, 65536):
+        if local not in reserved:
+            return local
+    raise ValueError("没有可用的配音转发端口")
+
+
 def _submit(session, http, task, batch, config, claim):
     try:
         ready = cloud_tts.readiness(http)
@@ -282,7 +306,7 @@ def _submit(session, http, task, batch, config, claim):
             raise comfyui.ComfyError("当前 ComfyUI 缺少配音接口，请检查配音节点及端口") from exc
         # Only switch before upload/submission. Persist the endpoint for all
         # subsequent polls, reconciliation, downloads and alignment batches.
-        dedicated = {**config, "narration_forward": 18191}
+        dedicated = {**config, "narration_forward": _forward_port(session, batch.port)}
         with _open_connection(session, batch.port, dedicated) as narration:
             try:
                 capabilities = cloud_tts.readiness(narration)
@@ -341,10 +365,18 @@ def _submit(session, http, task, batch, config, claim):
         return False
     current = session.get(VoiceGenerationTask, task.id, populate_existing=True)
     if current is None or not _enabled(current, batch.kind) or (
-        "comfy_target" not in config and not cloud_gpu.can_submit_locked(session, batch.port, "narration")
+        not cloud_gpu.phase_allowed(session, "narration")
+        or ("comfy_target" not in config and not cloud_gpu.can_submit_locked(session, batch.port, "narration"))
     ):
         session.rollback()
         return
+    if current.id not in _queue_heads(session):
+        session.rollback()
+        return False
+    if current.status == "queued":
+        current.status = "running"
+        current.started_at = current.updated_at = utc_now_iso()
+        current.attempt_count += 1
     batch.items_json = negotiated
     claim.status = batch.status = "submitting"
     claim.deadline = batch.next_check = time.time() + 120
@@ -353,11 +385,39 @@ def _submit(session, http, task, batch, config, claim):
     batch.status, batch.error = "remote", ""
 
 
+_samples: dict[str, tuple[float, dict]] = {}
+
+
+def live_progress(batch_id):
+    timestamp, data = _samples.get(batch_id, (0, {}))
+    return data if time.monotonic() - timestamp < 10 else {}
+
+
+def _sample_progress(http, batch):
+    try:
+        response = http.get(f"/tubeaifolw/narration/progress/{batch.id}", timeout=2)
+        if response.status_code != 200:
+            return
+        data = response.json()
+        if not isinstance(data, dict):
+            return
+        sample = {key: data[key] for key, limit in (("size", 20), ("completed", 20), ("gpu", 100))
+                  if type(data.get(key)) is int and 0 <= data[key] <= limit}
+        if "completed" in sample:
+            if len(_samples) >= 128:
+                _samples.pop(next(iter(_samples)), None)
+            _samples[batch.id] = (time.monotonic(), sample)
+    except (httpx.HTTPError, ValueError, AttributeError, TypeError):
+        pass  # Older servers may not support live progress.
+
+
 def _receive(http, batch):
     data = comfyui.completed_outputs(http, batch.prompt_id)
     if data is None:
         if comfyui.prompt_queue_state(http, batch.prompt_id):
             batch.missing_since = 0
+            if batch.kind == "tts":
+                _sample_progress(http, batch)
         elif not batch.missing_since:
             batch.missing_since = time.time()
         elif time.time() - batch.missing_since > 60:
@@ -501,19 +561,42 @@ def reconcile_missing_submission(session: Session, task: VoiceGenerationTask) ->
     session.commit()
 
 
+def _queue_heads(session: Session) -> set[str]:
+    # A connection port stays stable across the switch to the narration tunnel.
+    # Even paused tasks retain the port until their remote work is reconciled.
+    task, batch = VoiceGenerationTask, CloudVoiceBatch
+    rows = session.exec(select(task.id, task.cloud_config_json, batch.status).outerjoin(
+        batch, (batch.task_id == task.id) & batch.status.in_(ACTIVE),
+    ).where(task.cloud_config_json != "", (
+        task.status.in_(("queued", "running"))
+        | ((task.status == "completed") & (task.subtitle_status == "cloud_queued"))
+        | (batch.status != "queued")
+    )).order_by((batch.status.in_(ACTIVE[1:])).is_(True).desc(),
+                (task.status == "running").desc(), task.queue_sequence, task.id))
+    heads = {}
+    for task_id, raw, _ in rows:
+        try:
+            port = json.loads(raw)["port"]
+            if type(port) is not int or not 1024 <= port <= 65535:
+                raise ValueError
+        except (ValueError, TypeError, KeyError):
+            continue
+        heads.setdefault(port, task_id)
+    return set(heads.values())
+
+
 def process_next(session: Session) -> bool:
-    available_parent = (VoiceGenerationTask.status.in_(("queued", "running")) | (
-        (VoiceGenerationTask.status == "completed") & (VoiceGenerationTask.subtitle_status == "cloud_queued")))
+    heads = _queue_heads(session)
     now = time.time()
     batch = session.exec(select(CloudVoiceBatch).join(VoiceGenerationTask).where(
         CloudVoiceBatch.status.in_(ACTIVE), CloudVoiceBatch.next_check <= now,
-        (CloudVoiceBatch.status != "queued") | available_parent,
+        (CloudVoiceBatch.status != "queued") | CloudVoiceBatch.task_id.in_(heads),
     ).order_by(CloudVoiceBatch.next_check, CloudVoiceBatch.id)).first()
     if batch is None:
         active_batch = select(CloudVoiceBatch.id).where(
             CloudVoiceBatch.task_id == VoiceGenerationTask.id, CloudVoiceBatch.status.in_(ACTIVE),
         ).exists()
-        task = session.exec(select(VoiceGenerationTask).where(VoiceGenerationTask.cloud_config_json != "", available_parent,
+        task = session.exec(select(VoiceGenerationTask).where(VoiceGenerationTask.id.in_(heads),
                             ~active_batch).order_by(VoiceGenerationTask.queue_sequence)).first()
         if task is None:
             return False
@@ -551,9 +634,19 @@ def process_next(session: Session) -> bool:
         session.commit()
         return True
     try:
-        config = json.loads(task.cloud_config_json)
-        if (phase != "queued" or "comfy_target" in config
-                or cloud_gpu.prepare_dispatch(session, batch.port, "narration")):
+        try:
+            config = json.loads(task.cloud_config_json)
+            if config["port"] != batch.port:
+                raise ValueError
+        except (ValueError, TypeError, KeyError):
+            batch.error = "云配音配置异常，请恢复原连接配置后核对。"
+            batch.next_check = time.time() + 60
+            session.commit()
+            return True
+        if phase != "queued" or (
+            cloud_gpu.phase_allowed(session, "narration")
+            and ("comfy_target" in config or cloud_gpu.prepare_dispatch(session, batch.port, "narration"))
+        ):
             with _open_connection(session, batch.port, config) as http:
                 if phase == "queued":
                     if _submit(session, http, task, batch, config, owner) is False:
@@ -593,6 +686,30 @@ def process_next(session: Session) -> bool:
 
 
 def recover_interrupted_batches(session: Session) -> None:
+    for task in session.exec(select(VoiceGenerationTask).where(
+        VoiceGenerationTask.cloud_config_json != "",
+        VoiceGenerationTask.status.in_(("queued", "running")) | (VoiceGenerationTask.subtitle_status == "cloud_queued"),
+    )):
+        try:
+            port = json.loads(task.cloud_config_json)["port"]
+            if type(port) is not int or not 1024 <= port <= 65535:
+                raise ValueError
+        except (ValueError, TypeError, KeyError):
+            _fail(session, task, "alignment" if task.status == "completed" else "tts", "云配音连接配置损坏，请检查原任务。")
+    # Older workers counted waiting batches as started. Keep real submissions intact.
+    heads = _queue_heads(session)
+    for task in session.exec(select(VoiceGenerationTask).join(CloudVoiceBatch).where(
+        VoiceGenerationTask.status == "running", CloudVoiceBatch.status == "queued",
+        CloudVoiceBatch.kind == "tts", CloudVoiceBatch.prompt_id == "",
+    )):
+        if task.id in heads and session.exec(select(CloudVoiceBatch.id).where(
+            CloudVoiceBatch.task_id == task.id, CloudVoiceBatch.status == "done",
+        ).limit(1)).first():
+            continue
+        task.status = "queued"
+        task.started_at = None
+        task.attempt_count = max(0, task.attempt_count - 1)
+        task.updated_at = utc_now_iso()
     session.exec(update(CloudVoiceBatch).where(CloudVoiceBatch.status == "submitting")
                  .values(status="submission_unknown", next_check=0))
     session.exec(update(CloudVoiceBatch).where(CloudVoiceBatch.status.in_(ACTIVE)).values(next_check=0))

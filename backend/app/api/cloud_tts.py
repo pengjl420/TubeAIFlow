@@ -16,6 +16,7 @@ from app.integrations import comfyui, ssh_tunnel
 from app.models.cloud_gpu import CloudGPUInstance
 from app.models.cloud_tts import CloudTTSTest
 from app.models.shot_image import ShotImageConnection
+from app.services import cloud_gpu
 from app.services.narration import cloud_tts, voice_profile_service as voices
 
 router = APIRouter(prefix="/cloud-tts-tests", tags=["cloud-tts-tests"])
@@ -147,3 +148,31 @@ def get_subtitle(task_id: str, session: Session = Depends(get_session)):
     if not path.is_file():
         raise HTTPException(404, "没有可下载的测试字幕。")
     return FileResponse(path, media_type="application/x-subrip", filename=f"cloud-tts-{task.id}.srt")
+
+
+@router.post("/{task_id}/resolve-unknown")
+def resolve_unknown(task_id: str, session: Session = Depends(get_session)):
+    task = session.get(CloudTTSTest, task_id)
+    now = time.time()
+    if (not task or task.status != "submission_unknown" or not task.missing_since
+            or now - task.missing_since < 60 or task.next_check > now + 15):
+        raise HTTPException(409, "请等待连续核对缺失满一分钟后再处理。")
+    try:
+        with cloud_tts.open_connection(session, task.connection_port, task.local_port) as http:
+            prompt = cloud_tts.find_prompt(http, task.id)
+            if not prompt:
+                cloud_gpu.require_empty_queue(http)
+    except (httpx.HTTPError, comfyui.ComfyError, ssh_tunnel.TunnelError, cloud_gpu.InstanceBusy, ValueError) as exc:
+        raise HTTPException(409, "无法确认远端任务已结束。") from exc
+    begin_immediate(session)
+    session.refresh(task)
+    if task.status != "submission_unknown" or task.next_check > time.time() + 15:
+        raise HTTPException(409, "测试状态已变化，请刷新。")
+    task.prompt_id = prompt or ""
+    task.status = "remote" if prompt else "failed"
+    task.error = "" if prompt else "已人工核对结束，未重新提交。"
+    task.updated_at = time.time()
+    task.next_check = task.missing_since = 0
+    session.commit()
+    session.refresh(task)
+    return {"success": True, "data": _public(task)}

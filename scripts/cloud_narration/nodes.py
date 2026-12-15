@@ -24,6 +24,31 @@ QWEN_MODEL = "Qwen3-TTS-12Hz-1.7B-Base"
 ENV_ROOT = Path(os.environ.get("NARRATION_ENV_ROOT", ROOT / "env"))
 
 
+def batch_progress(key):
+    if not re.fullmatch(r"[0-9a-f]{32}", key):
+        return {}
+    try:
+        path = next((ROOT / "tmp").glob(f"{key}-*/progress.json"))
+        data = json.loads(path.read_text(encoding="utf-8"))
+        result = {"completed": data["completed"], "size": data.get("batch_size", 0)}
+    except (StopIteration, OSError, ValueError, KeyError, TypeError):
+        return {}
+    try:
+        usage = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=utilization.gpu", "--format=csv,noheader,nounits"],
+            text=True, timeout=1,
+        )
+        result["gpu"] = int(usage.strip())
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    return result
+
+
+@PromptServer.instance.routes.get("/tubeaifolw/narration/progress/{key}")
+async def progress(request):
+    return web.json_response(await asyncio.to_thread(batch_progress, request.match_info["key"]))
+
+
 def managed_gpu_status():
     uuid = os.environ.get("NARRATION_MANAGED_GPU_UUID")
     if not uuid:
@@ -100,7 +125,9 @@ def run_engine(engine, args, *, segments=1):
     script = ROOT / "runners" / args[0]
     if not executable.is_file():
         raise RuntimeError(f"Missing isolated Python environment: {engine}")
-    subprocess.run([str(executable), str(script), *map(str, args[1:])], check=True, timeout=600 * ((segments + 3) // 4))
+    # Qwen can fall back to serial inference on long inputs or after OOM.
+    groups = segments if script.name == "qwen3_tts_runner.py" else (segments + 3) // 4
+    subprocess.run([str(executable), str(script), *map(str, args[1:])], check=True, timeout=600 * groups)
 
 
 def supports_tempo():
@@ -291,7 +318,7 @@ class NarrationBatch:
             if type(idx) is not int or not 1 <= idx <= 50000 or idx in ids or not 0 < len(text) <= 5000 or len(spoken) > 5000:
                 raise ValueError("Invalid narration segment")
             ids.add(idx)
-        with tempfile.TemporaryDirectory(dir=ROOT / "tmp") as directory:
+        with tempfile.TemporaryDirectory(prefix=f"{job_key}-", dir=ROOT / "tmp") as directory:
             work = Path(directory)
             device, failures = "", {}
             if engine != "alignment":

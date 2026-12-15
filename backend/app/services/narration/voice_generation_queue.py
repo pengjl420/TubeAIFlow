@@ -494,6 +494,10 @@ def process_next_task(stop: threading.Event | None = None) -> bool:
             ).first()
             if not task:
                 return False
+            cloud_gpu.lock_database(session)
+            session.refresh(task)
+            if task.status != "queued" or not cloud_gpu.phase_allowed(session, "narration"):
+                return False
             now = utc_now_iso()
             task.status = "running"
             task.attempt_count += 1

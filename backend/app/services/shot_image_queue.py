@@ -4,6 +4,7 @@ import json
 import logging
 import time
 import warnings
+from uuid import uuid4
 from collections.abc import Callable
 from pathlib import Path
 from threading import Event, Thread
@@ -22,10 +23,10 @@ from app.infrastructure.atomic_files import atomic_output_path
 from app.infrastructure.file_storage import ensure_inside_workspace
 from app.infrastructure.output_names import safe_file_stem
 from app.infrastructure.ffmpeg import probe_media
-from app.integrations import comfy_ltx23, comfyui, ssh_tunnel
+from app.integrations import comfy_ltx23, comfyui, flux_pair, ssh_tunnel
 from app.models.shot_book import BookShot
 from app.models.shot_image import (
-    ACTIVE_ASSET_STATUSES, BATCH_GPU_STATUSES, BATCH_RUNNING_STATUSES, ShotImageConnection, ShotImageJob,
+    ACTIVE_ASSET_STATUSES, BATCH_RUNNING_STATUSES, ShotImageConnection, ShotImageJob,
     ShotMediaBatch,
 )
 from app.services import cloud_gpu, comfy_memory
@@ -197,7 +198,7 @@ def _can_start_job():
     ).exists()
 
 
-def _has_dispatch_capacity():
+def _has_dispatch_capacity(count: int = 1):
     active = aliased(ShotImageJob)
     on_port = active.port == ShotImageJob.port
     remote = select(func.count()).select_from(active).where(
@@ -213,18 +214,52 @@ def _has_dispatch_capacity():
         | (active.status == "waiting_download") & (active.batch_id == ShotImageJob.batch_id)
     )).exists()
     return ((ShotImageJob.batch_id.is_(None) & (remote == 0))
-            | (ShotImageJob.batch_id.is_not(None) & (remote < MAX_BATCH_REMOTE)
-               & (inflight < MAX_BATCH_INFLIGHT) & ~blocked))
+            | (ShotImageJob.batch_id.is_not(None) & (remote <= MAX_BATCH_REMOTE - count)
+               & (inflight <= MAX_BATCH_INFLIGHT - count) & ~blocked))
 
 
 def _submission_client_id(job: ShotImageJob) -> str:
+    if job.remote_client_id:
+        return job.remote_client_id
     return f"{job.id}-r{job.archive_attempt}" if job.archive_attempt else job.id
+
+
+def _pair_candidate(session, http, job, workflow):
+    if (not job.batch_id or job.media_kind != "image" or job.output_node != "9"
+            or job.archive_attempt or job.dispatch_retries):
+        return None
+    signature = flux_pair.signature(workflow)
+    if signature is None:
+        return None
+    candidates = session.exec(select(ShotImageJob).where(
+        ShotImageJob.batch_id == job.batch_id, ShotImageJob.book_id == job.book_id,
+        ShotImageJob.port == job.port, ShotImageJob.id != job.id, ShotImageJob.media_kind == "image",
+        ShotImageJob.status == "pending", ShotImageJob.output_node == "9",
+        ShotImageJob.asset_id.is_(None) if job.asset_id is None else ShotImageJob.asset_id.is_not(None),
+        ShotImageJob.archive_attempt == 0, ShotImageJob.dispatch_retries == 0,
+        ShotImageJob.next_check <= time.time(), _has_dispatch_capacity(2),
+    ).order_by(ShotImageJob.created_at, ShotImageJob.id).limit(12))
+    for candidate in candidates:
+        try:
+            other = json.loads(candidate.workflow_json)
+            if flux_pair.signature(other) != signature:
+                continue
+            response = http.get(f"/object_info/{flux_pair.NODE}")
+            if response.status_code != 200 or not isinstance(response.json().get(flux_pair.NODE), dict):
+                return None
+            _upload_references(http, candidate, other)
+            return candidate, flux_pair.combine(workflow, other)
+        except (ValueError, TypeError, KeyError, AttributeError, httpx.HTTPError, comfyui.ComfyError, OSError):
+            # An unavailable node or second reference must not fail the first shot.
+            return None
+    return None
 
 
 def _dispatch(session: Session, job: ShotImageJob) -> None:
     job_id, port = job.id, job.port
     started_at = job.started_at or time.time()
     retries = job.dispatch_retries
+    ids = [job_id]
     prior_status = "pending"
     stage = "SSH"
     try:
@@ -239,32 +274,42 @@ def _dispatch(session: Session, job: ShotImageJob) -> None:
             if job.media_kind == "video":
                 _upload_video_source(session, http, job, workflow)
             _upload_references(http, job, workflow)
+            pair = _pair_candidate(session, http, job, workflow)
+            client_id = _submission_client_id(job)
+            if pair:
+                partner, workflow = pair
+                ids.append(partner.id)
+                client_id = "flux-" + uuid4().hex
             # Persist the point of no safe replay before the first POST.
             try:
                 cloud_gpu.lock_database(session)
-                if not cloud_gpu.can_submit_locked(session, port, "visual", job.batch_id):
+                if (not cloud_gpu.phase_allowed(session, job.media_kind)
+                        or not cloud_gpu.can_submit_locked(session, port, "visual", job.batch_id)):
                     session.rollback()
                     return
-                claim = session.exec(update(ShotImageJob).where(
-                    ShotImageJob.id == job.id, ShotImageJob.status == "pending",
-                    _can_start_job(), _has_dispatch_capacity(),
-                ).values(status="submitting", started_at=started_at))
-                if claim.rowcount:
-                    session.commit()
-                else:
+                # Check both slots before changing either row. No POST on a partial claim.
+                jobs = session.exec(select(ShotImageJob).where(
+                    ShotImageJob.id.in_(ids), ShotImageJob.status == "pending",
+                    ShotImageJob.next_check <= time.time(), _can_start_job(), _has_dispatch_capacity(len(ids)),
+                ).execution_options(populate_existing=True)).all()
+                if len(jobs) != len(ids):
                     session.rollback()
+                    return
+                for member in jobs:
+                    member.status, member.started_at = "submitting", started_at
+                    member.remote_client_id = client_id if pair else ""
+                    member.remote_output_node = "109" if member.id != job_id else ""
+                session.commit()
             except IntegrityError:
                 session.rollback()
                 return
-            if not claim.rowcount:
-                return
             prior_status = "submitting"
             stage = "/prompt"
-            prompt_id = comfyui.submit(http, workflow, _submission_client_id(job))
+            prompt_id = comfyui.submit(http, workflow, client_id)
             if manager:
                 manager.submitted(port, job.media_kind)
             claim = session.exec(update(ShotImageJob).where(
-                ShotImageJob.id == job_id, ShotImageJob.status == "submitting",
+                ShotImageJob.id.in_(ids), ShotImageJob.status == "submitting",
             ).values(prompt_id=prompt_id, status="remote", error="", next_check=0, dispatch_retries=0,
                      deadline=time.time() + REMOTE_DEADLINE))
             session.commit()
@@ -283,9 +328,15 @@ def _dispatch(session: Session, job: ShotImageJob) -> None:
             retryable = comfyui.retryable_request(exc)
     else:
         return
-    failure = update(ShotImageJob).where(ShotImageJob.id == job_id, ShotImageJob.status == prior_status)
+    failure = update(ShotImageJob).where(ShotImageJob.id.in_(ids), ShotImageJob.status == prior_status)
     if prior_status == "pending":
         failure = failure.where(_can_start_job(), _has_dispatch_capacity())
+    if len(ids) == 2 and prior_status == "submitting" and status != "submission_unknown":
+        # Definitive rejection or transport failure before sending. Retry singly.
+        session.exec(failure.values(status="pending", remote_client_id="", remote_output_node="",
+                                    next_check=0, dispatch_retries=1, error=error))
+        session.commit()
+        return
     if retryable and retries < len(DISPATCH_RETRY_DELAYS):
         delay = DISPATCH_RETRY_DELAYS[retries]
         session.exec(failure.values(
@@ -331,6 +382,7 @@ def _retry_generation(job: ShotImageJob, reason: str) -> None:
     job.archive_retries = job.dispatch_retries = 0
     job.remote_missing_since = job.deadline = 0
     job.remote_cancel_requested = False
+    job.remote_client_id = job.remote_output_node = ""
     job.prompt_id = ""
     job.outputs_json = job.images_json = "[]"
     job.status = "pending"
@@ -346,6 +398,14 @@ def _recover_submission(session: Session, job: ShotImageJob) -> None:
         job.error = "提交响应未收到，暂时无法查询云端队列和历史，将自动重试。"
     else:
         if prompt_id:
+            if job.remote_client_id:
+                # Publish the shared identity atomically, preserving individual output nodes.
+                session.exec(update(ShotImageJob).where(
+                    ShotImageJob.port == job.port, ShotImageJob.batch_id == job.batch_id,
+                    ShotImageJob.remote_client_id == job.remote_client_id,
+                    ShotImageJob.id != job.id, ShotImageJob.status == "submission_unknown",
+                ).values(prompt_id=prompt_id, status="remote", error="", next_check=0,
+                         deadline=time.time() + REMOTE_DEADLINE, dispatch_retries=0))
             job.prompt_id = prompt_id
             job.status, job.error, job.next_check = "remote", "", 0
             job.deadline = time.time() + REMOTE_DEADLINE
@@ -366,7 +426,7 @@ def _poll(session: Session, job: ShotImageJob) -> None:
             if manager and job.port not in manager.active:
                 manager.submitted(job.port, job.media_kind)
             video = job.media_kind == "video"
-            result = comfyui.history(http, job.prompt_id, job.output_node, video=video)
+            result = comfyui.history(http, job.prompt_id, job.remote_output_node or job.output_node, video=video)
             if result is None:
                 queue_state = comfyui.prompt_queue_state(http, job.prompt_id)
                 if queue_state == "pending":
@@ -386,9 +446,15 @@ def _poll(session: Session, job: ShotImageJob) -> None:
                     job.remote_missing_since = job.remote_missing_since or now
                     if now - job.remote_missing_since >= REMOTE_MISSING_GRACE:
                         # The prompt can finish between the history and queue reads.
-                        result = comfyui.history(http, job.prompt_id, job.output_node, video=video)
+                        result = comfyui.history(http, job.prompt_id, job.remote_output_node or job.output_node, video=video)
                         if result is None:
                             raise comfyui.RemoteWorkLost("云端历史和队列均已找不到原任务。")
+    except comfyui.ExecutionFailed as exc:
+        if job.remote_client_id:
+            _retry_generation(job, str(exc))
+        else:
+            job.status, job.error = "failed", str(exc)
+        return
     except comfyui.RemoteWorkLost as exc:
         _retry_generation(job, str(exc))
         return
@@ -580,25 +646,22 @@ def _start_queued_batches(session: Session) -> None:
     running = session.exec(select(ShotMediaBatch.port, ShotMediaBatch.book_id, ShotMediaBatch.status, ShotMediaBatch.paused).where(
         ShotMediaBatch.status.in_(BATCH_RUNNING_STATUSES),
     )).all()
-    busy = session.exec(select(ShotImageJob.port, ShotImageJob.book_id).where(
+    busy = session.exec(select(ShotImageJob.port, ShotImageJob.book_id, ShotImageJob.media_kind).where(
         ShotImageJob.status.in_((*ACTIVE_ASSET_STATUSES, "waiting_references")),
         ~ShotImageJob.status.in_(("pending", "waiting_references")) | _can_start_job(),
     ).distinct()).all()
-    ports = {port for port, _ in busy}
-    books = {book for _, book in busy}
-    ports.update(port for port, _, status, paused in running if status in BATCH_GPU_STATUSES and not paused)
+    # Videos release the port for other books, but still own their shots.
+    ports = {port for port, _, kind in busy if kind == "image"}
+    books = {book for _, book, _ in busy}
+    ports.update(port for port, _, status, paused in running if status == "images" and not paused)
     books.update(book for _, book, _, _ in running)
-    merging_books = {book for _, book, status, _ in running if status not in BATCH_GPU_STATUSES}
     for batch in queued:
-        if batch.paused or batch.book_id in merging_books:
-            # A queued batch waiting on its own local merge cannot claim idle GPU capacity.
+        if batch.paused or batch.book_id in books:
             continue
-        can_start = batch.port not in ports and batch.book_id not in books
-        # Keep the head of each book and connection queue in dispatch order.
-        ports.add(batch.port)
         books.add(batch.book_id)
-        if not can_start:
+        if batch.port in ports:
             continue
+        ports.add(batch.port)
         jobs = session.exec(select(ShotImageJob).where(
             ShotImageJob.batch_id == batch.id, ShotImageJob.status == "queued",
         ))
@@ -609,16 +672,15 @@ def _start_queued_batches(session: Session) -> None:
     session.flush()
 
 
-def _advance_batches(session: Session) -> tuple[set[int], set[str]]:
+def _advance_batches(session: Session) -> set[str]:
     begin_immediate(session)
     _start_queued_batches(session)
     release_ports = set()
-    reserved_ports, runnable_ids = set(), set()
+    runnable_ids = set()
     batches = session.exec(select(ShotMediaBatch).where(ShotMediaBatch.status.in_(("images", "videos")))).all()
     for batch in batches:
         if batch.paused:
             continue
-        reserved_ports.add(batch.port)
         items = json.loads(batch.items_json)
         key = "image_id" if batch.status == "images" else "video_id"
         jobs = session.exec(select(ShotImageJob.id, ShotImageJob.status, ShotImageJob.asset_id, ShotImageJob.error)
@@ -690,12 +752,21 @@ def _advance_batches(session: Session) -> tuple[set[int], set[str]]:
                         if current_jobs[item[key]].status in ("pending", "waiting_references")), None)
         if pending:
             runnable_ids.add(pending[key])
+            if key == "image_id" and current_jobs[pending[key]].status == "pending":
+                # Resolve a second shot's asset dependencies before looking for pairs.
+                waiting = next((item[key] for item in unfinished[:2]
+                                if current_jobs[item[key]].status == "waiting_references"), None)
+                if waiting:
+                    runnable_ids.add(waiting)
+    # Admit the next book's images before a just-created video can claim the port.
+    session.flush()
+    _start_queued_batches(session)
     session.commit()
     manager = session.info.get("memory")
     if manager:
         for port in release_ports:
             manager.release(session, port)
-    return reserved_ports, runnable_ids
+    return runnable_ids
 
 
 def process_next(session: Session, archive_ready: Event | None = None) -> bool:
@@ -706,10 +777,8 @@ def process_next(session: Session, archive_ready: Event | None = None) -> bool:
         | (ShotImageJob.status == "submission_unknown"),
     ).order_by(ShotImageJob.next_check, ShotImageJob.created_at)).first()
     if job is None:
-        reserved_ports, runnable_ids = _advance_batches(session)
-        allowed = (
-            ShotImageJob.batch_id.is_(None) & ShotImageJob.port.not_in(reserved_ports)
-        ) | ShotImageJob.id.in_(runnable_ids)
+        runnable_ids = _advance_batches(session)
+        allowed = ShotImageJob.batch_id.is_(None) | ShotImageJob.id.in_(runnable_ids)
         job = session.exec(select(ShotImageJob).where(
             ShotImageJob.status == "waiting_references", ShotImageJob.next_check <= now, allowed,
         ).order_by(ShotImageJob.next_check, ShotImageJob.created_at)).first()
@@ -720,7 +789,8 @@ def process_next(session: Session, archive_ready: Event | None = None) -> bool:
     if job is None:
         return False
     if job.status == "pending":
-        if not cloud_gpu.prepare_dispatch(session, job.port, "visual", job.batch_id):
+        if (not cloud_gpu.phase_allowed(session, job.media_kind)
+                or not cloud_gpu.prepare_dispatch(session, job.port, "visual", job.batch_id)):
             session.exec(update(ShotImageJob).where(
                 ShotImageJob.id == job.id, ShotImageJob.status == "pending", ShotImageJob.next_check <= now,
             ).values(next_check=time.time() + cloud_gpu.RETRY_SECONDS))

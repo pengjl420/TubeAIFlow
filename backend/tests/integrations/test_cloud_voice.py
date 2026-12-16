@@ -32,7 +32,14 @@ def test_long_cloud_narration_resumes_and_retries_alignment(tmp_path, monkeypatc
     root = SimpleNamespace(workspace_dir=tmp_path)
     monkeypatch.setattr(cloud_voice, "get_settings", lambda: root)
     monkeypatch.setattr(voice_generation_queue, "get_settings", lambda: root)
-    monkeypatch.setattr(cloud_gpu, "prepare_dispatch", lambda *_: pytest.fail("unexpected GPU dispatch"))
+    prepared = []
+    prepare = cloud_gpu.prepare_dispatch
+
+    def dispatch(*args, **kwargs):
+        prepared.append(args[2])
+        return prepare(*args, **kwargs)
+
+    monkeypatch.setattr(cloud_gpu, "prepare_dispatch", dispatch)
     fake_wav = io.BytesIO()
     with wave.open(fake_wav, "wb") as wav:
         wav.setparams((1, 2, 8000, 0, "NONE", "not compressed"))
@@ -82,6 +89,8 @@ def test_long_cloud_narration_resumes_and_retries_alignment(tmp_path, monkeypatc
         def visual(request):
             if request.url.path == "/queue":
                 return httpx.Response(200, json={"queue_running": [], "queue_pending": []})
+            if request.url.path == "/tubeaifolw/narration/resident":
+                return httpx.Response(404)
             assert request.url.path == "/free"
             return httpx.Response(200)
 
@@ -165,6 +174,7 @@ def test_long_cloud_narration_resumes_and_retries_alignment(tmp_path, monkeypatc
     with Session(store) as session:
         task = session.get(VoiceGenerationTask, task_id)
         assert task.subtitle_status == "ready"
+        assert len(prepared) >= len(calls) and set(prepared) == {"narration"}
         assert calls[-1] == ("alignment", [1]) and len(calls) == 5
         last = 11 * segment_seconds
         timing = f"{seconds_to_srt_time(last)} --> {seconds_to_srt_time(last + 1)}"
@@ -284,6 +294,7 @@ def test_qwen_tail_shared_submission(tmp_path, monkeypatch, uncertain, legacy, s
     monkeypatch.setattr(voice_generation_queue, "get_settings", lambda: root)
     monkeypatch.delenv("NARRATION_SUBMIT_BATCH", raising=False)
     monkeypatch.setattr(cloud_voice, "_open_connection", lambda *_: httpx.Client())
+    monkeypatch.setattr(cloud_gpu, "require_empty_queue", lambda _: None)
     monkeypatch.setattr(cloud_voice, "_upload", lambda _, path, name: path.read_text())
     monkeypatch.setattr(cloud_voice.cloud_tts, "readiness", lambda _: dict(
         batch=True, cuda_visible=True, long_batch=True, mixed_qwen=not legacy, qwen_speed=True,

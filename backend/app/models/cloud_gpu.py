@@ -20,3 +20,20 @@ class CloudGPUInstance(SQLModel, table=True):
     power_state: str = ""
     power_requested_at: float = 0
     message: str = ""
+
+
+class GPUDispatch(SQLModel, table=True):
+    """One durable admission fence for all ports of the single-GPU scheduler."""
+
+    __tablename__ = "gpu_dispatch"
+
+    id: int = Field(default=1, primary_key=True)
+    port: int = 0
+    forward: int = 0
+    phase: str = ""
+    generation: int = 0
+    claim: str = ""
+    expires: float = 0
+    retry_at: float = 0
+    error: str = ""
+    pressure: bool = False

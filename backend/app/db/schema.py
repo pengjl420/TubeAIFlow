@@ -12,7 +12,7 @@ from sqlmodel import SQLModel
 from app.infrastructure.video_production_triggers import install_video_production_triggers
 from app.shared.time import utc_now_iso
 
-LATEST_SCHEMA_VERSION = 74
+LATEST_SCHEMA_VERSION = 76
 BASELINE_SCHEMA_VERSION = 43
 
 _COMPUTE_POWER_CONFLICT_TRIGGER = """
@@ -334,7 +334,9 @@ def _upgrade_60_onward(connection, version: int) -> None:
             # SQLite requires rebuilding the table to change an FK. The outer
             # migration transaction also reinstalls the list revision triggers.
             table = SQLModel.metadata.tables["cloud_voice_batches"]
-            columns = ", ".join(column.name for column in table.columns)
+            # Later columns such as v76 preparing use their server defaults on rebuild.
+            existing = _columns(connection, "cloud_voice_batches")
+            columns = ", ".join(column.name for column in table.columns if column.name in existing)
             connection.exec_driver_sql(
                 f"CREATE TEMP TABLE voice_batches_v68 AS SELECT {columns} FROM cloud_voice_batches"
             )
@@ -370,9 +372,14 @@ def _upgrade_60_onward(connection, version: int) -> None:
         if inspect(connection).has_table("cloud_tts_tests") and "missing_since" not in _columns(connection, "cloud_tts_tests"):
             connection.exec_driver_sql("ALTER TABLE cloud_tts_tests ADD COLUMN missing_since FLOAT NOT NULL DEFAULT 0")
 
+    elif version == 76:
+        for table in ("cloud_voice_batches", "cloud_tts_tests"):
+            if inspect(connection).has_table(table) and "preparing" not in _columns(connection, table):
+                connection.exec_driver_sql(f"ALTER TABLE {table} ADD COLUMN preparing BOOLEAN NOT NULL DEFAULT 0")
+
 
 def bootstrap_or_upgrade(connection, *, target_version: int, validate_fn) -> None:
-    """Create the current baseline schema on empty DBs or apply incremental v44–v74 steps."""
+    """Create the current baseline schema on empty DBs or apply incremental v44–v76 steps."""
     if target_version < BASELINE_SCHEMA_VERSION:
         raise ValueError(
             f"Legacy schema targets below v{BASELINE_SCHEMA_VERSION} are no longer supported "

@@ -1,3 +1,4 @@
+import json
 import time
 from contextlib import contextmanager
 from types import SimpleNamespace
@@ -8,7 +9,7 @@ from fastapi import HTTPException
 from sqlmodel import Session, SQLModel, create_engine
 
 from app.api import cloud_gpu as api
-from app.models.cloud_gpu import CloudGPUInstance
+from app.models.cloud_gpu import CloudGPUInstance, GPUDispatch
 from app.models.cloud_tts import CloudTTSTest
 from app.models.compute import ComputeConnection
 from app.models.shot_image import ShotImageConnection, ShotImageJob, ShotMediaBatch
@@ -80,6 +81,8 @@ def test_handoff_waits_for_stage_and_uncertain_prompt_but_allows_archiving(datab
 
     monkeypatch.setattr(cloud_gpu, "_handoff", handoff)
     with Session(database) as session:
+        session.get(CloudTTSTest, "tts").status = "succeeded"
+        session.commit()
         assert cloud_gpu.prepare_dispatch(session, 8189, "visual", "batch")
         cloud_gpu.lock_database(session)
         assert cloud_gpu.can_submit_locked(session, 8189, "visual", "batch")
@@ -112,6 +115,8 @@ def test_external_queue_and_physical_memory_are_checked_before_handoff(database,
             return httpx.Response(200, json={"devices": [{"type": "cuda"}]})
         if route == "/queue":
             return httpx.Response(200, json={"queue_pending": [1] if state["external"] else [], "queue_running": []})
+        if request.url.path == "/tubeaifolw/narration/resident":
+            return httpx.Response(404)
         if route == "/tubeaifolw/narration/gpu":
             return httpx.Response(200, json={"gpu_uuid": "GPU-test", "vram_used_mib": state["used"]})
         assert route == "/free"
@@ -127,16 +132,18 @@ def test_external_queue_and_physical_memory_are_checked_before_handoff(database,
     monkeypatch.setattr(cloud_gpu, "services", services)
     monkeypatch.setattr(cloud_gpu.time, "sleep", lambda _: None)
     with Session(database) as session:
+        session.get(CloudTTSTest, "tts").status = "succeeded"
+        session.commit()
         assert not cloud_gpu.prepare_dispatch(session, 8189, "visual", "batch")
         assert not freed
         row = session.get(CloudGPUInstance, 8189)
         assert row.owner == "" and row.retry_at > time.time()
-        row.retry_at = 0
+        session.get(GPUDispatch, 1).retry_at = row.retry_at = 0
         session.commit()
         state["external"] = False
         assert not cloud_gpu.prepare_dispatch(session, 8189, "visual", "batch")
         assert freed == ["visual", "narration"]
-        row.retry_at = 0
+        session.get(GPUDispatch, 1).retry_at = row.retry_at = 0
         session.commit()
         state["used"] = 950
         assert cloud_gpu.prepare_dispatch(session, 8189, "visual", "batch")
@@ -171,6 +178,8 @@ def test_global_priority_and_unknown_voice_across_ports(database):
                                     text="hello", output_filename="v.wav", queue_sequence=1)
         session.add(voice)
         session.commit()
+        assert cloud_gpu.phase_allowed(session, "image")
+        voice.cloud_config_json = '{"port":8189}'
         assert not cloud_gpu.phase_allowed(session, "image")
         assert not cloud_gpu.phase_allowed(session, "video")
         voice.status = "paused"
@@ -188,7 +197,7 @@ def test_global_priority_and_unknown_voice_across_ports(database):
         assert cloud_gpu.phase_allowed(session, "video")
 
 
-def test_next_book_waits_until_video_finishes(database, tmp_path):
+def test_next_book_images_preempt_video_after_drain(database, tmp_path):
     from app.services import shot_image_queue
 
     with Session(database) as session:
@@ -203,25 +212,30 @@ def test_next_book_waits_until_video_finishes(database, tmp_path):
         session.commit()
         cloud_gpu.lock_database(session)
         shot_image_queue._start_queued_batches(session)
-        assert session.get(ShotMediaBatch, "next").status == "queued"
-        assert cloud_gpu.phase_allowed(session, "video")
-        assert not cloud_gpu.phase_allowed(session, "image")
-        # Recover a database left by the former overlapping scheduler.
-        session.get(ShotMediaBatch, "next").status = "images"
-        incoming = session.get(ShotImageJob, "next-shot")
-        incoming.status, incoming.prompt_id = "remote", "accepted"
-        shot_image_queue._start_queued_batches(session)
-        assert session.get(ShotMediaBatch, "next").status == "queued"
-        assert not cloud_gpu.phase_allowed(session, "video")
-        assert incoming.prompt_id == "accepted"
-        incoming.status = "succeeded"
-        session.get(ShotImageJob, "shot").status = "succeeded"
-        session.get(ShotMediaBatch, "batch").status = "merge_pending"
-        shot_image_queue._start_queued_batches(session)
         assert session.get(ShotMediaBatch, "next").status == "images"
+        assert session.get(ShotMediaBatch, "batch").status == "videos"
+        assert cloud_gpu.phase_allowed(session, "image")
+        assert not cloud_gpu.phase_allowed(session, "video")
+        current = session.get(ShotImageJob, "shot")
+        current.status, current.prompt_id = "remote", "accepted"
+        session.commit()
+    with Session(database) as session:
+        shot_image_queue._start_queued_batches(session)
+        assert not cloud_gpu.phase_allowed(session, "image")
+        assert not cloud_gpu.phase_allowed(session, "video")
+        current = session.get(ShotImageJob, "shot")
+        assert current.prompt_id == "accepted"
+        current.status = "downloading"
+        assert cloud_gpu.phase_allowed(session, "image")
+        session.get(ShotMediaBatch, "next").paused = True
+        assert cloud_gpu.phase_allowed(session, "video")
+        session.get(ShotMediaBatch, "next").paused = False
+        assert not cloud_gpu.phase_allowed(session, "video")
+        session.get(ShotImageJob, "next-shot").status = "succeeded"
+        assert cloud_gpu.phase_allowed(session, "video")
 
 
-def test_cancelled_local_voice_holds_phase_until_worker_exit(database):
+def test_cancelled_local_voice_does_not_hold_cloud_phase(database):
     from app.infrastructure import process_runner
 
     with Session(database) as session:
@@ -230,7 +244,7 @@ def test_cancelled_local_voice_holds_phase_until_worker_exit(database):
         process_runner.begin("local-voice", "tts")
         try:
             process_runner.cancel("local-voice")
-            assert not cloud_gpu.phase_allowed(session, "image")
+            assert cloud_gpu.phase_allowed(session, "image")
         finally:
             process_runner.finish("local-voice")
         assert cloud_gpu.phase_allowed(session, "image")
@@ -280,7 +294,7 @@ def test_phase_index_upgrade_is_atomic(tmp_path, monkeypatch):
     engine.dispose()
 
 
-def test_single_video_blocks_next_batch(database):
+def test_single_video_blocks_only_same_book(database):
     from app.services import shot_image_queue as queue
 
     with Session(database) as session:
@@ -295,7 +309,7 @@ def test_single_video_blocks_next_batch(database):
                                    created_at=2, status="queued"))
         queue._start_queued_batches(session)
         assert batch.status == job.status == "queued"
-        assert session.get(ShotMediaBatch, "other").status == "queued"
+        assert session.get(ShotMediaBatch, "other").status == "images"
 
 
 @pytest.mark.parametrize("batch_id", [None, "batch"])
@@ -354,3 +368,299 @@ def test_unknown_cloud_test_reconciles_without_resubmission(database, monkeypatc
         result = resolve_unknown("tts", session)["data"]
         assert result["status"] == ("remote" if found else "failed")
         assert result["prompt_id"] == ("original" if found else "")
+
+def test_dispatch_across_books_preserves_video_order_and_reuses_models(database, monkeypatch):
+    from unittest.mock import Mock
+
+    from app.services import shot_image_queue as queue
+
+    with Session(database) as session:
+        session.get(CloudTTSTest, "tts").status = "succeeded"
+        session.get(CloudGPUInstance, 8189).owner = "visual"
+        first = session.get(ShotMediaBatch, "batch")
+        template = session.get(ShotImageJob, "shot")
+        for index, name in enumerate(("a", "b"), 1):
+            parent = first if index == 1 else ShotMediaBatch(
+                id="second", book_id="other", port=8189, workspace=".", created_at=2, status="queued",
+            )
+            parent.queue_sequence = index
+            image = template if index == 1 else ShotImageJob(**{**template.model_dump(), "id": name, "request_id": name})
+            image.asset_id, image.shot_id = None, name
+            image.book_id, image.batch_id = parent.book_id, parent.id
+            image.status = "succeeded" if index == 1 else "queued"
+            video = image.model_copy(update={
+                "id": "v" + name, "media_kind": "video", "request_id": "v" + name,
+                "status": "pending", "video_json": "{}",
+            })
+            image.video_json = video.model_dump_json()
+            parent.items_json = json.dumps([{"shot_id": name, "image_id": image.id, "video_id": video.id}])
+            session.add(parent)
+            session.add(image)
+        session.commit()
+
+    handoff = Mock()
+    submitted = []
+
+    def dispatch(session, job):
+        assert cloud_gpu.can_submit_locked(session, job.port, "visual", job.batch_id)
+        submitted.append(job.id)
+        job.status = "succeeded"
+        session.commit()
+
+    monkeypatch.setattr(cloud_gpu, "_handoff", handoff)
+    monkeypatch.setattr(queue, "_dispatch", dispatch)
+    for expected in ([], ["b"], ["b", "va"], ["b", "va", "vb"]):
+        with Session(database) as session:
+            queue.process_next(session)
+            assert submitted == expected
+            if not expected:
+                handoff.assert_not_called()
+                assert session.get(ShotMediaBatch, "batch").status == "videos"
+                assert session.get(ShotMediaBatch, "second").status == "images"
+    assert handoff.call_count == 2
+    with Session(database) as session:
+        queue._advance_batches(session)
+        assert handoff.call_count == 2
+        for parent_id in ("batch", "second"):
+            assert session.get(ShotMediaBatch, parent_id).status == "merge_pending"
+
+
+def test_two_threads_consume_only_one_direct_permit(database):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    barrier = Barrier(2)
+    with Session(database) as session:
+        session.get(CloudTTSTest, "tts").status = "succeeded"
+        session.commit()
+        assert cloud_gpu.prepare_dispatch(session, 9999, "visual", phase="image")
+
+    def submit():
+        with Session(database) as session:
+            assert cloud_gpu.prepare_dispatch(session, 9999, "visual", phase="image")
+            barrier.wait(timeout=5)
+            cloud_gpu.lock_database(session)
+            accepted = cloud_gpu.can_submit_locked(session, 9999, "visual", phase="image")
+            if accepted:
+                job = session.get(ShotImageJob, "shot")
+                job.port, job.batch_id, job.status = 9999, None, "submitting"
+            session.commit()
+            return accepted
+
+    with ThreadPoolExecutor(2) as pool:
+        results = [pool.submit(submit) for _ in range(2)]
+        assert sorted(f.result(timeout=10) for f in results) == [False, True]
+    with Session(database) as session:
+        session.get(ShotImageJob, "shot").status = "submission_unknown"
+        session.commit()
+    with Session(database) as restarted:
+        assert not cloud_gpu.prepare_dispatch(restarted, 8189, "narration")
+        assert not cloud_gpu.prepare_dispatch(restarted, 9999, "visual")
+
+
+def test_higher_priority_arrives_while_releasing_video(database, monkeypatch):
+    def enqueue_voice(_, instance):
+        with Session(database) as other:
+            assert not cloud_gpu.prepare_dispatch(other, 9999, "narration")
+            other.get(CloudTTSTest, "tts").status = "queued"
+            other.commit()
+
+    monkeypatch.setattr(cloud_gpu, "_handoff", enqueue_voice)
+    with Session(database) as session:
+        session.get(CloudTTSTest, "tts").status = "succeeded"
+        session.get(CloudGPUInstance, 8189).owner = "visual"
+        session.add(GPUDispatch(phase="video", port=8189))
+        session.commit()
+        assert not cloud_gpu.prepare_dispatch(session, 8189, "visual", phase="image")
+        assert not session.get(GPUDispatch, 1).phase
+        assert not session.get(CloudGPUInstance, 8189).owner
+
+
+def test_expired_handoff_cannot_publish_after_takeover(database, monkeypatch):
+    def replace_claim(_, instance):
+        with Session(database) as other:
+            gate = other.get(GPUDispatch, 1)
+            gate.claim = "new-owner"
+            gate.generation += 1
+            other.commit()
+
+    monkeypatch.setattr(cloud_gpu, "_handoff", replace_claim)
+    with Session(database) as session:
+        session.add(GPUDispatch(claim="expired", expires=1, phase="image", port=8189))
+        session.commit()
+        assert not cloud_gpu.prepare_dispatch(session, 8189, "narration")
+        gate = session.get(GPUDispatch, 1)
+        assert gate.claim == "new-owner" and gate.phase == "image"
+
+
+def test_dispatch_migration_preserves_unknown_and_rolls_back(tmp_path, monkeypatch):
+    from sqlalchemy import inspect
+
+    from app import database as db
+
+    engine = create_engine(f"sqlite:///{tmp_path / 'v74.db'}")
+    monkeypatch.setattr(db, "engine", engine)
+    db._apply_migrations(target_version=74)
+    with engine.begin() as connection:
+        connection.exec_driver_sql("DROP TABLE IF EXISTS gpu_dispatch")
+    with Session(engine) as session:
+        session.add(ShotImageConnection(port=8189, credential_id="test"))
+        session.add(CloudTTSTest(id="unknown", request_id="original", connection_port=8189,
+                                 local_port=18191, voice_id="v", voice_name="v", reference_extension=".wav",
+                                 engine="IndexTTS", language="zh-CN", text="test", status="submission_unknown",
+                                 workspace=str(tmp_path), created_at=1, updated_at=1))
+        session.commit()
+
+    def reject(_):
+        raise RuntimeError("reject migration")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(db, "_validate_database", reject)
+        with pytest.raises(RuntimeError, match="reject migration"):
+            db._apply_migrations()
+    assert not inspect(engine).has_table("gpu_dispatch")
+    with engine.connect() as connection:
+        assert connection.exec_driver_sql("SELECT MAX(version) FROM schema_migrations").scalar() == 74
+    db._apply_migrations()
+    with Session(engine) as session:
+        assert session.get(CloudTTSTest, "unknown").request_id == "original"
+        assert not cloud_gpu.prepare_dispatch(session, 8189, "visual")
+
+
+def test_managed_image_video_switch_rejects_stale_preparation(database, monkeypatch):
+    switches = []
+    monkeypatch.setattr(cloud_gpu, "_handoff", lambda _, row: switches.append(row.owner))
+    with Session(database) as old, Session(database) as new:
+        old.get(CloudTTSTest, "tts").status = "succeeded"
+        old.get(ShotImageJob, "shot").status = "succeeded"
+        old.commit()
+        assert cloud_gpu.prepare_dispatch(old, 8189, "visual", phase="image")
+        assert cloud_gpu.prepare_dispatch(new, 8189, "visual", phase="video")
+        assert cloud_gpu.prepare_dispatch(new, 8189, "visual", phase="image")
+        assert switches == ["", "visual", "visual"]
+        cloud_gpu.lock_database(old)
+        assert not cloud_gpu.can_submit_locked(old, 8189, "visual", phase="image")
+        old.rollback()
+        cloud_gpu.lock_database(new)
+        assert cloud_gpu.can_submit_locked(new, 8189, "visual", phase="image")
+
+
+def test_direct_endpoints_share_admission_and_keep_original_forward(database, monkeypatch):
+    releases = []
+    monkeypatch.setattr(cloud_gpu, "_release_legacy", lambda _, port, forward: releases.append((port, forward)))
+    with Session(database) as session:
+        session.get(CloudTTSTest, "tts").status = "succeeded"
+        session.commit()
+        assert cloud_gpu.prepare_dispatch(session, 9001, "narration", forward=18192)
+        assert cloud_gpu.prepare_dispatch(session, 9002, "visual", phase="image")
+        assert releases == [(9001, 18192)]
+        cloud_gpu.lock_database(session)
+        assert not cloud_gpu.can_submit_locked(session, 9001, "narration", forward=18192)
+
+
+@pytest.mark.parametrize("state", ["Stopped", "Stopping", "Running"])
+def test_switch_requires_confirmed_shutdown(database, monkeypatch, state):
+    monkeypatch.setattr(compute_service, "get_instance", lambda *_: SimpleNamespace(state=state))
+    monkeypatch.setattr(cloud_gpu, "_handoff", lambda *_: pytest.fail("old endpoint is offline"))
+    with Session(database) as session:
+        session.add(ComputeConnection(id="platform", name="p", credential_id="ref"))
+        session.get(CloudGPUInstance, 8189).power_state = "stopping"
+        session.add(GPUDispatch(port=8189, phase="image"))
+        session.commit()
+        assert cloud_gpu.prepare_dispatch(session, 9999, "narration") == (state == "Stopped")
+        assert session.get(GPUDispatch, 1).port == (9999 if state == "Stopped" else 8189)
+
+
+@pytest.mark.parametrize("production", [True, False])
+def test_preparing_voice_has_priority_but_backoff_yields(database, production):
+    from app.models.cloud_voice_batch import CloudVoiceBatch
+    from app.models.voice_generation import VoiceGenerationTask
+    from app.services.cloud_gpu_monitor import snapshot
+
+    with Session(database) as session:
+        task = session.get(CloudTTSTest, "tts")
+        if production:
+            task.status = "succeeded"
+            session.add(VoiceGenerationTask(id="v", voice_profile_id="v", voice_profile_name="v",
+                        text="test", output_filename="v.wav", queue_sequence=1, cloud_config_json='{"port":8189}'))
+            task = CloudVoiceBatch(id="b", task_id="v", port=8189, kind="tts", items_json="[]")
+            session.add(task)
+        task.next_check = time.time() + 120
+        task.preparing = True
+        session.commit()
+        with Session(database) as competing:
+            assert not cloud_gpu.phase_allowed(competing, "image")
+            assert snapshot(competing)["items"][0]["state"] == "uploading"
+        task.preparing = False
+        session.commit()
+        assert cloud_gpu.phase_allowed(session, "image")
+        assert snapshot(session)["target"] == "image"
+
+
+@pytest.mark.parametrize("block", ["waiting_download", "capacity", "reference", "retry"])
+def test_blocked_images_yield_to_video(database, block):
+    from app.services.cloud_gpu_monitor import snapshot
+
+    with Session(database) as session:
+        session.get(CloudTTSTest, "tts").status = "succeeded"
+        job = session.get(ShotImageJob, "shot")
+        job.asset_id, job.shot_id = None, "shot"
+        parent = session.get(ShotMediaBatch, "batch")
+        parent.items_json = json.dumps([{"image_id": "first"}, {"image_id": "shot"}])
+        for i in range(3 if block == "capacity" else 1):
+            key = "first" if not i else str(i)
+            session.add(ShotImageJob(**{**job.model_dump(), "id": key, "request_id": key,
+                "shot_id": None if block == "reference" else key,
+                "status": {"retry": "pending", "waiting_download": "waiting_download"}.get(block, "downloading"),
+                "asset_id": "ref" if block == "reference" else None, "next_check": time.time() + 100}))
+        session.commit()
+        assert cloud_gpu.phase_allowed(session, "video")
+        assert snapshot(session)["target"] is None
+
+
+@pytest.mark.parametrize("role", ["visual", "narration"])
+def test_managed_reuse_checks_other_queue(database, monkeypatch, role):
+    from app.services import shot_image_queue
+    from app.services.narration import cloud_tts
+
+    def client(busy):
+        return httpx.Client(base_url="http://mock", transport=httpx.MockTransport(
+            lambda _: httpx.Response(200, json={"queue_running": [1] if busy else [], "queue_pending": []})))
+
+    peer = cloud_tts if role == "visual" else shot_image_queue
+    monkeypatch.setattr(peer, "open_connection", lambda *_: client(True))
+    with Session(database) as session, client(False) as target, pytest.raises(cloud_gpu.InstanceBusy):
+        cloud_gpu.verify_submission_queue(session, 8189, role, target)
+
+
+def test_preparing_migration_rollback(tmp_path, monkeypatch):
+    from sqlalchemy import inspect
+
+    from app import database as db
+
+    engine = create_engine(f"sqlite:///{tmp_path / 'v75.db'}")
+    monkeypatch.setattr(db, "engine", engine)
+    db._apply_migrations(target_version=75)
+    tables = ("cloud_tts_tests", "cloud_voice_batches")
+    with engine.begin() as conn:
+        for table in tables:
+            conn.exec_driver_sql(f"ALTER TABLE {table} DROP COLUMN preparing")
+    with monkeypatch.context() as patch:
+        def reject(_):
+            raise RuntimeError("rollback")
+
+        patch.setattr(db, "_validate_database", reject)
+        with pytest.raises(RuntimeError, match="rollback"):
+            db._apply_migrations()
+    for table in tables:
+        assert "preparing" not in {c["name"] for c in inspect(engine).get_columns(table)}
+    db._apply_migrations()
+    for table in tables:
+        assert "preparing" in {c["name"] for c in inspect(engine).get_columns(table)}
+
+
+def test_stopped_port_backlog_does_not_hold_other_port(database):
+    with Session(database) as session:
+        session.get(CloudGPUInstance, 8189).power_state = "stopping"
+        session.commit()
+        assert cloud_gpu.phase_allowed(session, "video")

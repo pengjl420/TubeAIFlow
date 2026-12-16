@@ -28,5 +28,6 @@ class CloudTTSTest(SQLModel, table=True):
     error: str = ""
     created_at: float
     updated_at: float
+    preparing: bool = Field(default=False, sa_column_kwargs={"server_default": "0"})
     next_check: float = 0
     missing_since: float = Field(default=0, sa_column_kwargs={"server_default": "0"})

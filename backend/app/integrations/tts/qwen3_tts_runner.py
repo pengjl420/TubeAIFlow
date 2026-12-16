@@ -14,6 +14,7 @@ except ImportError:
 
 BATCH_RUNNER_PROTOCOL = 2
 MIXED_QWEN_PROTOCOL = 2
+RESIDENT_RUNNER_PROTOCOL = 2
 
 
 def progress_payload(
@@ -38,7 +39,28 @@ def progress_payload(
     return payload
 
 
-def main() -> int:
+def load_model(root, model_dir, device, precision):
+    root = str(Path(root).resolve())
+    if root not in sys.path:
+        sys.path.insert(0, root)
+    import torch
+    from qwen_tts import Qwen3TTSModel
+
+    dtype = {
+        "bfloat16": torch.bfloat16,
+        "float16": torch.float16,
+        "float32": torch.float32,
+    }[precision]
+    return Qwen3TTSModel.from_pretrained(
+        str(Path(model_dir).resolve()),
+        device_map=device,
+        dtype=dtype,
+        # flash-attn is optional and is not installed in the standard local setup.
+        attn_implementation="sdpa",
+    )
+
+
+def main(argv=None, *, model=None) -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--qwen-root", required=True)
     parser.add_argument("--model-dir", required=True)
@@ -53,29 +75,14 @@ def main() -> int:
     parser.add_argument("--dtype", choices=("bfloat16", "float16", "float32"), default="bfloat16")
     parser.add_argument("--language", default="Chinese")
     parser.add_argument("--max-new-tokens", type=int, default=4096)
-    args = parser.parse_args()
-
-    qwen_root = Path(args.qwen_root).resolve()
-    sys.path.insert(0, str(qwen_root))
+    args = parser.parse_args(argv)
 
     import soundfile as sf
     import torch
-    from qwen_tts import Qwen3TTSModel
 
-    dtype = {
-        "bfloat16": torch.bfloat16,
-        "float16": torch.float16,
-        "float32": torch.float32,
-    }[args.dtype]
     started = time.monotonic()
-    model = Qwen3TTSModel.from_pretrained(
-        str(Path(args.model_dir).resolve()),
-        device_map=args.device,
-        dtype=dtype,
-        # flash-attn is optional and is not installed in the standard local setup.
-        attn_implementation="sdpa",
-    )
-
+    if model is None:
+        model = load_model(args.qwen_root, args.model_dir, args.device, args.dtype)
     if args.device_report:
         report_device(args.device_report, next(model.model.parameters()).device, args.require_gpu)
     reference_text = args.reference_text.strip() or None

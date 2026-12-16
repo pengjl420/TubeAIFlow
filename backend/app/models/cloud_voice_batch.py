@@ -19,6 +19,7 @@ class CloudVoiceBatch(SQLModel, table=True):
     status: str = "queued"
     prompt_id: str = ""
     results_json: str = ""
+    preparing: bool = Field(default=False, sa_column_kwargs={"server_default": "0"})
     next_check: float = 0
     missing_since: float = 0
     error: str = ""

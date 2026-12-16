@@ -1,6 +1,7 @@
 """Run the uploaded Qwen3-ForcedAligner checkpoint in its own Python environment."""
 
 import json
+import os
 import sys
 import time
 from pathlib import Path
@@ -10,8 +11,8 @@ import torch
 from qwen_asr import Qwen3ForcedAligner
 from runner_io import inference_batches, write_json
 
-
 BATCH_RUNNER_PROTOCOL = 2
+RESIDENT_RUNNER_PROTOCOL = 2
 
 
 def duration(wav, text):
@@ -28,9 +29,10 @@ def timestamps(items):
     return result
 
 
-def main():
-    model_dir, *args = sys.argv[1:]
+def load_model(model_dir):
     cuda = torch.cuda.is_available()
+    if not cuda and os.getenv("NARRATION_RESIDENT") == "1":
+        raise RuntimeError("Resident narration requires CUDA")
     dtype = torch.float32
     if cuda:
         dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
@@ -39,6 +41,14 @@ def main():
         model_dir, dtype=dtype, device_map="cuda:0" if cuda else "cpu", local_files_only=True,
     )
     print(f"narration stage=ALIGN_SETUP seconds={time.monotonic()-started:.3f}", flush=True)
+    return aligner
+
+
+def main(argv=None, *, aligner=None):
+    model_dir, *args = sys.argv[1:] if argv is None else argv
+    cuda = torch.cuda.is_available()
+    if aligner is None:
+        aligner = load_model(model_dir)
     if args[0] == "--batch":
         _, manifest, language, destination = args
         result = {}

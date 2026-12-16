@@ -30,7 +30,7 @@ from app.database import get_session
 from app.infrastructure import ffmpeg
 from app.integrations import comfyui, ssh_password, ssh_tunnel
 from app.main import app
-from app.models.cloud_gpu import CloudGPUInstance
+from app.models.cloud_gpu import CloudGPUInstance, GPUDispatch
 from app.models.cloud_tts import CloudTTSTest
 from app.models.cloud_voice_batch import CloudVoiceBatch
 from app.models.shot_book import (
@@ -47,7 +47,7 @@ from app.services import shot_image_queue as queue
 def setup(tmp_path, monkeypatch):
     engine = create_engine(f"sqlite:///{tmp_path / 'db.sqlite'}")
     for model in (VideoPlan, VoiceGenerationTask, ShotBook, BookShot, BookAsset, BookAssetImage, BookShotAsset, BookCue, BookShotCue, BookIssue,
-                  ShotImageConnection, ShotGenerationDefaults, ShotImageJob, ShotMediaBatch, PendingExportCleanup, CloudGPUInstance,
+                  ShotImageConnection, ShotGenerationDefaults, ShotImageJob, ShotMediaBatch, PendingExportCleanup, CloudGPUInstance, GPUDispatch,
                   VideoProduction, VideoProductionEvent, CloudTTSTest, CloudVoiceBatch):
         model.__table__.create(engine)
     with Session(engine) as session:
@@ -286,10 +286,19 @@ def test_delete_shot_and_book_respect_dependencies_and_keep_local_files(setup, t
     assert archive.read_bytes() == b"archive"
 
 
-def mock_http(monkeypatch, callback, *, ports=(8189,)):
+def mock_http(monkeypatch, callback, *, ports=(8189,), custom_queue=False):
+    def respond(request):
+        if request.url.path == "/tubeaifolw/narration/resident":
+            return httpx.Response(404)
+        if request.url.path == "/free":
+            return httpx.Response(200)
+        if request.url.path == "/queue" and request.method == "GET" and not custom_queue:
+            return httpx.Response(200, json={"queue_running": [], "queue_pending": []})
+        return callback(request)
+
     def client(port, token):
         assert port in ports
-        return httpx.Client(base_url="http://127.0.0.1:8189", transport=httpx.MockTransport(callback),
+        return httpx.Client(base_url="http://127.0.0.1:8189", transport=httpx.MockTransport(respond),
                             headers={"Authorization": f"Bearer {token}"})
 
     monkeypatch.setattr(comfyui, "client", client)
@@ -419,7 +428,7 @@ def test_lost_remote_prompt_is_retried_only_after_confirmed_absence(setup, monke
         submissions.append(json.loads(request.content))
         return httpx.Response(200, json={"prompt_id": "new"})
 
-    mock_http(monkeypatch, respond)
+    mock_http(monkeypatch, respond, custom_queue=True)
     with Session(engine) as session:
         session.add(ShotImageConnection(port=8189, credential_id="test"))
         session.add(ShotImageJob(id="job", book_id="book", shot_id="s1", port=8189, request_id="job",
@@ -686,7 +695,7 @@ def test_media_batch_queue_order_is_shared_by_position_api_and_dispatch(setup, t
     assert api.get(paused_url).json()["data"]["queue_position"] == 1
     with Session(engine) as session:
         session.add(ShotMediaBatch(id="extra", book_id="book", port=8189, workspace=str(tmp_path),
-                                   created_at=5, status="queued", queue_sequence=3))
+                                   created_at=5, status="queued", queue_sequence=99))
         session.add(ShotMediaBatch(id="merging", book_id="book", port=8189, workspace=str(tmp_path),
                                    created_at=6, status="merging"))
         session.commit()
@@ -759,18 +768,19 @@ def test_batch_keeps_remote_queue_filled_while_archive_is_blocked(setup, monkeyp
             queue.process_archive(session)
 
     monkeypatch.setattr(queue, "_download", download)
-    assert schedule() and schedule() and schedule() and schedule()
+    assert schedule() and schedule()
     assert not schedule()
-    assert submitted == job_ids[:2]
+    assert submitted == job_ids[:1]
     complete(job_ids[0])
     worker = Thread(target=archive)
     worker.start()
     try:
         assert archive_started.wait(5)
+        assert schedule() and schedule()
+        complete(job_ids[1])
         assert schedule()  # Submit the third job while the first download is still blocked.
         assert schedule()  # Poll the third job once.
         assert submitted == job_ids[:3]
-        complete(job_ids[1])
         complete(job_ids[2])
         assert not schedule()  # Three outstanding archives apply backpressure.
     finally:
@@ -1475,6 +1485,7 @@ def test_flux_production_remote_selection_uploads_five_references(setup, monkeyp
 
 
 def test_media_batch_waits_for_every_image_and_preserves_order_through_merge(setup, monkeypatch):
+    monkeypatch.setattr(queue.cloud_gpu, "_release_legacy", lambda *_: None)
     api, engine = setup
     workflow = {
         "1": {"class_type": "LoadImage", "inputs": {"image": "placeholder.png"}},
@@ -1822,6 +1833,8 @@ def test_ambiguous_submission_recovers_original_result(setup, monkeypatch, locat
         if path == "/prompt":
             submissions.append(json.loads(request.content)["client_id"])
             raise httpx.ReadTimeout("response lost", request=request)
+        if path == "/queue" and not submissions:
+            return httpx.Response(200, json={"queue_pending": [], "queue_running": []})
         prompt = [0, "original", {}, {"client_id": submissions[0]}, ["9"]]
         if path == "/queue":
             if state == "offline":
@@ -1838,7 +1851,7 @@ def test_ambiguous_submission_recovers_original_result(setup, monkeypatch, locat
         assert path == "/view"
         return httpx.Response(200, content=image.getvalue(), headers={"content-type": "image/png"})
 
-    mock_http(monkeypatch, remote)
+    mock_http(monkeypatch, remote, custom_queue=True)
     assert check(api).status_code == 200
     save_test_image_workflow(engine)
     job_id = api.post(JOBS, json={"port": 8189, "request_id": str(uuid4())}).json()["data"]["id"]
@@ -2048,6 +2061,7 @@ def test_tunnel_checks_successful_bind_and_only_stops_owned_process(monkeypatch)
 
 
 def test_reuse_shot_batch_and_single_video_generation(setup, monkeypatch, tmp_path):
+    monkeypatch.setattr(queue.cloud_gpu, "_release_legacy", lambda *_: None)
     api, engine = setup
     video_wf = {
         "1": {"class_type": "LoadImage", "inputs": {"image": "placeholder.png"}},
@@ -2135,15 +2149,14 @@ def test_reuse_shot_batch_and_single_video_generation(setup, monkeypatch, tmp_pa
     monkeypatch.setattr(comfyui, "upload_reference", lambda http, filename, data: filename)
 
     from unittest.mock import Mock
-    manager = Mock()
+    release = Mock()
+    monkeypatch.setattr(queue.cloud_gpu, "_release_legacy", release)
     with Session(engine) as session:
-        session.info["memory"] = manager
         assert queue.process_next(session) is True  # starts batch and dispatches s1 image
-        manager.release.assert_not_called()
+        release.assert_not_called()
         assert queue.process_archive(session) is True  # archives s1 image
         assert queue.process_next(session) is False  # advances batch to videos
-        manager.release.assert_called_once_with(session, session.get(ShotMediaBatch, batch_id).port)
-        manager.release.reset_mock()
+        release.assert_not_called()
         assert queue.process_next(session) is True  # dispatches s1 video
 
     detail = api.get(f"/api/shot-books/book/media-batches/{batch_id}").json()["data"]
@@ -2153,13 +2166,12 @@ def test_reuse_shot_batch_and_single_video_generation(setup, monkeypatch, tmp_pa
 
     # Finish s1 video and s2 video.
     with Session(engine) as session:
-        session.info["memory"] = manager
         assert queue.process_archive(session) is True  # archives s1 video
         assert queue.process_next(session) is True  # dispatches s2 video using s1's image
         assert queue.process_archive(session) is True  # archives s2 video
-        manager.release.assert_not_called()
+        release.assert_called_once()
         assert queue.process_next(session) is False  # advances batch to merge_pending
-        manager.release.assert_called_once_with(session, session.get(ShotMediaBatch, batch_id).port)
+        release.assert_called_once()
 
     assert dispatched == [("s1", "image"), ("s1", "video"), ("s2", "video")]
     assert len(uploaded_sources) == 2
@@ -2887,6 +2899,8 @@ def test_flux_pair_dispatch_and_recovery(setup, monkeypatch, tmp_path, mode):
             if mode == "unknown":
                 raise httpx.ReadTimeout("timeout")
             return httpx.Response(200, json={"prompt_id": "shared"})
+        if path == "/queue" and not posts:
+            return httpx.Response(200, json={"queue_pending": [], "queue_running": []})
         if path == "/queue":
             return httpx.Response(200, json={"queue_running": [[0, "shared", {}, {"client_id": posts[0]["client_id"]}]],
                                              "queue_pending": []})
@@ -2898,7 +2912,7 @@ def test_flux_pair_dispatch_and_recovery(setup, monkeypatch, tmp_path, mode):
             node: {"images": [dict(filename=node + ".png", subfolder="", type="output")]} for node in ("9", "109")
         }}})
 
-    mock_http(monkeypatch, remote)
+    mock_http(monkeypatch, remote, custom_queue=True)
     monkeypatch.setattr(queue.credential_store, "load_secret", lambda _: TOKEN)
     with Session(engine) as session:
         assert queue.process_next(session)

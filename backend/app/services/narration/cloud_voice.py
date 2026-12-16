@@ -533,6 +533,8 @@ def _submit(session, http, task, batch, config, claim):
 
 
 _samples: dict[str, tuple[float, dict]] = {}
+# Skip repeated early downloads only. Final outputs always undergo fresh validation.
+_overlong_previews: dict[tuple[str, int], str] = {}
 
 
 def live_progress(batch_id):
@@ -683,12 +685,21 @@ def _archive(session, http, task, batch, owner, *, partial=None):
                 invalid[index] = "云端 WAV 文件信息无效"
                 missing.append(index)
                 continue
+            preview_key = (batch.id, index) if partial is not None else None
+            if preview_key and _overlong_previews.get(preview_key) == audio["filename"]:
+                continue
             path = _wav_path(task, index)
             path.parent.mkdir(parents=True, exist_ok=True)
             try:
                 with atomic_output_path(path) as temporary:
                     duration = cloud_tts.download_wav(http, audio, temporary)
                     if duration > forced_subtitles.MAX_AUDIO_SECONDS:
+                        if preview_key:
+                            if len(_overlong_previews) >= 256:
+                                _overlong_previews.pop(next(iter(_overlong_previews)))
+                            _overlong_previews[preview_key] = audio["filename"]
+                            logger.warning("Cloud TTS batch=%s segment=%s duration=%.1fs exceeds limit, "
+                                           "will recheck final output", batch.id, index, duration)
                         raise cloud_tts.InvalidWav("音频超过 5 分钟")
                     entry = {"text": segment.text, "duration": duration, "sha256": sha256_file(temporary), "alignment": []}
                     # Publish only while holding the write lock, never during network I/O.
@@ -840,7 +851,8 @@ def process_next(session: Session) -> bool:
         return True
     task = session.get(VoiceGenerationTask, batch.task_id)
     phase = batch.status
-    owner = _BatchClaim(batch.id, now + CLAIM_SECONDS, phase) if phase in ("queued", "downloading") else None
+    # Remote polls can publish completed segments before the whole batch finishes.
+    owner = _BatchClaim(batch.id, now + CLAIM_SECONDS, phase) if phase in ("queued", "remote", "downloading") else None
     claim = session.exec(update(CloudVoiceBatch).where(
         CloudVoiceBatch.id == batch.id, CloudVoiceBatch.status == phase, CloudVoiceBatch.next_check == batch.next_check,
     ).values(next_check=now + CLAIM_SECONDS, preparing=phase == "queued"))

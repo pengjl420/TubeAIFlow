@@ -52,7 +52,7 @@ def test_long_cloud_narration_resumes_and_retries_alignment(tmp_path, monkeypatc
     event.listen(store, "connect", database._enable_sqlite_foreign_keys)
     SQLModel.metadata.create_all(store)
     clock = SimpleNamespace(now=100.0)
-    monkeypatch.setattr(cloud_voice, "time", SimpleNamespace(time=lambda: clock.now))
+    monkeypatch.setattr(cloud_voice, "time", SimpleNamespace(time=lambda: clock.now, monotonic=lambda: clock.now))
     root = SimpleNamespace(workspace_dir=tmp_path)
     monkeypatch.setattr(cloud_voice, "get_settings", lambda: root)
     monkeypatch.setattr(voice_generation_queue, "get_settings", lambda: root)
@@ -75,6 +75,11 @@ def test_long_cloud_narration_resumes_and_retries_alignment(tmp_path, monkeypatc
     speech = ("海边灯塔" * 150)[:-1]
 
     def mock(request):
+        if request.url.path.startswith("/tubeaifolw/narration/progress/"):
+            return httpx.Response(200, json={"completed": 1, "audio": {
+                str(i): {"filename": f"{i:032x}.wav", "type": "output", "subfolder": "TubeAiFolwNarration"}
+                for i in (2, 5)
+            }})
         if request.url.path == "/queue":
             return httpx.Response(200, json={"queue_running": [], "queue_pending": []})
         if request.url.path == "/upload/image":
@@ -186,7 +191,29 @@ def test_long_cloud_narration_resumes_and_retries_alignment(tmp_path, monkeypatc
         assert not cloud_voice.process_next(session)
         assert voice_generation_queue.serialize_task(session, task)["completed_segments"] == 3
         voice_generation_queue.resume_task(session, task)
-    tick(13)  # Three more batches and final merge.
+    tick(2)  # Schedule and submit the resumed batch.
+    with monkeypatch.context() as patch:
+        downloads = []
+        download = cloud_voice.cloud_tts.download_wav
+
+        def preview(http, audio, target):
+            downloads.append(audio["filename"])
+            duration = download(http, audio, target)
+            return 301 if audio["filename"] == f"{5:032x}.wav" else duration
+
+        patch.setattr(cloud_voice.cloud_tts, "download_wav", preview)
+        patch.setattr(comfyui, "completed_outputs", lambda *_: None)
+        patch.setattr(comfyui, "prompt_queue_state", lambda *_: "running")
+        tick(2)  # The same partial output can appear on consecutive polls.
+        assert downloads == [f"{i:032x}.wav" for i in (2, 5)]
+        with Session(store) as session:
+            assert not session.get(VideoTranscriptSegment, (response["plan_id"], 5)).audio_path
+            batch = session.exec(select(CloudVoiceBatch).where(CloudVoiceBatch.status == "remote")).one()
+            assert batch.next_check == clock.now + 2
+            segment = session.get(VideoTranscriptSegment, (response["plan_id"], 2))
+            assert Path(segment.audio_path).is_file()
+            assert segment.audio_duration == segment_seconds
+    tick(11)  # Finish the resumed batch, remaining batches and final merge.
     with Session(store) as session:
         task = session.get(VoiceGenerationTask, task_id)
         assert (task.status, task.subtitle_status, task.duration) == ("completed", "failed", 12 * segment_seconds)

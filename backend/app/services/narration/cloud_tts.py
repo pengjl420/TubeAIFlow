@@ -63,6 +63,22 @@ def open_connection(session: Session, connection_port: int, local_port: int) -> 
     return comfyui.client(local_port, "")
 
 
+def _resident_status(state):
+    if not isinstance(state, dict) or state.get("protocol") != 1:
+        return None
+    error = state.get("error", "")
+    models = state.get("models")
+    return {
+        "protocol": 1,
+        **{key: state.get(key) is True for key in ("enabled", "ready", "loaded", "busy")},
+        "device": "cuda:0" if state.get("device") == "cuda:0" else None,
+        "models": [name for name in ("Qwen3-TTS-12Hz-1.7B-Base", "Qwen3-ForcedAligner-0.6B")
+                   if isinstance(models, list) and name in models],
+        "error": error if error in ("", "oom", "cuda_required", "load_failed", "inference_failed",
+                                     "exit_pending", "incompatible_runner") else "unknown",
+    }
+
+
 def readiness(http: httpx.Client) -> dict:
     info = comfyui.health(http)
     response = http.get("/tubeaifolw/narration/readiness")
@@ -85,6 +101,7 @@ def readiness(http: httpx.Client) -> dict:
         "alignment": data.get("alignment") is True and "TubeAiFolwNarrationAlign" in nodes,
         "qwen_speed": data.get("qwen_speed") is True,
         "mixed_qwen": data.get("mixed_qwen") is True,
+        "resident": _resident_status(data.get("resident")),
         "long_batch": data.get("long_batch") is True,
         "dedicated_gpu": data.get("dedicated_gpu") is True,
         "batch": data.get("batch_protocol") == 1 and "TubeAiFolwNarrationBatch" in nodes,
@@ -113,7 +130,7 @@ def check_speed(ready: dict, engine: str, speed: float) -> None:
         raise comfyui.ComfyError("云端节点尚未支持 Qwen3-TTS 变速，请更新配音节点或使用 1.00×")
 
 
-def _submit(session: Session, http: httpx.Client, task: CloudTTSTest) -> None:
+def _submit(session: Session, http: httpx.Client, task: CloudTTSTest, deadline: float) -> bool:
     ready = readiness(http)
     check_speed(ready, task.engine, task.speed)
     if not ready["engines"].get(task.engine) or task.align and not ready["alignment"]:
@@ -129,16 +146,22 @@ def _submit(session: Session, http: httpx.Client, task: CloudTTSTest) -> None:
     result = response.json()
     if (result.get("name"), result.get("subfolder"), result.get("type")) != (filename, "", "input"):
         raise comfyui.ComfyError("云端没有确认保存参考音频。")
+    cloud_gpu.verify_submission_queue(session, task.connection_port, "narration", http)
     cloud_gpu.lock_database(session)
-    if (not cloud_gpu.phase_allowed(session, "narration")
-            or not cloud_gpu.can_submit_locked(session, task.connection_port, "narration")):
+    session.refresh(task)
+    if task.status != "queued" or task.next_check != deadline or deadline <= time.time():
         session.rollback()
-        return
+        return False
+    if not cloud_gpu.can_submit_locked(session, task.connection_port, "narration", forward=task.local_port):
+        session.rollback()
+        return True
+    task.preparing = False
     task.status = "submitting"
     task.updated_at = time.time()
     session.commit()
     task.prompt_id = comfyui.submit(http, workflow(task, filename), task.id)
     task.status = "remote"
+    return True
 
 
 def find_prompt(http: httpx.Client, request_id: str) -> str:
@@ -272,17 +295,17 @@ def process_next(session: Session) -> bool:
     ).order_by(CloudTTSTest.next_check, CloudTTSTest.created_at).limit(1)).first()
     if task is None:
         return False
-    phase = task.status
+    phase, original_check = task.status, task.next_check
     if phase == "queued" and (not cloud_gpu.phase_allowed(session, "narration")
-                              or not cloud_gpu.prepare_dispatch(session, task.connection_port, "narration")):
+                              or not cloud_gpu.prepare_dispatch(session, task.connection_port, "narration", forward=task.local_port)):
         session.exec(update(CloudTTSTest).where(
             CloudTTSTest.id == task.id, CloudTTSTest.status == "queued", CloudTTSTest.next_check <= now,
-        ).values(next_check=time.time() + cloud_gpu.RETRY_SECONDS))
+        ).values(next_check=time.time() + cloud_gpu.RETRY_SECONDS, preparing=False))
         session.commit()
         return True
     claimed = session.exec(update(CloudTTSTest).where(
-        CloudTTSTest.id == task.id, CloudTTSTest.status == phase, CloudTTSTest.next_check == task.next_check,
-    ).values(next_check=now + 120))
+        CloudTTSTest.id == task.id, CloudTTSTest.status == phase, CloudTTSTest.next_check == original_check,
+    ).values(next_check=now + 120, preparing=phase == "queued"))
     session.commit()
     if not claimed.rowcount:
         return False
@@ -290,7 +313,8 @@ def process_next(session: Session) -> bool:
         with open_connection(session, task.connection_port, task.local_port) as http:
             task.error = ""
             if phase == "queued":
-                _submit(session, http, task)
+                if not _submit(session, http, task, now + 120):
+                    return True
             elif phase == "remote":
                 _receive(http, task)
             elif phase == "downloading":
@@ -303,6 +327,8 @@ def process_next(session: Session) -> bool:
                 else:
                     task.missing_since = task.missing_since or time.time()
                     task.error = "尚未在云端队列或最近的记录中找到原任务。"
+    except cloud_gpu.InstanceBusy as exc:
+        task.error = str(exc)
     except comfyui.SubmissionUnknown as exc:
         task.status, task.error = "submission_unknown", str(exc)
     except (httpx.HTTPError, ssh_tunnel.TunnelError) as exc:
@@ -315,6 +341,7 @@ def process_next(session: Session) -> bool:
         task.status = "failed"
         task.error = str(exc) if isinstance(exc, comfyui.ComfyError) else "无法读取本地音频或云端结果格式无效。"
     task.updated_at = time.time()
+    task.preparing = False
     interval = 15 if task.error else 2
     task.next_check = task.updated_at + interval
     session.commit()

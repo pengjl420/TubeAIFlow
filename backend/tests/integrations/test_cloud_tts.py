@@ -11,8 +11,9 @@ from sqlmodel import Session, create_engine
 
 from app.api import cloud_tts as api
 from app.integrations import comfyui
-from app.models.cloud_gpu import CloudGPUInstance
+from app.models.cloud_gpu import CloudGPUInstance, GPUDispatch
 from app.models.cloud_tts import CloudTTSTest
+from app.models.cloud_voice_batch import CloudVoiceBatch
 from app.models.narration import VoiceProfile
 from app.models.shot_image import ShotImageConnection, ShotImageJob
 from app.services.narration import cloud_tts
@@ -49,7 +50,7 @@ def test_qwen_english_cloud_workflow():
 @pytest.mark.parametrize("include_alignment", [True, False])
 def test_cloud_tts_snapshots_voice_and_recovers_unknown_submission(tmp_path, monkeypatch, include_alignment):
     db = create_engine(f"sqlite:///{tmp_path / 'test.sqlite'}")
-    for model in (CloudTTSTest, VoiceProfile, ShotImageConnection, CloudGPUInstance, ShotImageJob):
+    for model in (CloudTTSTest, VoiceProfile, ShotImageConnection, CloudGPUInstance, GPUDispatch, CloudVoiceBatch, ShotImageJob):
         model.__table__.create(db)
     original = tmp_path / "voice.wav"
     original.write_bytes(_wav_bytes())
@@ -89,6 +90,8 @@ def test_cloud_tts_snapshots_voice_and_recovers_unknown_submission(tmp_path, mon
             case "/history":
                 return httpx.Response(200, json={})
             case "/queue":
+                if not submissions:
+                    return httpx.Response(200, json={"queue_pending": [], "queue_running": []})
                 return httpx.Response(200, json={"queue_pending": [],
                                                 "queue_running": [[0, prompt, {}, {"client_id": test["id"]}]]})
             case "/history/cloud-test-id":
@@ -133,10 +136,13 @@ def test_cloud_tts_snapshots_voice_and_recovers_unknown_submission(tmp_path, mon
         assert api.get_audio(test["id"], True, session).headers["content-disposition"].startswith("attachment")
         assert result["has_srt"] is include_alignment
         if include_alignment:
-            assert result["alignment"][0]["text"] == "測試"
+            # Reconciliation preserves both raw timestamps. The spoken SRT merges short cues.
+            assert result["alignment"] == [
+                {"text": "測試", "start_time": 0, "end_time": 0.4},
+                {"text": "配音", "start_time": 0.5, "end_time": 1},
+            ]
             assert Path(api.get_subtitle(test["id"], session).path).read_text(encoding="utf-8") == (
-                "1\n00:00:00,000 --> 00:00:00,400\n測試\n\n"
-                "2\n00:00:00,500 --> 00:00:01,000\n配音\n"
+                "1\n00:00:00,000 --> 00:00:01,000\n測試配音\n"
             )
         else:
             assert "未生成 SRT" in result["error"]

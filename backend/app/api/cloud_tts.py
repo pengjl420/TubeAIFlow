@@ -42,7 +42,7 @@ class CreateTest(Connection):
 
 def _public(task: CloudTTSTest) -> dict:
     data = task.model_dump(exclude={"workspace", "reference_text", "reference_extension", "output_json",
-                                    "alignment_json", "next_check", "request_id"})
+                                    "alignment_json", "next_check", "preparing", "request_id"})
     data["alignment"] = json.loads(task.alignment_json) if task.alignment_json else []
     data["has_srt"] = task.align and task.status == "succeeded" and (
         cloud_tts.task_directory(task) / "output.srt"

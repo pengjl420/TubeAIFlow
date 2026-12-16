@@ -164,3 +164,10 @@ def resume_instance(visual_port: int, session: Session = Depends(get_session)):
     row.lease_until = row.retry_at = 0
     session.commit()
     return {"success": True, "data": _public(row)}
+
+
+@router.get("/schedule")
+def schedule(session: Session = Depends(get_session)):
+    from app.services.cloud_gpu_monitor import snapshot
+
+    return {"success": True, "data": snapshot(session)}

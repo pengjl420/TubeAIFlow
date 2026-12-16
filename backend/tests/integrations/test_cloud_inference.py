@@ -105,9 +105,12 @@ def test_submit_persists_negotiated_manifest(monkeypatch, modern, dedicated, set
     monkeypatch.setattr(service.cloud_gpu, "phase_allowed", lambda *_: True)
     monkeypatch.setattr(service, "_queue_heads", lambda _: {task.id})
     rows = [dict(index=i, text="a" * width) for i in range(1, 21)]
-    batch = NS(id="a" * 32, kind="alignment", items_json=json.dumps(rows))
+    monkeypatch.setattr(service.cloud_gpu, "can_submit_locked", lambda *args, **kwargs: True)
+    monkeypatch.setattr(service.cloud_gpu, "require_empty_queue", lambda _: None)
+    batch = NS(port=8189, id="a" * 32, kind="alignment", items_json=json.dumps(rows))
     committed = []
-    session = NS(get=lambda *a, **k: task, commit=lambda: committed.append(json.loads(batch.items_json)))
+    session = NS(get=lambda model, *a, **k: None if model is service.CloudGPUInstance else task,
+                 commit=lambda: committed.append(json.loads(batch.items_json)))
 
     def submit(http, workflow, key):
         assert committed == [rows[:expected]]
@@ -196,7 +199,7 @@ def test_claim_renewal_and_takeover(tmp_path, monkeypatch, phase):
 
 
 def test_runner_protocol(cuda, monkeypatch, tmp_path):
-    routes = NS(get=lambda path: lambda func: func)
+    routes = NS(get=lambda path: lambda func: func, post=lambda path: lambda func: func)
     monkeypatch.setitem(sys.modules, "server", NS(PromptServer=NS(instance=NS(routes=routes))))
     monkeypatch.setitem(sys.modules, "folder_paths", NS())
     monkeypatch.setitem(sys.modules, "soundfile", NS())
@@ -309,7 +312,7 @@ def test_alignment_recovers_interrupted_runner(cuda, monkeypatch, tmp_path, time
     import subprocess
 
     root = Path(__file__).resolve().parents[3] / "scripts/cloud_narration"
-    routes = NS(get=lambda path: lambda func: func)
+    routes = NS(get=lambda path: lambda func: func, post=lambda path: lambda func: func)
     monkeypatch.setitem(sys.modules, "server", NS(PromptServer=NS(instance=NS(routes=routes))))
     monkeypatch.setitem(sys.modules, "folder_paths", NS())
     monkeypatch.setitem(sys.modules, "aiohttp", NS(web=NS()))
@@ -368,7 +371,7 @@ def test_progress_sample_is_scoped_and_expires(monkeypatch):
 def test_narration_timeout_and_live_metrics(cuda, monkeypatch, tmp_path):
     import subprocess
 
-    routes = NS(get=lambda path: lambda func: func)
+    routes = NS(get=lambda path: lambda func: func, post=lambda path: lambda func: func)
     monkeypatch.setitem(sys.modules, "server", NS(PromptServer=NS(instance=NS(routes=routes))))
     for module in ("folder_paths", "soundfile", "aiohttp"):
         monkeypatch.setitem(sys.modules, module, NS(web=NS()))

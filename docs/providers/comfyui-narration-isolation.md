@@ -13,6 +13,20 @@
 
 用 `bash launch.sh` 启动时，CUDA 对该进程及其子进程不可见。CPU 推理同样会占用宿主机资源，安排在验收窗口执行。多 GPU 主机可将已分配给配音的显卡 UUID 传入 `NARRATION_GPU_UUID`，再用 `bash launch.sh --dedicated-gpu` 启动。该入口拒绝在单卡主机启动 GPU 模式。
 
+## 可选的双模型常驻
+
+默认沿用顺序子进程。常驻模式需要新版节点、`runners/align.py`、`runners/qwen3_tts_runner.py`、`runner_io.py` 和新增的 `scripts/cloud_narration/resident.py`（放在 `runners/`）。独立环境 `env/align` 必须能在同一个 Python 进程内导入两套模型依赖，且只能看到一张 CUDA 卡。实际显存峰值和依赖兼容性仍待实机验证。
+
+仅在受控验收时为配音服务设置 `NARRATION_RESIDENT=1`。英文 Qwen3-TTS 或英文对齐首次执行时按需加载两套权重。每次请求重新读取参考音频、原稿和语速，重新生成音色提示。其他引擎仍按请求启动独立子进程。加载失败先等待进程退出，再按顺序执行。推理已经开始时保留分段检查点，禁止整批自动重发。缺少 CUDA 时停止常驻推理。
+
+| 节点接口 | 行为 |
+|---|---|
+| `GET /tubeaifolw/narration/resident` | 返回协议版本 1、启用状态、忙闲、进程状态、模型、设备和错误码。readiness 中的 resident 字段提供相同信息。 |
+| `POST /tubeaifolw/narration/resident/load` | 幂等加载。仅在调度已给 G1 放行且队列空闲时使用。正常生产由节点首次推理触发加载。 |
+| `POST /tubeaifolw/narration/resident/release` | 忙时不打断推理。空闲时关闭通信通道并等待进程退出。后端复查状态后才继续 ComfyUI 清理，托管连接还要复核物理显存。 |
+
+`oom` 表示显存不足，`incompatible_runner` 表示常驻脚本缺失或版本不匹配。旧节点没有状态路由时走兼容路径。回退时先停止新提交，等在途推理核对完毕并确认释放，再移除环境变量并重启配音服务。
+
 ## 单卡共享调度
 
 在「系统设置 → 云 GPU 平台 → GPU 实例与调度」将已保存的图视频 SSH 连接绑定到云平台实例和物理 GPU UUID。首次绑定时，可以先暂停分镜批次，等已提交的图视频任务结束并归档后再保存。暂停批次中尚未提交的镜头会保留。修改已有绑定前，先完成待处理任务。配音页自动使用绑定中的本地转发端口。

@@ -11,7 +11,7 @@ let timer: number | undefined
 let disposed = false
 
 function usage(used: number | null, total: number | null) {
-  if (!total || used == null) return '暂无数据'
+  if (!total || used == null || used < 0 || used > total) return '未知'
   return `${(used / 2 ** 30).toFixed(1)} / ${(total / 2 ** 30).toFixed(1)} GiB · ${Math.round(100 * used / total)}%`
 }
 
@@ -52,18 +52,19 @@ onBeforeUnmount(() => {
     <span v-if="error" role="status">资源读取失败，请检查实例和隧道连接。</span>
     <template v-else-if="stats">
       <div :class="{ warn: stats.total && stats.used && stats.used >= stats.total * 0.8 }">
-        {{ stats.container ? '容器内存' : '系统内存（ComfyUI 上报，容器限额未知）' }}
+        {{ stats.container ? '容器内存（cgroup）' : stats.total ? '系统内存（ComfyUI 上报，容器限额未知）' : '内存（无可用读数）' }}
         {{ usage(stats.used, stats.total) }}
       </div>
+      <div v-if="!stats.devices.length">显存未知 · ComfyUI 未返回设备信息</div>
       <div v-for="(device, i) in stats.devices" :key="i">
-        {{ device.name }} · 显存
+        {{ device.name }} · 显存（ComfyUI 上报）
         {{ usage(device.vram_total && device.vram_free != null ? device.vram_total - device.vram_free : null, device.vram_total) }}
       </div>
       <div>运行中 {{ stats.running }} · 等待中 {{ stats.pending }} · 最近清理请求
         {{ stats.requested_at ? new Date(stats.requested_at).toLocaleString() : '本次启动暂无' }}
       </div>
     </template>
-    <small>每 15 秒刷新。生成阶段切换、批次生成结束或空闲 5 分钟后，队列为空时请求卸载模型并清理缓存。</small>
+    <small>当前端口 {{ port }} · 每 15 秒刷新。托管交接另行核对物理显存。容器内存达到 80% 时暂停提交，确认低于 70% 后恢复。</small>
   </section>
 </template>
 

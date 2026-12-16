@@ -1,11 +1,9 @@
-"""Best-effort cleanup on the single visual dispatch thread."""
-import logging
-from dataclasses import dataclass
-from time import monotonic
+"""Monitor the persisted GPU generation and request fenced idle cleanup."""
+
+from time import monotonic, time
 
 from app.integrations import comfyui, ssh_tunnel
 
-logger = logging.getLogger(__name__)
 last_request = {}
 
 
@@ -42,70 +40,29 @@ def snapshot(http, port):
                 requested_at=last_request.get(port))
 
 
-@dataclass
-class Activity:
-    kind: str
-    checked: float
-    idle_since: float | None = None
-    due: bool = False
-
-
 class MemoryManager:
-    def __init__(self, connect):
-        self.connect = connect
-        self.active = {}
-
-    def submitted(self, port, kind):
-        previous = self.active.get(port)
-        self.active[port] = Activity(kind, previous.checked if previous else monotonic(),
-                                     due=bool(previous and previous.due))
-
-    def before_submit(self, port, kind, http):
-        state = self.active.get(port)
-        if state and (state.kind != kind or state.due):
-            state.due = True
-            self._try_free(port, http)
-
-    def _try_free(self, port, http):
-        from app.shared.time import utc_now_iso
-        try:
-            if counts(http) != (0, 0):
-                return
-            http.post("/free", json={"unload_models": True, "free_memory": True},
-                      timeout=3).raise_for_status()
-            last_request[port] = utc_now_iso()
-            self.active.pop(port, None)
-            logger.info("ComfyUI accepted cache cleanup port=%s", port)
-        except Exception as exc:
-            logger.warning("ComfyUI cleanup skipped port=%s cause=%s", port, type(exc).__name__)
-            self.active.pop(port, None)
-
-    def release(self, session, port):
-        self.active[port] = Activity("", monotonic(), due=True)
-        self._check(session, port)
+    def __init__(self):
+        self.checked = float("-inf")
+        self.generation = None
+        self.idle_since = None
 
     def tick(self, session):
-        for port, state in list(self.active.items()):
-            if monotonic() - state.checked >= 15:
-                self._check(session, port)
+        from app.models.cloud_gpu import GPUDispatch
+        from app.services import cloud_gpu
 
-    def _check(self, session, port):
-        state = self.active[port]
-        state.checked = monotonic()
-        try:
-            with self.connect(session, port) as http:
-                if not state.due:
-                    memory = container_memory(port)
-                    state.due = bool(memory and memory[0] >= memory[1] * 0.8)
-                if not state.due:
-                    if counts(http) != (0, 0):
-                        state.idle_since = None
-                        return
-                    if state.idle_since is None:
-                        state.idle_since = monotonic()
-                    if monotonic() - state.idle_since < 300:
-                        return
-                self._try_free(port, http)
-        except Exception as exc:
-            logger.warning("ComfyUI memory check skipped port=%s cause=%s", port, type(exc).__name__)
-            self.active.pop(port, None)
+        now = monotonic()
+        if now - self.checked < 15:
+            return
+        self.checked = now
+        gate = session.get(GPUDispatch, 1, populate_existing=True)
+        if not gate or not gate.port or (gate.claim and gate.expires > time()) or cloud_gpu.occupied(session):
+            self.idle_since = None
+            return
+        if self.generation != gate.generation or self.idle_since is None:
+            self.generation = gate.generation
+            self.idle_since = now
+        memory = container_memory(gate.port)
+        if gate.claim or gate.error or now - self.idle_since >= 300 or (memory and memory[1] > 0 and memory[0] >= memory[1] * 0.8):
+            role = "narration" if gate.phase == "narration" else "visual"
+            cloud_gpu.prepare_dispatch(session, gate.port, role, phase=gate.phase, forward=gate.forward,
+                                       cleanup_generation=self.generation)

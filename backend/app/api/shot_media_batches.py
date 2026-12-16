@@ -155,7 +155,7 @@ def create_media_batch(book_id: str, payload: MediaBatchRequest, session: Sessio
         raise HTTPException(409, "无法关联此批次。请刷新关联状态，并确认所选范围包含全部镜头。")
 
     last_sequence = session.exec(select(func.max(ShotMediaBatch.queue_sequence))
-                                 .where(ShotMediaBatch.status == "queued")).one()
+                                 .where(ShotMediaBatch.status.in_(("queued", "images", "videos")))).one()
     batch = ShotMediaBatch(id=new_record_id(session, ShotMediaBatch), book_id=book_id, port=connection.port,
                            request_id=request_id, archive_name=book_archive_name(book),
                            workspace=str(get_settings().workspace_dir.resolve()), created_at=time.time(),
@@ -285,6 +285,14 @@ def list_media_batch_queue(session: Session = Depends(get_session)):
     }}
 
 
+def _first_queued_sequence(session: Session) -> int:
+    # Reordering the waiting list must not move it ahead of yielded videos.
+    active = session.exec(select(func.max(ShotMediaBatch.queue_sequence)).where(
+        ShotMediaBatch.status.in_(("images", "videos")),
+    )).one()
+    return (active or 0) + 1
+
+
 @router.put("/shot-books/media-batches/queue")
 def save_media_batch_queue(payload: QueueOrderRequest, session: Session = Depends(get_session)):
     begin_immediate(session)
@@ -296,7 +304,7 @@ def save_media_batch_queue(payload: QueueOrderRequest, session: Session = Depend
         raise HTTPException(409, "排队顺序已变化，请重新调整位次。")
     if len(payload.batch_ids) != len(queued) or set(payload.batch_ids) != queued.keys():
         raise HTTPException(422, "保存的顺序必须包含每个排队批次，且每个批次只能出现一次。")
-    for sequence, batch_id in enumerate(payload.batch_ids, 1):
+    for sequence, batch_id in enumerate(payload.batch_ids, _first_queued_sequence(session)):
         queued[batch_id].queue_sequence = sequence
     session.commit()
     return {"success": True, "data": True}
@@ -419,7 +427,7 @@ def move_media_batch(book_id: str, batch_id: str, payload: QueuePositionRequest,
         raise HTTPException(422, f"排队位次必须在 1 至 {len(queued)} 之间。")
     queued.remove(batch)
     queued.insert(payload.position - 1, batch)
-    for sequence, item in enumerate(queued, 1):
+    for sequence, item in enumerate(queued, _first_queued_sequence(session)):
         item.queue_sequence = sequence
     summary = _batch_summary(batch, payload.position)
     session.commit()
@@ -449,11 +457,11 @@ def resume_media_batch(book_id: str, batch_id: str, session: Session = Depends(g
         elif batch.status not in ("queued", "images", "videos", "merge_pending"):
             raise HTTPException(409, "当前阶段无法继续。")
         if batch.status in ("images", "videos"):
-            if session.exec(select(ShotMediaBatch.id).where(
-                ShotMediaBatch.id != batch.id, ShotMediaBatch.status.in_(("images", "videos")),
+            if batch.status == "images" and session.exec(select(ShotMediaBatch.id).where(
+                ShotMediaBatch.id != batch.id, ShotMediaBatch.status == "images",
                 ShotMediaBatch.paused.is_(False),
             )).first():
-                raise HTTPException(409, "已有分镜正在生成图片或视频，请等待完成后再继续。")
+                raise HTTPException(409, "已有分镜正在生成图片，请等待完成后再继续。")
             for waiting, ready in (("waiting_remote", "remote"), ("waiting_download", "downloading")):
                 session.exec(update(ShotImageJob).where(
                     ShotImageJob.batch_id == batch.id, ShotImageJob.status == waiting,

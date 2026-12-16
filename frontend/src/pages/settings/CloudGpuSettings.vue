@@ -1,9 +1,11 @@
 <script setup lang="ts">
+import GpuSchedule from '../../components/common/GpuSchedule.vue'
 import CloudGenerationSettings from '../../components/common/CloudGenerationSettings.vue'
 </script>
 
 <template>
   <div class="gpu-page">
+    <GpuSchedule />
     <CloudGenerationSettings />
   </div>
 </template>

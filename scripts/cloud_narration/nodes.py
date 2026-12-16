@@ -6,8 +6,10 @@ import json
 import os
 import re
 import shutil
+import socket
 import subprocess
 import tempfile
+import threading
 import uuid
 from pathlib import Path
 
@@ -16,7 +18,6 @@ import soundfile
 import torch
 from aiohttp import web
 from server import PromptServer
-
 
 ROOT = Path(__file__).resolve().parents[3]
 MODELS = Path("/root/ComfyUI/models/TTS")
@@ -85,6 +86,140 @@ def compatible_runner(name, marker="BATCH_RUNNER_PROTOCOL"):
                and isinstance(node.value, ast.Constant) and node.value.value == 2 for node in tree.body)
 
 
+def resident_enabled():
+    return os.getenv("NARRATION_RESIDENT") == "1" and all(
+        compatible_runner(name, "RESIDENT_RUNNER_PROTOCOL")
+        for name in ("resident.py", "qwen3_tts_runner.py", "align.py")
+    )
+
+
+class Resident:
+    """Serialize engine calls and refuse release while inference owns the lock."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.process = self.sock = self.stream = None
+        self.initialized = False
+        self.error = ""
+
+    def status(self):
+        process = self.process
+        alive = process is not None and process.poll() is None
+        busy = self.lock.locked()
+        enabled = resident_enabled()
+        error = self.error
+        if not enabled and os.getenv("NARRATION_RESIDENT") == "1":
+            error = error or "incompatible_runner"
+        loaded = alive and self.initialized and not error
+        return {"protocol": 1, "enabled": enabled, "busy": busy,
+                "loaded": alive, "ready": loaded and not busy,
+                "models": [QWEN_MODEL, "Qwen3-ForcedAligner-0.6B"] if loaded else [],
+                "device": "cuda:0" if alive else None, "error": error}
+
+    def close(self):
+        self.initialized = False
+        if self.stream:
+            self.stream.close()
+            self.stream = None
+        if self.sock:
+            self.sock.close()
+            self.sock = None
+        if self.process:
+            # EOF requests an orderly exit. Never acknowledge a live worker.
+            try:
+                self.process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                # Only this private worker is owned here. Never replay its request.
+                self.process.terminate()
+                try:
+                    self.process.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    self.process.kill()
+                    try:
+                        self.process.wait(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        self.error = "exit_pending"
+                        raise
+            self.process = None
+
+    def load(self):
+        if self.initialized and self.process and self.process.poll() is None and not self.error:
+            return True
+        self.close()
+        if self.error:
+            return False
+        if not torch.cuda.is_available() or torch.cuda.device_count() != 1:
+            self.error = "cuda_required"
+            return False
+        self.sock, child = socket.socketpair()
+        try:
+            with child:
+                self.process = subprocess.Popen(
+                    [str(ENV_ROOT / "align/bin/python"), str(ROOT / "runners/resident.py"),
+                     str(child.fileno()), str(ROOT), str(MODELS)],
+                    pass_fds=(child.fileno(),), stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                )
+            self.sock.settimeout(600)
+            self.stream = self.sock.makefile("rb")
+            state = self.stream.readline(64)
+            if state == b"ready\n":
+                self.initialized = True
+                return True
+            self.error = {b"oom\n": "oom", b"cuda_required\n": "cuda_required"}.get(state, "load_failed")
+        except OSError:
+            self.error = "load_failed"
+        self.close()
+        return False
+
+    def infer(self, args, timeout):
+        try:
+            self.sock.settimeout(timeout)
+            self.sock.sendall(json.dumps(list(map(str, args))).encode() + b"\n")
+            result = self.stream.readline(64)
+        except OSError:
+            result = b""
+        if result == b"ok\n":
+            return
+        if result != b"partial\n":
+            self.error = "oom" if result == b"oom\n" else "inference_failed"
+            self.close()
+        # Never replay an accepted request. Existing callers read partial checkpoints.
+        raise subprocess.CalledProcessError(1, args[0])
+
+
+resident = Resident()
+
+
+@PromptServer.instance.routes.get("/tubeaifolw/narration/resident")
+async def resident_status(_request):
+    return web.json_response(resident.status())
+
+
+@PromptServer.instance.routes.post("/tubeaifolw/narration/resident/{operation}")
+async def resident_control(request):
+    operation = request.match_info["operation"]
+    if operation not in ("load", "release"):
+        raise web.HTTPNotFound()
+
+    def control():
+        if not resident.lock.acquire(blocking=False):
+            return
+        try:
+            if operation == "release":
+                resident.close()
+                resident.error = ""
+            elif resident_enabled():
+                resident.load()
+        except subprocess.TimeoutExpired:
+            resident.error = "exit_pending"
+        finally:
+            resident.lock.release()
+
+    await asyncio.to_thread(control)
+    return web.json_response(resident.status())
+
+
 @PromptServer.instance.routes.get("/tubeaifolw/narration/readiness")
 async def readiness(_request):
     def files_present(engine, model_dir, weights, *required):
@@ -98,6 +233,7 @@ async def readiness(_request):
     return web.json_response({
         "protocol": 1,
         "batch_protocol": 1,
+        "resident": resident.status(),
         "long_batch": align and qwen,
         "mixed_qwen": align and qwen and compatible_runner("qwen3_tts_runner.py", "MIXED_QWEN_PROTOCOL"),
         "dedicated_gpu": os.getenv("NARRATION_DEDICATED_GPU") == "1",
@@ -131,7 +267,22 @@ def run_engine(engine, args, *, segments=1):
         raise RuntimeError(f"Missing isolated Python environment: {engine}")
     # Qwen can fall back to serial inference on long inputs or after OOM.
     groups = segments if script.name == "qwen3_tts_runner.py" else (segments + 3) // 4
-    subprocess.run([str(executable), str(script), *map(str, args[1:])], check=True, timeout=600 * groups)
+    with resident.lock:
+        english = script.name == "qwen3_tts_runner.py" or (script.name == "align.py" and len(args) > 1 and args[-2] == "English")
+        if engine == "align" and english and resident_enabled():
+            if resident.load():
+                return resident.infer(args, 600 * groups)
+            if resident.error == "cuda_required":
+                raise RuntimeError("G1 requires a single CUDA device")
+            print(f"narration mode=sequential reason={resident.error}", flush=True)
+        elif resident.process:
+            resident.close()
+        try:
+            subprocess.run([str(executable), str(script), *map(str, args[1:])], check=True, timeout=600 * groups)
+        except subprocess.CalledProcessError as exc:
+            raise subprocess.CalledProcessError(exc.returncode, script.name) from None
+        except subprocess.TimeoutExpired as exc:
+            raise subprocess.TimeoutExpired(script.name, exc.timeout) from None
 
 
 def supports_tempo():

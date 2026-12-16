@@ -71,7 +71,7 @@ for tool in bash python3 tar sha256sum nohup; do command -v "$tool"; done
 
 图视频和配音基线都报告 ComfyUI `0.43.0`。图视频已验证的上游提交是 `b5a432157de6b8884f81104cd02926adf4d597e4`。当前两份 API 图在实机的 `/object_info` 都能解析，涉及的节点来自 ComfyUI 本体。新机可用该上游提交配合回环监听，沿用应用内 SSH 鉴权。依赖其他工作流时，按实际节点追加经核验的插件与依赖。 [ComfyUI 基线提交](https://github.com/Comfy-Org/ComfyUI/commit/b5a432157de6b8884f81104cd02926adf4d597e4)
 
-### 2.1 从项目上传的七个部署文件
+### 2.1 从项目上传的部署文件
 
 从当前 TubeAiFolw 仓库取得以下文件。部署时将 shell 脚本写成 LF 换行。
 
@@ -80,6 +80,8 @@ for tool in bash python3 tar sha256sum nohup; do command -v "$tool"; done
 | `scripts/cloud_narration/launch.sh` | `launch.sh` |
 | `scripts/cloud_narration/nodes.py` | `state/custom_nodes/TubeAiFolwNarration/__init__.py` |
 | `scripts/cloud_narration/align.py` | `runners/align.py` |
+| `scripts/cloud_narration/resident.py` | `runners/resident.py`（可选，[双模型常驻](comfyui-narration-isolation.md#可选的双模型常驻)） |
+| `backend/app/integrations/tts/qwen3_tts_runner.py` | `runners/qwen3_tts_runner.py` |
 | `backend/app/integrations/tts/index_tts_runner.py` | `runners/index_tts_runner.py` |
 | `backend/app/integrations/tts/cosyvoice_runner.py` | `runners/cosyvoice_runner.py` |
 | `backend/app/integrations/tts/runner_io.py` | `runners/runner_io.py` |
@@ -231,13 +233,13 @@ scp .\scripts\cloud_narration\launch.sh "${Target}:/root/tubeaifolw-narration/la
 if ($LASTEXITCODE) { throw '上传启动脚本失败' }
 scp .\scripts\cloud_narration\nodes.py "${Target}:/root/tubeaifolw-narration/state/custom_nodes/TubeAiFolwNarration/__init__.py"
 if ($LASTEXITCODE) { throw '上传配音节点失败' }
-scp .\scripts\cloud_narration\align.py .\backend\app\integrations\tts\qwen3_tts_runner.py .\backend\app\integrations\tts\index_tts_runner.py `
+scp .\scripts\cloud_narration\resident.py .\scripts\cloud_narration\align.py .\backend\app\integrations\tts\qwen3_tts_runner.py .\backend\app\integrations\tts\index_tts_runner.py `
     .\backend\app\integrations\tts\cosyvoice_runner.py .\backend\app\integrations\tts\runner_io.py `
     .\backend\app\integrations\tts\cantonese_qc.py "${Target}:/root/tubeaifolw-narration/runners/"
 if ($LASTEXITCODE) { throw '上传 runner 失败' }
 ssh $Target 'cd /root/tubeaifolw-narration && sed -i "s/\r$//" launch.sh && bash -n launch.sh'
 if ($LASTEXITCODE) { throw '云端脚本校验失败' }
-ssh $Target 'cd /root/tubeaifolw-narration && sha256sum launch.sh state/custom_nodes/TubeAiFolwNarration/__init__.py runners/align.py runners/qwen3_tts_runner.py runners/index_tts_runner.py runners/cosyvoice_runner.py runners/runner_io.py runners/cantonese_qc.py'
+ssh $Target 'cd /root/tubeaifolw-narration && sha256sum launch.sh state/custom_nodes/TubeAiFolwNarration/__init__.py runners/resident.py runners/align.py runners/qwen3_tts_runner.py runners/index_tts_runner.py runners/cosyvoice_runner.py runners/runner_io.py runners/cantonese_qc.py'
 if ($LASTEXITCODE) { throw '读取云端脚本校验值失败' }
 ```
 

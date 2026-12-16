@@ -55,7 +55,7 @@ def test_alignment_isolates_errors(cuda, monkeypatch, tmp_path):
     assert {k: v[0]["text"] for k, v in json.loads(result.read_text()).items()} == {"2": "2", "3": "3"}
 
 
-@pytest.mark.parametrize("free,expected", [(24, [2]), (10, [2]), (9, [1, 1])])
+@pytest.mark.parametrize("free,expected", [(24, [1, 1]), (10, [1, 1]), (9, [1, 1])])
 def test_tts_batch_mapping(cuda, monkeypatch, tmp_path, free, expected):
     cuda.mem_get_info = lambda: (free << 30, 32 << 30)
     texts = {"x": "x" * 2499, "long": "y" * 2571}
@@ -378,13 +378,23 @@ def test_narration_timeout_and_live_metrics(cuda, monkeypatch, tmp_path):
     root = Path(__file__).resolve().parents[3] / "scripts/cloud_narration"
     nodes = runpy.run_path(str(root / "nodes.py"))
     run = nodes["run_engine"]
+    from unittest.mock import MagicMock
+    process = MagicMock()
+    process.poll.return_value = None
+    process.__enter__.return_value = process
+    with monkeypatch.context() as patch:
+        patch.setattr(subprocess, "Popen", lambda command: process)
+        patch.setitem(run.__globals__, "check_interrupt", MagicMock(side_effect=InterruptedError))
+        with pytest.raises(InterruptedError):
+            nodes["run_interruptible"](["python", "runner"], 600)
+        process.kill.assert_called_once()
     monkeypatch.setitem(run.__globals__, "ROOT", tmp_path)
     monkeypatch.setitem(run.__globals__, "ENV_ROOT", tmp_path)
     python = tmp_path / "align/bin/python"
     python.parent.mkdir(parents=True)
     python.touch()
     deadlines = []
-    monkeypatch.setattr(subprocess, "run", lambda *a, **kw: deadlines.append(kw["timeout"]))
+    monkeypatch.setitem(run.__globals__, "run_interruptible", lambda *a, **kw: deadlines.append(kw["timeout"]))
     run("align", ["qwen3_tts_runner.py"], segments=4)
     run("align", ["align.py"], segments=4)
     assert deadlines == [2400, 600]
@@ -443,3 +453,147 @@ def test_shared_progress_is_local_to_task(monkeypatch):
     data = dict(completed=8, size=4, gpu=19)
     cloud_voice._sample_progress(http, NS(id="B", items_json=json.dumps(items)))
     assert cloud_voice.live_progress("B") == dict(shared_size=4, shared_total=12, gpu=19)
+
+
+def test_long_oom_diagnostics_and_direct_fallback(cuda, monkeypatch):
+    log, sizes = [], []
+    clock = NS(now=0)
+    monkeypatch.setattr(runner_io, "time", NS(monotonic=lambda: clock.now))
+    cuda.memory_reserved = lambda: 6 << 30
+
+    def infer(group):
+        sizes.append(len(group))
+        if len(group) > 1:
+            clock.now += 75
+            raise MemoryError("private Tried to allocate 28.50 GiB")
+        return group
+
+    results = list(runner_io.inference_batches(range(4), infer, stage="TTS", gpu=True,
+                                                length=int, diagnostic=log.append, maximum=4))
+    assert sizes == [4, 1, 1, 1, 1] and len(results) == 4
+    output = " ".join(log)
+    assert "private" not in output and "requested=28.50 GiB" in output
+    assert "free_mib=24576" in output and "status=oom" in output and "frames=" in output
+
+
+def test_english_decoder_cuts_without_losing_words():
+    sentence = "word " * 100 + "end."
+    text = (sentence + " ") * 3 + "tail"
+    chunks = qwen3_tts_runner.english_chunks(text)
+    assert chunks[0] == sentence
+    assert max(map(len, chunks)) <= 800
+    assert " ".join(chunks) == text
+
+
+def test_partial_shared_download_reused_at_completion(tmp_path, monkeypatch):
+    from app.services.narration import cloud_voice as service
+
+    record = dict(type="output", subfolder="TubeAiFolwNarration", filename="a" * 32 + ".wav")
+    shared = dict(key="job", offset=2, total=3)
+    batch = NS(id="b", kind="tts", status="remote", items_json=json.dumps([
+        dict(index=9, text="a", shared=shared)]), results_json="")
+    data = dict(completed=2, finished_ids=[1, 3], audio={"1": {}, "3": record})
+    http = NS(get=lambda *a, **kw: NS(status_code=200, json=lambda: data))
+    partial = service._sample_progress(http, batch)
+    assert partial == {9: {"audio": record}}
+    monkeypatch.setattr(service, "directory", lambda task: tmp_path)
+    task = NS(plan_id=1, output_filename="test.wav")
+    segment = NS(text="a", position=9)
+    session = NS(get=lambda *_: segment, commit=lambda: None)
+    owner = NS(renew=lambda *_: True, lock=lambda *_: True)
+    downloads = []
+
+    def download(http, audio, path):
+        downloads.append(audio)
+        path.write_bytes(b"wav")
+        return 1
+
+    monkeypatch.setattr(service.cloud_tts, "download_wav", download)
+    for _ in range(2):
+        service._archive(session, http, task, batch, owner, partial=partial)
+    assert batch.status == "remote" and service._entry(task, segment)
+    alignment = [dict(text="a", start_time=0, end_time=1)]
+    batch.results_json = json.dumps([dict(index=9, audio=record, alignment=alignment)])
+    service._archive(session, http, task, batch, owner)
+    assert downloads == [record] and batch.status == "done"
+    assert service._entry(task, segment)["alignment"] == alignment
+
+
+def test_live_wav_published_once_with_adjusted_speed(cuda, monkeypatch, tmp_path):
+    root = Path(__file__).resolve().parents[3] / "scripts/cloud_narration"
+    routes = NS(get=lambda path: lambda func: func, post=lambda path: lambda func: func)
+    monkeypatch.setitem(sys.modules, "server", NS(PromptServer=NS(instance=NS(routes=routes))))
+    monkeypatch.setitem(sys.modules, "folder_paths", NS(get_output_directory=lambda: str(tmp_path)))
+    monkeypatch.setitem(sys.modules, "aiohttp", NS(web=NS()))
+    monkeypatch.setitem(sys.modules, "soundfile", NS())
+    progress = runpy.run_path(str(root / "nodes.py"))["batch_progress"]
+    key = "a" * 32
+    work = tmp_path / "tmp" / (key + "-job")
+    work.mkdir(parents=True)
+    monkeypatch.setitem(progress.__globals__, "ROOT", tmp_path)
+    monkeypatch.setitem(progress.__globals__, "subprocess", NS(check_output=lambda *a, **kw: "15"))
+    calls = []
+
+    def tempo(path, speed):
+        calls.append(speed)
+        path.write_bytes(b"adjusted")
+
+    monkeypatch.setitem(progress.__globals__, "adjust_tempo", tempo)
+    (work / "publish.json").write_text(json.dumps(dict(speeds={"9": 1.2}, audio={})))
+    (work / "9.wav").write_bytes(b"original")
+    (work / "device.json").write_text(json.dumps("cuda:0"))
+    (work / "progress.json").write_text(json.dumps(dict(completed=1, segment_results=[
+        dict(segment_id="9", success=True), dict(segment_id="8", success=False)])))
+    audio = progress(key)["audio"]
+    assert list(audio) == ["9"] and progress(key)["audio"] == audio
+    assert calls == [1.2]
+    assert (tmp_path / "TubeAiFolwNarration" / audio["9"]["filename"]).read_bytes() == b"adjusted"
+    assert (work / "9.wav").read_bytes() == b"original"
+
+
+def test_qwen_chunk_rounds_keep_original_segments(cuda, tmp_path, monkeypatch):
+    import numpy as np
+
+    sentence = "word " * 100 + "end."
+    rows = [dict(segment_id=str(i), text=text, output_path=str(tmp_path / f"{i}.wav"))
+            for i, text in enumerate([sentence + " " + sentence, "short"], 1)]
+    manifest = tmp_path / "manifest"
+    manifest.write_text(json.dumps(rows))
+    calls = []
+
+    def generate(text, **kwargs):
+        texts = text if isinstance(text, list) else [text]
+        calls.append(texts)
+        return [np.array([len(t)]) for t in texts], 24000
+
+    model = NS(generate_voice_clone=generate, create_voice_clone_prompt=lambda **kwargs: ["voice"])
+    monkeypatch.setitem(sys.modules, "soundfile", NS(write=lambda path, wav, rate: Path(path).write_bytes(wav.tobytes())))
+    args = ["--qwen-root", ".", "--model-dir", ".", "--require-gpu", "--voice", "ref",
+            "--language", "English", "--batch-file", str(manifest), "--result-file", str(tmp_path / "results"),
+            "--progress-file", str(tmp_path / "progress")]
+    assert qwen3_tts_runner.main(args, model=model) == 0
+    assert calls == [[sentence, "short"], [sentence]]
+    assert np.fromfile(tmp_path / "1.wav", dtype=np.int_).tolist() == [len(sentence)] * 2
+    assert json.loads((tmp_path / "progress").read_text())["completed"] == 2
+
+
+@pytest.mark.parametrize("text,width", [("short", 4), ("word " * 200, 2), ("word " * 400, 1),
+                                        ("文" * 300, 2), ("文" * 601, 1)])
+def test_qwen_duration_limits(text, width):
+    assert qwen3_tts_runner.qwen_width([dict(text=text)] * 4) == width
+
+
+def test_memory_sampling_stops_on_error(cuda):
+    from threading import Event
+    sampled = Event()
+    lines = []
+
+    def record(line):
+        lines.append(line)
+        sampled.set()
+
+    with pytest.raises(ValueError):
+        with runner_io.sample_memory(cuda, record, interval=0.01):
+            assert sampled.wait(2)
+            raise ValueError
+    assert lines[0].startswith("sample seconds=")

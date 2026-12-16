@@ -22,6 +22,30 @@ from app.services.narration import cloud_voice, voice_generation_queue
 from app.shared.time import seconds_to_srt_time
 
 
+@pytest.mark.parametrize("state", ["running", "pending", None])
+def test_pause_targets_only_original_prompt(monkeypatch, state):
+    calls = []
+    batch = CloudVoiceBatch(id="a" * 32, task_id="voice", port=8189, kind="tts",
+                            items_json="[{}]", status="remote", prompt_id="original")
+    def respond(request):
+        if request.url.path == "/queue":
+            return httpx.Response(200, json={
+                "queue_running": [[1, "original" if state == "running" else "other"]],
+                "queue_pending": [[2, "original"]] if state == "pending" else []})
+        calls.append(request.url.path)
+        return httpx.Response(200, json={"cancelled": True})
+
+    monkeypatch.setattr(cloud_voice.ssh_tunnel.tunnels, "stop_narration_runner",
+                        lambda port, key: calls.append((port, key)))
+    with httpx.Client(base_url="http://localhost:18191", transport=httpx.MockTransport(respond)) as http:
+        cloud_voice._pause_remote(None, http, batch)
+    expected = ["/api/jobs/original/cancel"] if state else []
+    if state == "running":
+        expected.append((18191, batch.id))
+    assert calls == expected
+    assert batch.status == "remote"
+
+
 @pytest.mark.parametrize("segment_seconds", [100, 150, 300])
 def test_long_cloud_narration_resumes_and_retries_alignment(tmp_path, monkeypatch, segment_seconds):
     store = create_engine(f"sqlite:///{tmp_path / 'run.db'}")

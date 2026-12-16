@@ -1,4 +1,5 @@
 import os
+import re
 import time
 import shutil
 import subprocess
@@ -33,6 +34,41 @@ class TunnelManager:
     def _port_lock(self, local_port: int) -> Lock:
         with self._lock:
             return self._port_locks.setdefault(local_port, Lock())
+
+    def stop_narration_runner(self, port: int, key: str) -> None:
+        if not re.fullmatch(r"[a-f0-9]{32}", key):
+            return
+        with self._lock:
+            active = self._password_tunnels.get(port)
+        if not active:
+            return
+        # Only a dedicated runner with this batch's temporary manifest may be stopped.
+        command = """python3 - """ + key + """ <<'PY'
+import os, pathlib, signal, sys
+matches = []
+for path in pathlib.Path('/proc').glob('[0-9]*/cmdline'):
+    try:
+        args = path.read_bytes().split(bytes(1))
+        if len(args) < 4 or args[1].split(b'/')[-1] not in (
+                b'qwen3_tts_runner.py', b'index_tts_runner.py', b'cosyvoice_runner.py'):
+            continue
+        manifest = args[args.index(b'--batch-file') + 1]
+        if b'/' + sys.argv[1].encode() + b'-' in manifest and manifest.endswith(b'/batch.json'):
+            matches.append((path, args))
+    except (OSError, ValueError, IndexError):
+        continue
+if len(matches) == 1:
+    path, args = matches[0]
+    if path.read_bytes().split(bytes(1)) == args:
+        os.kill(int(path.parent.name), signal.SIGTERM)
+PY"""
+        try:
+            with active[1].transport.open_session(timeout=2) as channel:
+                channel.settimeout(2)
+                channel.exec_command(command)
+                channel.recv(1)
+        except Exception as exc:
+            raise TunnelError("云端配音停止请求未确认") from exc
 
     def container_memory(self, port: int) -> tuple[int, int] | None:
         with self._lock:

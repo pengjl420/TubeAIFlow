@@ -5,11 +5,13 @@ import asyncio
 import json
 import os
 import re
+import select
 import shutil
 import socket
 import subprocess
 import tempfile
 import threading
+import time
 import uuid
 from pathlib import Path
 
@@ -25,6 +27,34 @@ QWEN_MODEL = "Qwen3-TTS-12Hz-1.7B-Base"
 ENV_ROOT = Path(os.environ.get("NARRATION_ENV_ROOT", ROOT / "env"))
 
 
+_publication_lock = threading.Lock()
+
+
+def publish_ready(work, indices):
+    """Serialize tempo adjustment and publication with final alignment preparation."""
+    with _publication_lock:
+        metadata = work / "publish.json"
+        state = json.loads(metadata.read_text(encoding="utf-8"))
+        for idx in indices:
+            key = str(idx)
+            if key not in state["speeds"] or key in state["audio"]:
+                continue
+            wav = work / f"{idx}.wav"
+            if not wav.is_file():
+                continue
+            speed = state["speeds"][key]
+            if speed != 1:
+                # Keep the original intact if publication fails and has to be retried.
+                wav = work / f"{idx}.adjusted.wav"
+                shutil.copyfile(work / f"{idx}.wav", wav)
+                adjust_tempo(wav, speed)
+            state["audio"][key] = NarrationBatch._publish(wav)
+            staged = metadata.with_suffix(".tmp")
+            staged.write_text(json.dumps(state), encoding="utf-8")
+            staged.replace(metadata)
+        return state["audio"]
+
+
 def batch_progress(key):
     if not re.fullmatch(r"[0-9a-f]{32}", key):
         return {}
@@ -35,6 +65,11 @@ def batch_progress(key):
         if "segment_results" in data:
             result["finished_ids"] = [int(item["segment_id"]) for item in data["segment_results"] if item["success"]]
             result["active_ids"] = data.get("active_ids", [])
+            work = path.parent
+            if result["finished_ids"] and (work / "publish.json").exists():
+                device = json.loads((work / "device.json").read_text(encoding="utf-8"))
+                if isinstance(device, str) and device.startswith("cuda:"):
+                    result["audio"] = publish_ready(work, result["finished_ids"])
     except (StopIteration, OSError, ValueError, KeyError, TypeError):
         return {}
     try:
@@ -84,6 +119,11 @@ def compatible_runner(name, marker="BATCH_RUNNER_PROTOCOL"):
     return any(isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name)
                and node.targets[0].id == marker
                and isinstance(node.value, ast.Constant) and node.value.value == 2 for node in tree.body)
+
+
+def check_interrupt():
+    from comfy.model_management import throw_exception_if_processing_interrupted
+    throw_exception_if_processing_interrupted()
 
 
 def resident_enabled():
@@ -176,6 +216,16 @@ class Resident:
         try:
             self.sock.settimeout(timeout)
             self.sock.sendall(json.dumps(list(map(str, args))).encode() + b"\n")
+            deadline = time.monotonic() + timeout
+            while not select.select([self.sock], [], [], 0.5)[0]:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError
+                try:
+                    check_interrupt()
+                except Exception:
+                    self.process.terminate()
+                    self.close()
+                    raise
             result = self.stream.readline(64)
         except OSError:
             result = b""
@@ -260,6 +310,25 @@ async def readiness(_request):
     })
 
 
+def run_interruptible(command, timeout):
+    deadline = time.monotonic() + timeout
+    with subprocess.Popen(command) as process:
+        try:
+            while process.poll() is None:
+                check_interrupt()
+                if time.monotonic() >= deadline:
+                    raise subprocess.TimeoutExpired(command[1], timeout)
+                try:
+                    process.wait(timeout=0.5)
+                except subprocess.TimeoutExpired:
+                    continue
+        finally:
+            if process.poll() is None:
+                process.kill()
+        if process.returncode:
+            raise subprocess.CalledProcessError(process.returncode, command[1])
+
+
 def run_engine(engine, args, *, segments=1):
     executable = ENV_ROOT / engine / "bin" / "python"
     script = ROOT / "runners" / args[0]
@@ -278,7 +347,7 @@ def run_engine(engine, args, *, segments=1):
         elif resident.process:
             resident.close()
         try:
-            subprocess.run([str(executable), str(script), *map(str, args[1:])], check=True, timeout=600 * groups)
+            run_interruptible([str(executable), str(script), *map(str, args[1:])], timeout=600 * groups)
         except subprocess.CalledProcessError as exc:
             raise subprocess.CalledProcessError(exc.returncode, script.name) from None
         except subprocess.TimeoutExpired as exc:
@@ -486,7 +555,16 @@ class NarrationBatch:
                 (work / "second.txt").write_text(second_text, encoding="utf-8")
             device, failures = "", {}
             if engine != "alignment":
-                device, failures = self._synthesize(work, rows, engine, reference_audio, reference_text, speed)
+                speeds = {str(row["index"]): (second_speed if row.get("second") else speed)
+                          if engine == "Qwen3-TTS" else 1 for row in rows}
+                (work / "publish.json").write_text(json.dumps({"speeds": speeds, "audio": {}}), encoding="utf-8")
+                try:
+                    device, failures = self._synthesize(work, rows, engine, reference_audio, reference_text, speed)
+                finally:
+                    report = work / "memory.log"
+                    if report.is_file():
+                        for line in report.read_text(encoding="utf-8").splitlines():
+                            print(f"narration job={job_key} {line}", flush=True)
             align_inputs, results = [], []
             for row in rows:
                 idx = row["index"]
@@ -498,9 +576,9 @@ class NarrationBatch:
                 else:
                     wav = work / f"{idx}.wav"
                     if wav.is_file() and device.startswith("cuda:"):
-                        if engine == "Qwen3-TTS":
-                            adjust_tempo(wav, second_speed if row.get("second") else speed)
-                        result["audio"] = self._publish(wav)
+                        result["audio"] = publish_ready(work, [idx])[str(idx)]
+                        if speeds[str(idx)] != 1:
+                            wav = work / f"{idx}.adjusted.wav"
                     else:
                         result["failure"] = failures.get(str(idx), "inference")
                 if wav.is_file() and row["spoken"]:

@@ -566,8 +566,42 @@ def _sample_progress(http, batch):
             if len(_samples) >= 128:
                 _samples.pop(next(iter(_samples)), None)
             _samples[batch.id] = (time.monotonic(), sample)
+        audio = data.get("audio")
+        if isinstance(audio, dict):
+            rows = json.loads(batch.items_json)
+            ready = {}
+            for i, row in enumerate(rows):
+                remote = str(shared["offset"] + i + 1 if shared else row["index"])
+                if remote in audio:
+                    ready[row["index"]] = {"audio": audio[remote]}
+            return ready
     except (httpx.HTTPError, ValueError, AttributeError, TypeError):
         pass  # Older servers may not support live progress.
+
+
+def _pause_remote(session, http, batch):
+    if _shared(batch):
+        peers = session.exec(select(CloudVoiceBatch).where(
+            CloudVoiceBatch.port == batch.port, CloudVoiceBatch.id != batch.id,
+            CloudVoiceBatch.status.in_(ACTIVE),
+        ))
+        if any(_job_key(peer) == _job_key(batch) and
+               session.get(VoiceGenerationTask, peer.task_id).status != "paused" for peer in peers):
+            return
+    state = comfyui.prompt_queue_state(http, batch.prompt_id)
+    if not state:
+        return
+    try:
+        if state == "pending":
+            comfyui.cancel_prompt(http, batch.prompt_id)
+        else:
+            comfyui.request_running_prompt_cancel(http, batch.prompt_id)
+            # Older nodes block inside subprocess.run even after ComfyUI accepts cancellation.
+            if comfyui.prompt_queue_state(http, batch.prompt_id) == "running":
+                ssh_tunnel.tunnels.stop_narration_runner(http.base_url.port, _job_key(batch))
+    except (httpx.HTTPError, ValueError, ssh_tunnel.TunnelError):
+        logger.warning("Cloud pause not confirmed for batch %s", batch.id)
+    # Only history/queue reconciliation can release the port or archive partial results.
 
 
 def _receive(http, batch):
@@ -576,7 +610,7 @@ def _receive(http, batch):
         if comfyui.prompt_queue_state(http, batch.prompt_id):
             batch.missing_since = 0
             if batch.kind == "tts":
-                _sample_progress(http, batch)
+                return _sample_progress(http, batch)
         elif not batch.missing_since:
             batch.missing_since = time.time()
         elif time.time() - batch.missing_since > 60:
@@ -599,6 +633,16 @@ def _receive(http, batch):
     batch.status = "downloading"
 
 
+def _poll_remote(session, http, task, batch, owner):
+    partial = _receive(http, batch)
+    if partial and task.status == "running":
+        try:
+            _archive(session, http, task, batch, owner, partial=partial)
+        except (httpx.HTTPError, comfyui.ComfyError, OSError, ValueError):
+            # Early download is optional. Reconcile again against final outputs.
+            session.rollback()
+
+
 def _safe_alignment(items):
     if not isinstance(items, list) or not items or not all(
         isinstance(row, dict) and isinstance(row.get("text"), str)
@@ -613,19 +657,23 @@ class _ClaimLost(Exception):
     pass
 
 
-def _archive(session, http, task, batch, owner):
-    items = {row["index"]: row for row in json.loads(batch.results_json)}
+def _archive(session, http, task, batch, owner, *, partial=None):
+    items = partial if partial is not None else {row["index"]: row for row in json.loads(batch.results_json)}
     missing = []
     invalid = {}
     for input_row in json.loads(batch.items_json):
         if not owner.renew(session, batch):
             raise _ClaimLost
         index = input_row["index"]
+        if partial is not None and index not in items:
+            continue
         row = items[index]
         segment = session.get(VideoTranscriptSegment, (task.plan_id, index))
         if not segment or segment.text != input_row["text"]:
             raise ValueError("批次分段与任务快照不一致")
-        entry = _entry(task, segment)
+        entry = _entry(task, segment) if partial is None else _entry(task, segment, verify=False)
+        if partial is not None and entry is not None:
+            continue
         audio = row.get("audio")
         alignment = _safe_alignment(row.get("alignment"))
         if batch.kind == "tts" and entry is None and audio:
@@ -667,6 +715,8 @@ def _archive(session, http, task, batch, owner):
         write_json(_checkpoint(task, index), entry)
         segment.audio_path, segment.audio_duration = str(_wav_path(task, index)), entry["duration"]
         session.commit()
+    if partial is not None:
+        return
     if missing:
         reasons = {"timeout": "推理超时", "oom": "显存不足", "process": "推理进程异常",
                    "inference": "分段推理失败"}
@@ -829,7 +879,13 @@ def process_next(session: Session) -> bool:
                         batch.missing_since = batch.missing_since or time.time()
                         batch.error = "尚未核对到云端批次，暂缓重发"
                 elif phase == "remote":
-                    _receive(http, batch)
+                    session.refresh(task)
+                    if task.status == "paused" and batch.kind == "tts":
+                        _pause_remote(session, http, batch)
+                    try:
+                        _poll_remote(session, http, task, batch, owner)
+                    except _ClaimLost:
+                        return True
                 else:
                     try:
                         _archive(session, http, task, batch, owner)

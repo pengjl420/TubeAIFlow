@@ -83,13 +83,13 @@ def test_wav_limit_can_shift_a_boundary_before_merging(tmp_path, monkeypatch, re
     assert all(600 <= transcript_segments.character_count(item) <= 1100 for item in attempts[1])
 
 
-@pytest.mark.parametrize("count", [349, 350, 500, 501, 1101])
+@pytest.mark.parametrize("count", [249, 250, 400, 401, 1101])
 def test_english_word_limits(count):
     text = " ".join(["example"] * count)
     parts, _ = transcript_segments.plan_transcript(text)
     assert " ".join(parts) == text
-    assert max(len(p.split()) for p in parts) <= 500
-    assert len(parts) == (count + 499) // 500
+    assert max(len(p.split()) for p in parts) <= 400
+    assert len(parts) == (count + 399) // 400
 
 
 def test_english_paragraph_lookahead_and_manual_mode():

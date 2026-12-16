@@ -10,7 +10,10 @@ def word_count(text: str) -> int:
     return sum(1 for _ in _WORD.finditer(text))
 
 
-def split_english(text: str, maximum: int = 500) -> list[str]:
+def split_english(text: str, maximum: int | None = None) -> list[str]:
+    minimum = 250 if maximum is None else maximum * 0.7
+    if maximum is None:
+        maximum = 400
     paragraphs = _PARAGRAPH.split(text.strip().replace("\r\n", "\n").replace("\r", "\n"))
     content = "\n\n".join(" ".join(p.split()) for p in paragraphs)
     words = list(_WORD.finditer(content))
@@ -39,7 +42,6 @@ def split_english(text: str, maximum: int = 500) -> list[str]:
     ranks.append(0)
 
     target = maximum * 0.85
-    minimum = maximum * 0.7
     scores = [(0, 0, 0, 0, 0.0)]
     previous = [0]
     for end in range(1, len(offsets)):

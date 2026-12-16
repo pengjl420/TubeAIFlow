@@ -1,8 +1,11 @@
 import hashlib
 import json
 import os
+import re
+import traceback
 import sys
 import time
+import threading
 import uuid
 from contextlib import contextmanager
 from pathlib import Path
@@ -65,12 +68,83 @@ def write_json(path: Path, data, *, replace_attempts: int = 12) -> None:
 BATCH_RUNNER_PROTOCOL = 2
 
 
-def inference_batches(rows, infer, *, stage, gpu, length, budget=None, default=4, maximum=16, enabled=True):
-    """Yield (row, output, error) without holding exception tracebacks across retries."""
-    import gc
-    import torch
+def _memory_snapshot(cuda):
+    try:
+        free, total = cuda.mem_get_info()
+        return (f"free_mib={free >> 20} total_mib={total >> 20} "
+                f"allocated_mib={cuda.memory_allocated() >> 20} "
+                f"reserved_mib={cuda.memory_reserved() >> 20}")
+    except (AttributeError, RuntimeError, TypeError):
+        return "memory=unavailable"
 
-    setting = os.getenv(f"NARRATION_{stage}_BATCH", "auto") if enabled and gpu else "1"
+
+@contextmanager
+def sample_memory(cuda, diagnostic, interval=15):
+    if diagnostic is None:
+        yield
+        return
+    stop = threading.Event()
+    start = time.monotonic()
+    device = cuda.current_device() if hasattr(cuda, "current_device") else None
+
+    def sample():
+        try:
+            if device is not None:
+                cuda.set_device(device)
+            while not stop.wait(interval):
+                diagnostic(f"sample seconds={time.monotonic()-start:.1f} {_memory_snapshot(cuda)}")
+        except (AttributeError, RuntimeError, OSError):
+            return
+
+    worker = threading.Thread(target=sample, daemon=True)
+    worker.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        worker.join()
+
+
+def _fit_budget(pending, size, budget, length):
+    if budget and size > 1:
+        cost = 0
+        for index, row in enumerate(pending[:size]):
+            cost += length(row)
+            if index and cost > budget:
+                size = index
+                break
+    return size
+
+
+def _prepare_cuda(torch, stage, size):
+    import gc
+
+    free, total = torch.cuda.mem_get_info()
+    reserve = min(4 * 1024**3, total // 5)
+    if stage == "TTS" and free < reserve and size > 1:
+        # A previous long group can leave most of the card in the CUDA cache.
+        gc.collect()
+        torch.cuda.empty_cache()
+        free, _ = torch.cuda.mem_get_info()
+    if free < reserve:
+        size = 1
+    baseline = torch.cuda.memory_allocated()
+    torch.cuda.reset_peak_memory_stats()
+    return size, free, reserve, baseline
+
+
+def _log_exception(diagnostic, cuda, exc, error, error_type):
+    if diagnostic:
+        # Never log arbitrary exception text, transcript lines or absolute paths.
+        request = re.search(r"Tried to allocate ([\d.]+ [KMGT]?i?B)", error, re.I)
+        frames = traceback.extract_tb(exc.__traceback__)[-6:]
+        trace = ">".join(f"{Path(f.filename).name}:{f.lineno}:{f.name}" for f in frames)
+        diagnostic(f"exception type={error_type} requested={request[1] if request else 'unknown'} "
+                   f"{_memory_snapshot(cuda)} frames={trace}")
+
+
+def _batch_setting(stage, enabled, default, maximum):
+    setting = os.getenv(f"NARRATION_{stage}_BATCH", "auto") if enabled else "1"
     setting = setting.strip().lower()
     adaptive = setting == "auto"
     try:
@@ -80,6 +154,17 @@ def inference_batches(rows, infer, *, stage, gpu, length, budget=None, default=4
     except ValueError:
         print(f"Invalid NARRATION_{stage}_BATCH, using 1", file=sys.stderr)
         limit = 1
+    return adaptive, limit
+
+
+def inference_batches(rows, infer, *, stage, gpu, length, budget=None, default=4, maximum=16, enabled=True, diagnostic=None, width_limit=None):
+    """Yield (row, output, error) without holding exception tracebacks across retries."""
+    import gc
+    import torch
+
+    if not gpu:
+        diagnostic = None
+    adaptive, limit = _batch_setting(stage, enabled and gpu, default, maximum)
     # Split only the failing group for non-memory errors.
     monitor = gpu and enabled and limit > 1
 
@@ -97,32 +182,20 @@ def inference_batches(rows, infer, *, stage, gpu, length, budget=None, default=4
     while pending:
         size = min(limit, retries.pop() if retries else len(pending))
         requested = size
-        if budget and size > 1:
-            cost = 0
-            for index, row in enumerate(pending[:size]):
-                cost += length(row)
-                if index and cost > budget:
-                    size = index
-                    break
+        size = _fit_budget(pending, size, budget, length)
+        if width_limit and size > 1:
+            size = width_limit(pending[:size])
         if monitor:
             try:
-                free, total = torch.cuda.mem_get_info()
-                reserve = min(4 * 1024**3, total // 5)
-                if stage == "TTS" and free < reserve and size > 1:
-                    # A previous long group can leave most of the card in the CUDA cache.
-                    gc.collect()
-                    torch.cuda.empty_cache()
-                    free, _ = torch.cuda.mem_get_info()
-                if free < reserve:
-                    size = 1
-                baseline = torch.cuda.memory_allocated()
-                torch.cuda.reset_peak_memory_stats()
+                size, free, reserve, baseline = _prepare_cuda(torch, stage, size)
             except Exception:
                 disable_monitor()
                 size = 1
         if size < requested and retries:
             retries.append(requested - size)
         group = pending[:size]
+        if diagnostic:
+            diagnostic(f"before size={size} chars={sum(map(length, group))} {_memory_snapshot(torch.cuda)}")
         start = time.monotonic()
         error = None
         status = "ok"
@@ -137,6 +210,7 @@ def inference_batches(rows, infer, *, stage, gpu, length, budget=None, default=4
             error_type = type(exc).__name__
             oom = isinstance(exc, torch.cuda.OutOfMemoryError) or "out of memory" in error.lower()
             status = "oom" if oom else "error"
+            _log_exception(diagnostic, torch.cuda, exc, error, error_type)
         if enabled:
             peak = 0
             if monitor:
@@ -152,6 +226,9 @@ def inference_batches(rows, infer, *, stage, gpu, length, budget=None, default=4
             print(f"narration stage={stage} size={size} seconds={time.monotonic()-start:.3f} "
                   f"peak_allocated_mib={peak} status={status}",
                   flush=True)
+        if diagnostic:
+            diagnostic(f"after size={size} status={status} peak_mib={peak if enabled else 0} "
+                       f"seconds={time.monotonic()-start:.3f} {_memory_snapshot(torch.cuda)}")
         if error is not None:
             if gpu and oom:
                 gc.collect()
@@ -159,6 +236,9 @@ def inference_batches(rows, infer, *, stage, gpu, length, budget=None, default=4
             if oom:
                 adaptive = False
                 limit = min(limit, max(1, size // 2))
+                # A costly Qwen OOM should not spend minutes probing another unsafe width.
+                if diagnostic and stage == "TTS" and time.monotonic() - start >= 60:
+                    limit = 1
                 retries.clear()
             if size > 1:
                 if not oom:

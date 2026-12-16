@@ -80,7 +80,7 @@ class Qwen3ForcedAligner:
         return [NS(items=[NS(text=text, start_time=0, end_time=1)])]
 """)
     values = runpy.run_path(str(ROOT / "nodes.py"))
-    values["run_engine"].__globals__.update(ROOT=tmp_path, ENV_ROOT=tmp_path)
+    values["run_engine"].__globals__.update(ROOT=tmp_path, ENV_ROOT=tmp_path, check_interrupt=lambda: None)
     try:
         yield NS(**values)
     finally:

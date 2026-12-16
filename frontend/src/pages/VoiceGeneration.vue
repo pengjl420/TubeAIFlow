@@ -1057,7 +1057,7 @@ onBeforeUnmount(() => {
                 <label for="voice-transcript">逐字稿</label>
               </div>
               <label v-if="!/[\p{Script=Han}]/u.test(text) && /[A-Za-z]/.test(text)">英文分段
-                <select v-model="englishMode"><option value="auto">自动分段（350～500 词）</option><option value="lines">按行手动分段</option></select>
+                <select v-model="englishMode"><option value="auto">自动分段（250～400 词）</option><option value="lines">按行手动分段</option></select>
               </label>
               <textarea id="voice-transcript" v-model="text" required aria-describedby="transcript-hint transcript-count"
                 :aria-invalid="!!previewError" placeholder="粘贴逐字稿，可按自然段换行。" />
@@ -1073,7 +1073,7 @@ onBeforeUnmount(() => {
             <ol>
               <li v-for="(segment, index) in currentPreview.segments" :key="index">
                 <span aria-hidden="true">{{ index + 1 }}</span>
-                <div><small>{{ segment.word_count == null ? segment.character_count + " 字符" : segment.word_count + " 词" }}{{ segment.word_count != null && segment.word_count < 350 ? " · 不足 350 词" : "" }}</small><div class="segment-transcript">{{ segment.text }}</div></div>
+                <div><small>{{ segment.word_count == null ? segment.character_count + " 字符" : segment.word_count + " 词" }}{{ segment.word_count != null && segment.word_count < 250 ? " · 不足 250 词" : "" }}</small><div class="segment-transcript">{{ segment.text }}</div></div>
               </li>
             </ol>
           </details>

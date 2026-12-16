@@ -2,19 +2,51 @@
 
 import argparse
 import json
+import re
 import sys
 import time
 from pathlib import Path
 
 try:
-    from .runner_io import atomic_wav, inference_batches, report_device, sha256_file, write_json
+    from .runner_io import atomic_wav, inference_batches, report_device, sample_memory, sha256_file, write_json
 except ImportError:
-    from runner_io import atomic_wav, inference_batches, report_device, sha256_file, write_json
+    from runner_io import atomic_wav, inference_batches, report_device, sample_memory, sha256_file, write_json
 
 
 BATCH_RUNNER_PROTOCOL = 2
 MIXED_QWEN_PROTOCOL = 2
 RESIDENT_RUNNER_PROTOCOL = 2
+
+
+def estimated_seconds(text):
+    # Scheduling estimate only, using 150 words/minute or 4 CJK characters/s.
+    cjk = len(re.findall(r"[一-鿿぀-ヿ가-힣]", text))
+    return cjk / 4 + max((len(text) - cjk) / 15, len(re.findall(r"[a-zA-Z0-9]+", text)) / 2.5)
+
+
+def qwen_width(rows):
+    # Batched decoding pads shorter rows until the longest finishes.
+    longest = 0
+    for count, row in enumerate(rows, 1):
+        longest = max(longest, estimated_seconds(row["text"]))
+        if count > 1 and (count * longest > 300 or (count > 2 and longest > 60)):
+            return count - 1
+    return len(rows)
+
+
+def english_chunks(text, limit=800):
+    """Keep the original segment identity while bounding each decoder sequence."""
+    chunks = []
+    while len(text) > limit:
+        cuts = list(re.finditer(r"\s+", text[:limit + 1]))
+        if not cuts:
+            break
+        sentences = [m for m in cuts if m.start() >= limit // 2
+                     and text[m.start() - 1] in ".!?"]
+        cut = (sentences or cuts)[-1]
+        chunks.append(text[:cut.start()])
+        text = text[cut.end():].lstrip()
+    return chunks + [text]
 
 
 def progress_payload(
@@ -116,6 +148,13 @@ def main(argv=None, *, model=None) -> int:
     write_json(result_file, results)
     write_json(progress_file, progress_payload(total, segment_ids, results, None, None, "running"))
 
+    def diagnostic(line):
+        try:
+            with (progress_file.parent / "memory.log").open("a", encoding="utf-8") as stream:
+                print(line, file=stream)
+        except OSError:
+            pass
+
     def generate(group):
         task = group[0]
         size = len(group)
@@ -125,25 +164,43 @@ def main(argv=None, *, model=None) -> int:
         write_json(progress_file, payload)
         if args.require_gpu:
             print(f"narration stage=TTS_START size={size} budget={budget}", flush=True)
-        wavs, rate = model.generate_voice_clone(
-            text=[row["text"] for row in group] if size > 1 else task["text"],
-            language=[args.language] * size if size > 1 else args.language,
-            voice_clone_prompt=[prompts[bool(row.get("second"))][0] for row in group],
-            max_new_tokens=args.max_new_tokens,
-        )
-        return [(wav, rate) for wav in wavs]
+        chunks = [english_chunks(row["text"].strip()) if args.require_gpu and args.language == "English"
+                  else [row["text"]] for row in group]
+        parts = [[] for _ in group]
+        rate = None
+        for step in range(max(map(len, chunks))):
+            active = [i for i, texts in enumerate(chunks) if step < len(texts)]
+            texts = [chunks[i][step] for i in active]
+            if step:
+                payload["batch_size"] = len(active)
+                payload["active_ids"] = [int(group[i]["segment_id"]) for i in active
+                                         if str(group[i]["segment_id"]).isdigit()]
+                write_json(progress_file, payload)
+            trace = diagnostic if args.require_gpu and args.device.startswith("cuda") else None
+            if trace:
+                trace(f"round={step+1} size={len(texts)} chars={sum(map(len, texts))} "
+                      f"estimated_seconds={max(map(estimated_seconds, texts)):.1f}")
+            with sample_memory(torch.cuda if trace else None, trace):
+                wavs, hz = model.generate_voice_clone(
+                    text=texts if len(active) > 1 else texts[0],
+                    language=[args.language] * len(active) if len(active) > 1 else args.language,
+                    voice_clone_prompt=[prompts[bool(group[i].get("second"))][0] for i in active],
+                    max_new_tokens=args.max_new_tokens,
+                )
+            if len(wavs) != len(active) or (rate is not None and rate != hz):
+                raise ValueError("Inconsistent Qwen chunk output")
+            rate = hz
+            for i, wav in zip(active, wavs):
+                parts[i].append(wav)
+        if step:
+            import numpy as np
+            return [(np.concatenate(audio), rate) for audio in parts]
+        return [(audio[0], rate) for audio in parts]
 
     budget = 4400
-    if args.require_gpu and args.device.startswith("cuda"):
-        # Check headroom after loading the model and the voice prompt.
-        try:
-            free, total_bytes = torch.cuda.mem_get_info()
-            if total_bytes >= 30 << 30 and free >= 10 << 30:
-                budget = 12000
-        except (RuntimeError, AttributeError):
-            pass
     batches = inference_batches(tasks, generate, stage="TTS", gpu=args.device.startswith("cuda"),
-                                length=lambda row: len(row["text"]), budget=budget, maximum=4, enabled=args.require_gpu)
+                                length=lambda row: len(row["text"]), budget=budget, maximum=4, enabled=args.require_gpu,
+                                diagnostic=diagnostic if args.require_gpu else None, width_limit=qwen_width)
     for index, (task, output, error) in enumerate(batches, start=1):
         output_path = Path(task["output_path"]).resolve()
         try:

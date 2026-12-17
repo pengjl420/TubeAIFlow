@@ -1,8 +1,15 @@
 """Monitor the persisted GPU generation and request fenced idle cleanup."""
 
+import logging
 from time import monotonic, time
 
 from app.integrations import comfyui, ssh_tunnel
+
+logger = logging.getLogger(__name__)
+
+MEMORY_PRESSURE_RATIO = 0.9
+MEMORY_RECOVERY_RATIO = 0.8
+MEMORY_RECOVERY_PERCENT = int(round(MEMORY_RECOVERY_RATIO * 100))
 
 last_request = {}
 
@@ -62,7 +69,17 @@ class MemoryManager:
             self.generation = gate.generation
             self.idle_since = now
         memory = container_memory(gate.port)
-        if gate.claim or gate.error or now - self.idle_since >= 300 or (memory and memory[1] > 0 and memory[0] >= memory[1] * 0.8):
+        high_memory = bool(memory and memory[1] > 0 and memory[0] >= memory[1] * MEMORY_PRESSURE_RATIO)
+        if gate.claim or gate.error or now - self.idle_since >= 300 or high_memory:
+            if high_memory:
+                logger.warning(
+                    "Cloud GPU container memory pressure (idle monitor): port=%s used=%.1fMiB limit=%.1fMiB ratio=%.1f%% threshold=%.0f%%",
+                    gate.port,
+                    memory[0] / (1024 * 1024),
+                    memory[1] / (1024 * 1024),
+                    memory[0] * 100 / memory[1],
+                    MEMORY_PRESSURE_RATIO * 100,
+                )
             role = "narration" if gate.phase == "narration" else "visual"
             cloud_gpu.prepare_dispatch(session, gate.port, role, phase=gate.phase, forward=gate.forward,
                                        cleanup_generation=self.generation)

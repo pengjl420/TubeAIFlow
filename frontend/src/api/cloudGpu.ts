@@ -35,6 +35,16 @@ export interface GpuSchedule {
   items: ScheduleItem[]
 }
 
+export async function getGpuBindings() {
+  return unwrap<Array<{ visual_port: number, narration_remote_port: number }>>(
+    await apiClient.get('/cloud-gpu-instances'),
+  )
+}
+
+export async function ensureNarration(port: number) {
+  return unwrap<{ message: string }>(await apiClient.post(`/cloud-gpu-instances/${port}/ensure-narration`))
+}
+
 export async function getGpuSchedule() {
   return unwrap<GpuSchedule>(await apiClient.get('/cloud-gpu-instances/schedule'))
 }

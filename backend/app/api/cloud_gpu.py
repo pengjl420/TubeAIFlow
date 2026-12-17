@@ -137,6 +137,37 @@ def check_instance(visual_port: int, session: Session = Depends(get_session)):
         raise HTTPException(502, "无法检测图视频或配音服务，请检查远端服务、端口及托管配音节点。") from exc
 
 
+@router.post("/{visual_port}/ensure-narration")
+def ensure_service(visual_port: int, session: Session = Depends(get_session)):
+    from uuid import uuid4
+
+    cloud_gpu.lock_database(session)
+    row = session.get(CloudGPUInstance, visual_port, populate_existing=True)
+    if row is None:
+        raise HTTPException(404, "调度配置不存在。")
+    if row.power_state or row.lease_until > time.time() or cloud_gpu.occupied(session):
+        raise HTTPException(409, "实例启停、切换或任务执行中，请稍后重试。")
+    claim = uuid4().hex
+    row.transition, row.lease_until = claim, time.time() + 180
+    session.commit()
+    try:
+        with cloud_gpu.services(session, row) as http:
+            cloud_gpu.ensure_narration(http, row, manual=True)
+        message = "配音服务已就绪，GPU 身份已确认。"
+    except cloud_gpu.InstanceBusy as exc:
+        message = str(exc)
+    except (httpx.HTTPError, comfyui.ComfyError, ssh_tunnel.TunnelError, ValueError, OSError) as exc:
+        raise HTTPException(422, "检测失败，请检查 SSH、图视频服务和 GPU 绑定。") from exc
+    finally:
+        session.rollback()
+        cloud_gpu.lock_database(session)
+        current = session.get(CloudGPUInstance, visual_port, populate_existing=True)
+        if current and current.transition == claim:
+            current.transition, current.lease_until = "", 0
+        session.commit()
+    return {"success": True, "data": {"message": message}}
+
+
 @router.post("/{visual_port}/resume")
 def resume_instance(visual_port: int, session: Session = Depends(get_session)):
     from app.services.compute_service import get_instance
@@ -152,7 +183,14 @@ def resume_instance(visual_port: int, session: Session = Depends(get_session)):
     connection = session.get(ComputeConnection, row.compute_connection_id)
     if get_instance(connection, row.instance_id).state != "Running":
         raise HTTPException(409, "云平台尚未确认实例运行。")
-    check_instance(visual_port, session)
+    try:
+        with cloud_gpu.services(session, row) as http:
+            cloud_gpu.ensure_narration(http, row)
+            cloud_gpu.capabilities(http, row.gpu_uuid)
+    except cloud_gpu.InstanceBusy as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except (httpx.HTTPError, comfyui.ComfyError, ssh_tunnel.TunnelError, ValueError, OSError) as exc:
+        raise HTTPException(422, "请检查图视频和配音服务的托管配置。") from exc
     cloud_gpu.lock_database(session)
     row = session.get(CloudGPUInstance, visual_port, populate_existing=True)
     if row is None or row.power_requested_at != requested:

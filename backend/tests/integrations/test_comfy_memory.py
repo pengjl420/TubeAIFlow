@@ -91,18 +91,45 @@ def test_pressure_and_snapshot(remote, monkeypatch):
     session, client, _, calls = remote
     stats = memory.snapshot(client, 1)
     assert stats["used"] == 60 and not stats["container"] and "secret" not in stats
-    reading = (80, 100)
+    reading = (89, 100)
     monkeypatch.setattr(memory, "container_memory", lambda port: reading)
+    assert cloud_gpu.prepare_dispatch(session, 1, "visual")
+    assert not calls
+    reading = (90, 100)
     stats = memory.snapshot(client, 1)
-    assert stats["container"] and stats["used"] == 80
+    assert stats["container"] and stats["used"] == 90
     memory.MemoryManager().tick(session)
     assert len(calls) == 1
-    for reading in (None, (70, 100), (69, 100)):
+    for reading in (None, (80, 100), (79, 100)):
         gate = session.get(GPUDispatch, 1)
         assert gate.pressure and gate.error
         gate.retry_at = 0
         session.commit()
-        assert cloud_gpu.prepare_dispatch(session, 1, "visual") == (reading == (69, 100))
+        assert cloud_gpu.prepare_dispatch(session, 1, "visual") == (reading == (79, 100))
+
+
+def test_parse_cgroup_memory_excludes_reclaimable_file_cache():
+    from app.integrations.ssh_tunnel import _parse_cgroup_memory
+
+    raw = b"\n".join([
+        b"80000",
+        b"100000",
+        b"anon 35000",
+        b"file 43000",
+        b"active_file 30000",
+        b"inactive_file 10000",
+        b"shmem 3000",
+        b"slab_reclaimable 1500",
+        b"slab_unreclaimable 500",
+    ])
+    # 80000 - (30000 + 10000 + 1500) = 38500 (retains anon, shmem, unreclaimable slab)
+    assert _parse_cgroup_memory(raw) == (38500, 100000)
+    # Falls back to raw memory.current when memory.stat is unavailable
+    assert _parse_cgroup_memory(b"80000\n100000\n") == (80000, 100000)
+    # Unlimited cgroup ("max") returns None
+    assert _parse_cgroup_memory(b"80000\nmax\n") is None
+    # Clamps at 0 if non-atomic stat read exceeds current
+    assert _parse_cgroup_memory(b"1000\n10000\ninactive_file 2000\n") == (0, 10000)
 
 
 def test_idle_recovers_expired_claim_only(remote):

@@ -324,7 +324,7 @@ nohup bash launch.sh --managed-gpu > logs/narration.log 2>&1 < /dev/null &
 echo $! > logs/narration.pid
 ```
 
-`nohup` 可以跨 SSH 断开保留进程。实例重启后，按本节重新启动并检测两项服务。平台提供进程托管时，可使用相同的工作目录、环境变量和启动命令建立服务配置。单卡共享实例使用 `--managed-gpu`。直接运行 `bash launch.sh` 会进入 CPU 模式。
+`nohup` 可以跨 SSH 断开保留进程。实例重启后先确认图视频服务运行。已绑定的标准配音服务可由本地调度自动恢复。平台提供进程托管时，可使用相同的工作目录、环境变量和启动命令建立服务配置。单卡共享实例使用 `--managed-gpu`。直接运行 `bash launch.sh` 会进入 CPU 模式。
 
 ## 6. 检查 API 并绑定 TubeAiFolw
 
@@ -391,3 +391,22 @@ PY
 | 工作流报模型缺失 | 核对 API JSON 指定的完整文件名和类别。LTX 权重保留 `ltx2.3/` 相对路径。检查挂载或符号链接的目标文件 |
 
 现有服务参数与短稿使用说明见 [云端配音的独立 ComfyUI 环境](comfyui-narration-isolation.md)。平台凭证和启停配置见 [优云智算控制面](compshare-control-plane.md)。
+
+## 配音自动恢复与迁移
+
+本地引擎在已绑定单卡实例准备提交新任务时检查配音服务。即使连续生成同类型视频，配音接口失联也会撤销旧许可，重新检查两个队列、GPU UUID 和显存。没有待调度任务时不会定时启动配音服务。不会自动开机、重启图视频进程、清空队列或重新发送结果未知的任务。
+
+迁移时按本文部署标准目录 `/root/tubeaifolw-narration`、`env/blackwell` 和 `launch.sh`。确认 SSH 用户可以执行 Bash、flock、nvidia-smi 和 nohup，并可写入 logs。更新 SSH 连接、单卡 GPU UUID 和端口绑定。自定义部署路径需先适配启动环境。远端配音端口默认 8191，使用已保存的绑定值。先确认图视频服务可用，再在“单卡调度”点击“检测并按需启动配音”。
+
+自动启动只处理配音接口连接异常。认证失败、GPU 不匹配、图视频队列非空或状态未知时，请先解决对应问题。启动命令通过文件锁串行执行，已有进程或端口被占用时不会强制重启。两次启动至少间隔 30 秒，自动启动在滚动 15 分钟内最多尝试 3 次。手动检测可跳过 15 分钟限制，仍遵守 30 秒间隔。启动后待调度任务会自动复查，空闲时可再次手动检测。持续无响应时查看云端 `logs/narration.log`。处于启停保护的实例须先由平台确认运行，再执行恢复调度，若提示正在启动则待就绪后再恢复。
+
+### 可选的云平台开机钩子
+
+仅在云平台支持一次性开机命令且允许后台进程持续运行时使用。此方式与本地自动恢复共用启动锁和重试记录。在 Windows 仓库根目录运行以下命令，按提示填写新实例真实的单卡 UUID，输出文件须尚不存在。
+
+```powershell
+$gpu = Read-Host 'GPU UUID'
+backend\.venv\Scripts\python.exe backend\app\integrations\narration_start.py $gpu .\start-narration.sh --port 8191
+```
+
+将输出文件上传到云端标准配音目录，在平台的开机命令中配置 `bash /root/tubeaifolw-narration/start-narration.sh`。仅用于开机时队列为空的实例，脚本本身不查询图视频队列。更换显卡或端口后重新生成。该脚本输出启动状态，服务就绪仍以接口检测为准。

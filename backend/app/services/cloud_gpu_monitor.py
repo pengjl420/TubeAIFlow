@@ -325,7 +325,9 @@ def snapshot(session: Session):
     elif gate and gate.error:
         reason = gate.error
     elif gate and gate.pressure:
-        reason = "内存保护中，等待确认容器内存低于 70%"
+        from app.services.comfy_memory import MEMORY_RECOVERY_PERCENT
+
+        reason = f"内存保护中，等待确认容器内存低于 {MEMORY_RECOVERY_PERCENT}%"
     elif bound and bound.power_state:
         reason = "实例启停保护中，已暂停提交"
     elif bound and bound.transition:

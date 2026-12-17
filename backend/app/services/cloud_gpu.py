@@ -1,5 +1,6 @@
 """Persist admission and service handoffs for one physical GPU per instance."""
 
+import logging
 import time
 from contextlib import ExitStack, contextmanager
 from datetime import UTC, datetime
@@ -21,6 +22,8 @@ VISUAL_REMOTE = ("submitting", "remote", "waiting_remote", "submission_unknown")
 NARRATION_REMOTE = ("submitting", "remote", "submission_unknown")
 RETRY_SECONDS = 5
 IDLE_VRAM_MIB = 2048
+
+logger = logging.getLogger(__name__)
 
 
 class InstanceBusy(Exception):
@@ -238,11 +241,27 @@ def release_resident(client):
         raise InstanceBusy("常驻配音进程尚未确认退出，等待重试。")
 
 
+def ensure_narration(http, instance, *, recover=True, manual=False):
+    _cuda_device(comfyui.health(http["visual"]))
+    try:
+        _cuda_device(comfyui.health(http["narration"]))
+    except httpx.TransportError:
+        if not recover:
+            raise
+        require_empty_queue(http["visual"])
+        try:
+            message = ssh_tunnel.tunnels.start_narration(
+                instance.narration_local_port, instance.gpu_uuid, instance.narration_remote_port, manual=manual,
+            )
+        except ssh_tunnel.TunnelError as exc:
+            raise InstanceBusy(str(exc)) from exc
+        raise InstanceBusy(message) from None
+    _gpu_memory(http["narration"], instance.gpu_uuid)
+
+
 def _handoff(session: Session, instance: CloudGPUInstance) -> None:
     with services(session, instance) as http:
-        _cuda_device(comfyui.health(http["visual"]))
-        _cuda_device(comfyui.health(http["narration"]))
-        _gpu_memory(http["narration"], instance.gpu_uuid)
+        ensure_narration(http, instance, recover=session.info.get("recover_narration_port") == instance.visual_port)
         for client in http.values():
             _require_empty_queue(client)
         for client in http.values():
@@ -290,9 +309,22 @@ def _release_previous(session, previous):
     raise InstanceBusy("旧实例尚未确认关机，请检查平台状态，若已运行请恢复调度。")
 
 
+def _check_narration_peer(session, row):
+    from app.services.narration import cloud_tts
+
+    with cloud_tts.open_connection(session, row.visual_port, row.narration_local_port) as peer:
+        _cuda_device(comfyui.health(peer))
+        _gpu_memory(peer, row.gpu_uuid)
+
+
 def prepare_dispatch(session: Session, port: int, role: str, batch_id: str | None = None,
                      *, phase=None, forward=0, cleanup_generation=None) -> bool:
-    from app.services.comfy_memory import container_memory
+    from app.services.comfy_memory import (
+        MEMORY_PRESSURE_RATIO,
+        MEMORY_RECOVERY_PERCENT,
+        MEMORY_RECOVERY_RATIO,
+        container_memory,
+    )
 
     session.info.pop("gpu_generation", None)
     session.info["gpu_deadline"] = time.monotonic() + 180
@@ -312,16 +344,39 @@ def prepare_dispatch(session: Session, port: int, role: str, batch_id: str | Non
         return False
     old = (gate.port, gate.phase, gate.forward)
     target = (port, phase, forward)
-    pressure = bool(memory and memory[1] > 0 and memory[0] >= memory[1] * 0.8)
+    pressure = bool(memory and memory[1] > 0 and memory[0] >= memory[1] * MEMORY_PRESSURE_RATIO)
     if cleanup_generation is not None and (old != target or gate.generation != cleanup_generation):
         session.rollback()
         return False
     if (cleanup_generation is None and old == target and not gate.claim and not gate.error and not pressure
             and not gate.pressure
             and (not row or (row.owner == role and not row.transition))):
-        session.info["gpu_generation"] = gate.generation
+        generation = gate.generation
         session.rollback()
+        if row:
+            try:
+                _check_narration_peer(session, row)
+            except (httpx.HTTPError, comfyui.ComfyError, ssh_tunnel.TunnelError, ValueError, OSError):
+                lock_database(session)
+                gate = session.get(GPUDispatch, 1, populate_existing=True)
+                if gate and gate.generation == generation and not gate.claim:
+                    gate.error = "云配音服务未就绪，正在重新检查。"
+                    session.commit()
+                else:
+                    session.rollback()
+                return False
+        session.info["gpu_generation"] = generation
         return True
+    if pressure and memory:
+        logger.warning(
+            "Cloud GPU container memory pressure before dispatch: port=%s phase=%s used=%.1fMiB limit=%.1fMiB ratio=%.1f%% threshold=%.0f%%",
+            port,
+            phase,
+            memory[0] / (1024 * 1024),
+            memory[1] / (1024 * 1024),
+            memory[0] * 100 / memory[1],
+            MEMORY_PRESSURE_RATIO * 100,
+        )
     claim = uuid4().hex
     # Remember the first endpoint even if the process dies before publishing a permit.
     if not old[0]:
@@ -342,14 +397,19 @@ def prepare_dispatch(session: Session, port: int, role: str, batch_id: str | Non
             else:
                 _release_legacy(session, old[0], old[2])
         if row:
-            _release_previous(session, row)
+            if cleanup_generation is None:
+                session.info["recover_narration_port"] = port
+            try:
+                _release_previous(session, row)
+            finally:
+                session.info.pop("recover_narration_port", None)
         elif old[0] == port or pressure:
             _release_legacy(session, port, old[2] if old[0] == port else forward)
         stopped = row and row.power_state and cleanup_generation is not None
         memory = None if stopped else container_memory(port)
-        high = memory and memory[1] > 0 and memory[0] >= memory[1] * 0.8
-        if high or (not stopped and gate.pressure and (not memory or memory[1] <= 0 or memory[0] >= memory[1] * 0.7)):
-            raise InstanceBusy("容器内存未确认降至 70% 以下，暂停提交。")
+        high = memory and memory[1] > 0 and memory[0] >= memory[1] * MEMORY_PRESSURE_RATIO
+        if high or (not stopped and gate.pressure and (not memory or memory[1] <= 0 or memory[0] >= memory[1] * MEMORY_RECOVERY_RATIO)):
+            raise InstanceBusy(f"容器内存未确认降至 {MEMORY_RECOVERY_PERCENT}% 以下，暂停提交。")
     except (httpx.HTTPError, comfyui.ComfyError, ssh_tunnel.TunnelError, InstanceBusy, ValueError, OSError) as exc:
         error = str(exc) if isinstance(exc, InstanceBusy) else "无法验证云端释放状态，等待重试。"
 
@@ -364,7 +424,7 @@ def prepare_dispatch(session: Session, port: int, role: str, batch_id: str | Non
     gate.claim, gate.expires = "", 0
     gate.retry_at = time.time() + RETRY_SECONDS if error else 0
     gate.error = error
-    if memory and memory[1] > 0 and memory[0] >= memory[1] * 0.8:
+    if memory and memory[1] > 0 and memory[0] >= memory[1] * MEMORY_PRESSURE_RATIO:
         gate.pressure = True
     selected = cleanup_generation is None and not error and phase_allowed(session, phase)
     if not error:

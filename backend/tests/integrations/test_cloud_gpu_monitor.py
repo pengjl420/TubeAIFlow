@@ -153,7 +153,7 @@ def test_alignment_local_exclusion_and_backoff(db):
     db.commit()
     data = snapshot(db)
     assert data["current"] is None and data["target"] == "video"
-    assert "70%" in data["reason"] and data["retry_at"]
+    assert "80%" in data["reason"] and data["retry_at"]
     assert [x["state"] for x in data["items"]] == ["ready", "retry"]
     assert data["items"][1]["kind"] == "补字幕"
     assert "private" not in json.dumps(data)

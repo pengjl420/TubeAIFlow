@@ -476,6 +476,7 @@ def test_same_kind_single_job_runs_before_active_batch_without_switching_models(
         session.commit()
 
     monkeypatch.setattr(cloud_gpu, "_handoff", lambda *_: None)
+    monkeypatch.setattr(cloud_gpu, "_check_narration_peer", lambda *_: None)
     monkeypatch.setattr(queue, "_dispatch", dispatch)
     # In images phase: same-kind single image runs before batch image; single video waits.
     with Session(database) as session:
@@ -750,3 +751,121 @@ def test_stopped_port_backlog_does_not_hold_other_port(database):
         session.get(CloudGPUInstance, 8189).power_state = "stopping"
         session.commit()
         assert cloud_gpu.phase_allowed(session, "video")
+
+
+def test_reused_permit_fails_closed_on_narration_loss(database, monkeypatch):
+    monkeypatch.setattr(cloud_gpu, "_handoff", lambda *_: None)
+
+    def offline(*args):
+        raise httpx.ReadError("offline")
+
+    monkeypatch.setattr(cloud_gpu, "_check_narration_peer", offline)
+    with Session(database) as session:
+        assert cloud_gpu.prepare_dispatch(session, 8189, "narration")
+        assert not cloud_gpu.prepare_dispatch(session, 8189, "narration")
+        assert session.get(GPUDispatch, 1).error
+        assert not cloud_gpu.can_submit_locked(session, 8189, "narration")
+
+
+@pytest.mark.parametrize("mode", ["offline", "busy", "auth", "cleanup", "healthy"])
+def test_narration_recovery_guards(database, monkeypatch, mode):
+    calls = []
+    stats = {"devices": [{"type": "cuda"}]}
+
+    def request(req):
+        if req.url.host == "voice" and mode != "healthy":
+            if mode == "auth":
+                return httpx.Response(401)
+            raise httpx.ReadError("offline")
+        if req.url.path == "/queue":
+            return httpx.Response(200, json={"queue_running": [1] if mode == "busy" else [], "queue_pending": []})
+        if req.url.path.endswith("/gpu"):
+            return httpx.Response(200, json={"gpu_uuid": "GPU-test", "vram_used_mib": 0})
+        return httpx.Response(200, json=stats)
+
+    def start(*args, manual):
+        calls.append((args, manual))
+        return "starting"
+
+    monkeypatch.setattr(cloud_gpu.ssh_tunnel.tunnels, "start_narration", start)
+    with Session(database) as session, (
+        httpx.Client(base_url="http://visual", transport=httpx.MockTransport(request))
+    ) as visual, httpx.Client(base_url="http://voice", transport=httpx.MockTransport(request)) as voice:
+        row = session.get(CloudGPUInstance, 8189)
+        http = {"visual": visual, "narration": voice}
+        if mode == "healthy":
+            cloud_gpu.ensure_narration(http, row)
+        else:
+            with pytest.raises((cloud_gpu.InstanceBusy, cloud_gpu.comfyui.ComfyError, httpx.ReadError)):
+                cloud_gpu.ensure_narration(http, row, recover=mode != "cleanup")
+        assert calls == ([((18191, "GPU-test", 8191), False)] if mode == "offline" else [])
+
+
+def test_manual_narration_releases_lease(database, monkeypatch):
+    @contextmanager
+    def services(session, row):
+        with Session(database) as other:
+            with pytest.raises(HTTPException) as exc:
+                api.ensure_service(8189, other)
+            assert exc.value.status_code == 409
+        yield {}
+
+    def recovering(http, instance, *, manual):
+        assert manual
+        raise cloud_gpu.InstanceBusy("starting")
+
+    monkeypatch.setattr(cloud_gpu, "services", services)
+    monkeypatch.setattr(cloud_gpu, "ensure_narration", recovering)
+    with Session(database) as session:
+        assert api.ensure_service(8189, session)["data"]["message"] == "starting"
+        assert not session.get(CloudGPUInstance, 8189).transition
+
+
+def test_start_command_rejects_invalid_binding():
+    from app.integrations.narration_start import command
+
+    gpu = "GPU-12345678-1234-1234-1234-123456789abc"
+    assert command(gpu, 8191, False).endswith("8191 auto")
+    with pytest.raises(ValueError):
+        command(gpu + ";exit", 8191, False)
+    with pytest.raises(ValueError):
+        command(gpu, 0, False)
+
+
+def test_managed_start_reuses_password_transport_and_filters_output(monkeypatch):
+    from io import BytesIO
+    from app.integrations.ssh_tunnel import Target, TunnelManager
+
+    gpu = "GPU-12345678-1234-1234-1234-123456789abc"
+    manager = TunnelManager()
+    sent = []
+    outputs = iter([b"starting\n", b"private remote diagnostics\n"])
+
+    @contextmanager
+    def channel(timeout):
+        yield SimpleNamespace(settimeout=lambda _: None, exec_command=sent.append,
+                              makefile=lambda _: BytesIO(next(outputs)))
+
+    transport = SimpleNamespace(open_session=channel)
+    manager._password_tunnels[18191] = (Target("host", "user", 22, 8191), SimpleNamespace(transport=transport))
+    assert "正在启动" in manager.start_narration(18191, gpu, 8191)
+    assert "private" not in manager.start_narration(18191, gpu, 8191, manual=True)
+    assert sent[0].endswith("8191 auto") and sent[1].endswith("8191 manual")
+
+
+def test_managed_start_preserves_openssh_host_verification(monkeypatch):
+    from app.integrations import ssh_tunnel
+
+    manager = ssh_tunnel.TunnelManager()
+    args = ["ssh", "-N", "-T", "-o", "StrictHostKeyChecking=yes", "-L", "forward", "host"]
+    proc = SimpleNamespace(args=args, poll=lambda: None)
+    manager._processes[18191] = (ssh_tunnel.Target("host", "user", 22, 8191), proc)
+
+    def run(argv, **kwargs):
+        assert argv[:-1] == ["ssh", "-T", "-o", "StrictHostKeyChecking=yes", "host"]
+        assert kwargs["timeout"] == 15
+        return SimpleNamespace(stdout=b"limited\n")
+
+    monkeypatch.setattr(ssh_tunnel.subprocess, "run", run)
+    assert "15 分钟" in manager.start_narration(18191, "GPU-12345678-1234-1234-1234-123456789abc", 8191)
+    assert "-N" in args

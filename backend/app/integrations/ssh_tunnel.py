@@ -22,6 +22,34 @@ class Target:
     remote_port: int
 
 
+_RECLAIMABLE_CGROUP_STATS = frozenset({"active_file", "inactive_file", "slab_reclaimable"})
+
+
+def _parse_cgroup_memory(raw: bytes) -> tuple[int, int] | None:
+    lines = [line.strip() for line in raw.decode("ascii", errors="ignore").splitlines() if line.strip()]
+    if len(lines) < 2:
+        return None
+    try:
+        current = int(lines[0])
+        limit = int(lines[1])
+    except ValueError:
+        return None
+    if limit <= 0 or not (0 <= current <= limit):
+        return None
+    reclaimable = 0
+    for line in lines[2:]:
+        parts = line.split()
+        if len(parts) == 2 and parts[0] in _RECLAIMABLE_CGROUP_STATS:
+            try:
+                value = int(parts[1])
+            except ValueError:
+                continue
+            if value > 0:
+                reclaimable += value
+    effective = max(0, current - reclaimable)
+    return (effective, limit)
+
+
 class TunnelManager:
     def __init__(self) -> None:
         self._lock = Lock()
@@ -70,6 +98,38 @@ PY"""
         except Exception as exc:
             raise TunnelError("云端配音停止请求未确认") from exc
 
+    def start_narration(self, port: int, gpu_uuid: str, remote_port: int, *, manual=False) -> str:
+        from app.integrations import narration_start
+
+        command = narration_start.command(gpu_uuid, remote_port, manual)
+        with self._port_lock(port):
+            with self._lock:
+                password = self._password_tunnels.get(port)
+                process = self._processes.get(port)
+            try:
+                if password and password[0].remote_port == remote_port:
+                    with password[1].transport.open_session(timeout=5) as channel:
+                        channel.settimeout(10)
+                        channel.exec_command(command)
+                        with channel.makefile("rb") as stream:
+                            result = stream.readline(64)
+                elif process and process[0].remote_port == remote_port and process[1].poll() is None:
+                    # Keep the tunnel's host key policy, identity and destination.
+                    args = list(process[1].args)
+                    args.remove("-N")
+                    del args[-3:-1]  # -L and the forwarding specification
+                    result = subprocess.run(
+                        [*args, command], timeout=15, check=True, stdin=subprocess.DEVNULL,
+                        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                    ).stdout
+                else:
+                    raise TunnelError("配音 SSH 隧道不可用。")
+            except Exception:
+                raise TunnelError("无法确认配音启动结果，请检查 SSH 执行权限。") from None
+        return narration_start.MESSAGES.get(result.strip().decode("ascii", "ignore"),
+                                            "配音启动未确认，请检查远端运行环境。")
+
     def container_memory(self, port: int) -> tuple[int, int] | None:
         with self._lock:
             active = self._password_tunnels.get(port)
@@ -77,10 +137,11 @@ PY"""
             return None
         with active[1].transport.open_session(timeout=2) as channel:
             channel.settimeout(2)
-            channel.exec_command("cd /sys/fs/cgroup && cat memory.current memory.max")
+            channel.exec_command(
+                "cd /sys/fs/cgroup && cat memory.current memory.max && (cat memory.stat 2>/dev/null || true)"
+            )
             with channel.makefile("rb") as stream:
-                used, limit = (int(stream.readline(32)) for _ in range(2))
-            return (used, limit) if 0 <= used <= limit else None
+                return _parse_cgroup_memory(stream.read(16384))
 
     def ensure(self, local_port: int, target: Target, *, password: str | None = None,
                verify_password: bool = False) -> bool:

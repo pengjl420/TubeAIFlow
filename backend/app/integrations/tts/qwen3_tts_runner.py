@@ -2,20 +2,42 @@
 
 import argparse
 import json
+import os
 import re
 import sys
 import time
 from pathlib import Path
 
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+
 try:
-    from .runner_io import atomic_wav, inference_batches, report_device, sample_memory, sha256_file, write_json
+    from .runner_io import (
+        atomic_wav,
+        inference_batches,
+        release_cuda_fragmentation,
+        report_device,
+        sample_memory,
+        sha256_file,
+        write_json,
+    )
 except ImportError:
-    from runner_io import atomic_wav, inference_batches, report_device, sample_memory, sha256_file, write_json
+    from runner_io import (
+        atomic_wav,
+        inference_batches,
+        release_cuda_fragmentation,
+        report_device,
+        sample_memory,
+        sha256_file,
+        write_json,
+    )
 
 
 BATCH_RUNNER_PROTOCOL = 2
 MIXED_QWEN_PROTOCOL = 2
 RESIDENT_RUNNER_PROTOCOL = 2
+
+
+QWEN_CODEC_HZ = 12.5
 
 
 def estimated_seconds(text):
@@ -24,12 +46,34 @@ def estimated_seconds(text):
     return cjk / 4 + max((len(text) - cjk) / 15, len(re.findall(r"[a-zA-Z0-9]+", text)) / 2.5)
 
 
+def chunk_max_new_tokens(texts, limit: int) -> int:
+    """Bound per-chunk autoregressive steps so a missed EOS cannot burn 4096 tokens."""
+    longest = max((estimated_seconds(text) for text in texts), default=0.0)
+    return min(limit, max(384, int(longest * QWEN_CODEC_HZ * 2.2) + 128))
+
+
+def _validate_chunk_audio(wav, rate: int, text: str, token_limit: int) -> None:
+    if not hasattr(wav, "shape") or not rate or rate <= 0:
+        return
+    samples = wav.shape[-1] if wav.ndim else 0
+    duration = samples / rate
+    est = estimated_seconds(text)
+    ceiling = token_limit / QWEN_CODEC_HZ
+    max_expected = max(est * 2.5, est + 35.0)
+    if duration >= ceiling * 0.96 or duration > max_expected:
+        raise RuntimeError(
+            f"Qwen3-TTS chunk exceeded expected duration ({duration:.1f}s vs ~{est:.1f}s, cap={token_limit} tokens)"
+        )
+
+
 def qwen_width(rows):
     # Batched decoding pads shorter rows until the longest finishes.
+    # English segments are further chunked to <=800 chars per round, and
+    # runner_io guards VRAM/OOM dynamically, so keep width generous for 4-way batching.
     longest = 0
     for count, row in enumerate(rows, 1):
         longest = max(longest, estimated_seconds(row["text"]))
-        if count > 1 and (count * longest > 300 or (count > 2 and longest > 60)):
+        if count > 1 and count * longest > 1200:
             return count - 1
     return len(rows)
 
@@ -177,27 +221,32 @@ def main(argv=None, *, model=None) -> int:
                                          if str(group[i]["segment_id"]).isdigit()]
                 write_json(progress_file, payload)
             trace = diagnostic if args.require_gpu and args.device.startswith("cuda") else None
+            token_limit = chunk_max_new_tokens(texts, args.max_new_tokens) if args.require_gpu else args.max_new_tokens
             if trace:
                 trace(f"round={step+1} size={len(texts)} chars={sum(map(len, texts))} "
-                      f"estimated_seconds={max(map(estimated_seconds, texts)):.1f}")
+                      f"estimated_seconds={max(map(estimated_seconds, texts)):.1f} max_new_tokens={token_limit}")
             with sample_memory(torch.cuda if trace else None, trace):
                 wavs, hz = model.generate_voice_clone(
                     text=texts if len(active) > 1 else texts[0],
                     language=[args.language] * len(active) if len(active) > 1 else args.language,
                     voice_clone_prompt=[prompts[bool(group[i].get("second"))][0] for i in active],
-                    max_new_tokens=args.max_new_tokens,
+                    max_new_tokens=token_limit,
                 )
             if len(wavs) != len(active) or (rate is not None and rate != hz):
                 raise ValueError("Inconsistent Qwen chunk output")
             rate = hz
-            for i, wav in zip(active, wavs):
+            for i, text_part, wav in zip(active, texts, wavs):
+                if args.require_gpu:
+                    _validate_chunk_audio(wav, rate, text_part, token_limit)
                 parts[i].append(wav)
+            if args.device.startswith("cuda"):
+                release_cuda_fragmentation(torch)
         if step:
             import numpy as np
             return [(np.concatenate(audio), rate) for audio in parts]
         return [(audio[0], rate) for audio in parts]
 
-    budget = 4400
+    budget = 20000
     batches = inference_batches(tasks, generate, stage="TTS", gpu=args.device.startswith("cuda"),
                                 length=lambda row: len(row["text"]), budget=budget, maximum=4, enabled=args.require_gpu,
                                 diagnostic=diagnostic if args.require_gpu else None, width_limit=qwen_width)

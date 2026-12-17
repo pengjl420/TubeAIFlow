@@ -459,3 +459,44 @@ def test_qwen_tail_shared_submission(tmp_path, monkeypatch, uncertain, legacy, s
         cloud_voice._schedule(session, task)
         remaining = session.exec(select(CloudVoiceBatch).where(CloudVoiceBatch.status == "queued")).one()
         assert [row["index"] for row in json.loads(remaining.items_json)] == list(range(4, 12))
+
+
+def test_v77_migration_allows_shared_cloud_running_tasks(tmp_path):
+    from sqlalchemy.exc import IntegrityError
+    from sqlmodel import create_engine
+    from app.db.schema import bootstrap_or_upgrade
+
+    engine = create_engine(f"sqlite:///{tmp_path / 'v76.db'}")
+    with engine.begin() as connection:
+        bootstrap_or_upgrade(connection, target_version=76, validate_fn=lambda _: None)
+        connection.exec_driver_sql(
+            "CREATE UNIQUE INDEX uq_voice_generation_tasks_running "
+            "ON voice_generation_tasks (status) WHERE status = 'running'"
+        )
+    with engine.begin() as connection:
+        bootstrap_or_upgrade(connection, target_version=77, validate_fn=lambda _: None)
+
+    with Session(engine) as session:
+        session.add(VoiceProfile(id="p1", name="v", reference_audio_path="ref.wav", config_json="{}"))
+        session.commit()
+        session.add(VoiceGenerationTask(
+            id="c1", voice_profile_id="p1", voice_profile_name="v", text="a",
+            output_filename="a.wav", status="running", queue_sequence=1, cloud_config_json='{"port":8189}',
+        ))
+        session.add(VoiceGenerationTask(
+            id="c2", voice_profile_id="p1", voice_profile_name="v", text="b",
+            output_filename="b.wav", status="running", queue_sequence=2, cloud_config_json='{"port":8189}',
+        ))
+        session.commit()
+        session.add(VoiceGenerationTask(
+            id="l1", voice_profile_id="p1", voice_profile_name="v", text="c",
+            output_filename="c.wav", status="running", queue_sequence=3, cloud_config_json="",
+        ))
+        session.commit()
+        session.add(VoiceGenerationTask(
+            id="l2", voice_profile_id="p1", voice_profile_name="v", text="d",
+            output_filename="d.wav", status="running", queue_sequence=4, cloud_config_json="",
+        ))
+        with pytest.raises(IntegrityError):
+            session.commit()
+        session.rollback()

@@ -55,7 +55,7 @@ def test_alignment_isolates_errors(cuda, monkeypatch, tmp_path):
     assert {k: v[0]["text"] for k, v in json.loads(result.read_text()).items()} == {"2": "2", "3": "3"}
 
 
-@pytest.mark.parametrize("free,expected", [(24, [1, 1]), (10, [1, 1]), (9, [1, 1])])
+@pytest.mark.parametrize("free,expected", [(24, [2]), (10, [2]), (9, [2]), (3, [1, 1])])
 def test_tts_batch_mapping(cuda, monkeypatch, tmp_path, free, expected):
     cuda.mem_get_info = lambda: (free << 30, 32 << 30)
     texts = {"x": "x" * 2499, "long": "y" * 2571}
@@ -577,10 +577,35 @@ def test_qwen_chunk_rounds_keep_original_segments(cuda, tmp_path, monkeypatch):
     assert json.loads((tmp_path / "progress").read_text())["completed"] == 2
 
 
-@pytest.mark.parametrize("text,width", [("short", 4), ("word " * 200, 2), ("word " * 400, 1),
-                                        ("文" * 300, 2), ("文" * 601, 1)])
+@pytest.mark.parametrize("text,width", [("short", 4), ("word " * 200, 4), ("word " * 400, 4),
+                                        ("word " * 1250, 2), ("word " * 1600, 1),
+                                        ("文" * 300, 4), ("文" * 1200, 4), ("文" * 2401, 1)])
 def test_qwen_duration_limits(text, width):
     assert qwen3_tts_runner.qwen_width([dict(text=text)] * 4) == width
+
+
+def test_qwen_four_long_english_segments_batch_together(cuda, tmp_path, monkeypatch):
+    import numpy as np
+
+    paragraph = ("word " * 120 + "end. ") * 3  # ~1965 chars, 3 chunks per segment
+    rows = [dict(segment_id=str(i), text=paragraph, output_path=str(tmp_path / f"{i}.wav"))
+            for i in range(1, 5)]
+    manifest = tmp_path / "manifest"
+    manifest.write_text(json.dumps(rows))
+    batch_sizes = []
+
+    def generate(text, **kwargs):
+        texts = text if isinstance(text, list) else [text]
+        batch_sizes.append(len(texts))
+        return [np.zeros(24000, dtype=np.float32) for _ in texts], 24000
+
+    model = NS(generate_voice_clone=generate, create_voice_clone_prompt=lambda **kwargs: ["voice"])
+    monkeypatch.setitem(sys.modules, "soundfile", NS(write=lambda path, wav, rate: Path(path).write_bytes(b"wav")))
+    args = ["--qwen-root", ".", "--model-dir", ".", "--require-gpu", "--voice", "ref",
+            "--language", "English", "--batch-file", str(manifest), "--result-file", str(tmp_path / "results"),
+            "--progress-file", str(tmp_path / "progress")]
+    assert qwen3_tts_runner.main(args, model=model) == 0
+    assert batch_sizes == [4, 4, 4]
 
 
 def test_memory_sampling_stops_on_error(cuda):
@@ -597,3 +622,61 @@ def test_memory_sampling_stops_on_error(cuda):
             assert sampled.wait(2)
             raise ValueError
     assert lines[0].startswith("sample seconds=")
+
+
+def test_qwen_chunk_max_new_tokens_and_runaway_guard(cuda, tmp_path, monkeypatch):
+    import numpy as np
+
+    assert qwen3_tts_runner.chunk_max_new_tokens(["short"], 4096) == 384
+    medium = "word " * 125
+    assert 1200 < qwen3_tts_runner.chunk_max_new_tokens([medium], 4096) < 1700
+    assert qwen3_tts_runner.chunk_max_new_tokens(["word " * 800], 2048) == 2048
+
+    sentence = "word " * 100 + "end."
+    rows = [
+        dict(segment_id="1", text=sentence + " " + sentence, output_path=str(tmp_path / "1.wav")),
+        dict(segment_id="2", text="short good text.", output_path=str(tmp_path / "2.wav")),
+    ]
+    manifest = tmp_path / "manifest"
+    manifest.write_text(json.dumps(rows))
+    seen_limits = []
+
+    def generate(text, max_new_tokens, **kwargs):
+        texts = text if isinstance(text, list) else [text]
+        seen_limits.append((len(texts), max_new_tokens))
+        wavs = []
+        for item in texts:
+            if item.startswith("word "):
+                # Simulate hitting the token cap without emitting EOS.
+                wavs.append(np.zeros(int(max_new_tokens / 12.5 * 24000), dtype=np.float32))
+            else:
+                wavs.append(np.zeros(24000, dtype=np.float32))
+        return wavs, 24000
+
+    model = NS(generate_voice_clone=generate, create_voice_clone_prompt=lambda **kwargs: ["voice"])
+    monkeypatch.setitem(sys.modules, "soundfile", NS(write=lambda path, wav, rate: Path(path).write_bytes(b"wav")))
+    args = ["--qwen-root", ".", "--model-dir", ".", "--require-gpu", "--voice", "ref",
+            "--language", "English", "--batch-file", str(manifest), "--result-file", str(tmp_path / "results"),
+            "--progress-file", str(tmp_path / "progress")]
+    assert qwen3_tts_runner.main(args, model=model) == 1
+    results = {row["segment_id"]: row for row in json.loads((tmp_path / "results").read_text())}
+    assert results["1"]["success"] is False
+    assert "exceeded expected duration" in results["1"]["error"]
+    assert results["2"]["success"] is True
+    assert all(limit < 4096 for _, limit in seen_limits)
+
+
+def test_release_cuda_fragmentation_reclaims_cached_blocks(cuda, monkeypatch):
+    cleared = []
+    cuda.empty_cache = lambda: cleared.append(True)
+    cuda.memory_allocated = lambda: 4 << 30
+    cuda.memory_reserved = lambda: 18 << 30
+    monkeypatch.setenv("NARRATION_TTS_BATCH", "1")
+    results = list(runner_io.inference_batches(["a", "b"], lambda g: g, stage="TTS", gpu=True, length=len))
+    assert results == [("a", "a", None), ("b", "b", None)]
+    assert len(cleared) == 2
+
+    cleared.clear()
+    cuda.memory_reserved = lambda: 5 << 30
+    assert not runner_io.release_cuda_fragmentation(sys.modules["torch"])
+    assert not cleared

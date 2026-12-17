@@ -12,7 +12,7 @@ from sqlmodel import SQLModel
 from app.infrastructure.video_production_triggers import install_video_production_triggers
 from app.shared.time import utc_now_iso
 
-LATEST_SCHEMA_VERSION = 76
+LATEST_SCHEMA_VERSION = 77
 BASELINE_SCHEMA_VERSION = 43
 
 _COMPUTE_POWER_CONFLICT_TRIGGER = """
@@ -376,6 +376,15 @@ def _upgrade_60_onward(connection, version: int) -> None:
         for table in ("cloud_voice_batches", "cloud_tts_tests"):
             if inspect(connection).has_table(table) and "preparing" not in _columns(connection, table):
                 connection.exec_driver_sql(f"ALTER TABLE {table} ADD COLUMN preparing BOOLEAN NOT NULL DEFAULT 0")
+
+    elif version == 77 and inspect(connection).has_table("voice_generation_tasks"):
+        # Cloud Qwen tail-sharing marks both the primary and peer tasks running together.
+        # Scope the legacy single-running constraint to local tasks only.
+        connection.exec_driver_sql("DROP INDEX IF EXISTS uq_voice_generation_tasks_running")
+        connection.exec_driver_sql("""
+            CREATE UNIQUE INDEX uq_voice_generation_tasks_running ON voice_generation_tasks (status)
+            WHERE status = 'running' AND cloud_config_json = ''
+        """)
 
 
 def bootstrap_or_upgrade(connection, *, target_version: int, validate_fn) -> None:

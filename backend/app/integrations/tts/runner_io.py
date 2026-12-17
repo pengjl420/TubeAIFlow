@@ -116,15 +116,40 @@ def _fit_budget(pending, size, budget, length):
     return size
 
 
+def _release_cuda_fragmentation(torch, threshold_bytes: int = 2 * 1024**3) -> bool:
+    import gc
+
+    cuda = getattr(torch, "cuda", None)
+    if cuda is None:
+        return False
+    try:
+        reserved = cuda.memory_reserved()
+        allocated = cuda.memory_allocated()
+    except (AttributeError, RuntimeError, TypeError):
+        return False
+    if reserved - allocated < threshold_bytes:
+        return False
+    gc.collect()
+    cuda.empty_cache()
+    return True
+
+
+def release_cuda_fragmentation(torch, threshold_bytes: int = 2 * 1024**3) -> bool:
+    """Reclaim cached CUDA blocks when allocator fragmentation exceeds the threshold."""
+    return _release_cuda_fragmentation(torch, threshold_bytes)
+
+
 def _prepare_cuda(torch, stage, size):
     import gc
 
     free, total = torch.cuda.mem_get_info()
     reserve = min(4 * 1024**3, total // 5)
-    if stage == "TTS" and free < reserve and size > 1:
+    if stage == "TTS" and (free < reserve and size > 1):
         # A previous long group can leave most of the card in the CUDA cache.
         gc.collect()
         torch.cuda.empty_cache()
+        free, _ = torch.cuda.mem_get_info()
+    elif stage == "TTS" and _release_cuda_fragmentation(torch):
         free, _ = torch.cuda.mem_get_info()
     if free < reserve:
         size = 1
@@ -255,3 +280,5 @@ def inference_batches(rows, infer, *, stage, gpu, length, budget=None, default=4
         for row, output in zip(group, outputs):
             yield row, output, error
         del outputs, output
+        if gpu and stage == "TTS":
+            _release_cuda_fragmentation(torch)

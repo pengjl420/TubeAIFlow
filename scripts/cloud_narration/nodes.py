@@ -25,6 +25,7 @@ ROOT = Path(__file__).resolve().parents[3]
 MODELS = Path("/root/ComfyUI/models/TTS")
 QWEN_MODEL = "Qwen3-TTS-12Hz-1.7B-Base"
 ENV_ROOT = Path(os.environ.get("NARRATION_ENV_ROOT", ROOT / "env"))
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
 
 _publication_lock = threading.Lock()

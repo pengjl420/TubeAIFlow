@@ -103,8 +103,8 @@ def test_local_read_only_route_and_priority(db):
     assert not data["permit"] and "释放" in data["reason"]
     assert [(r["id"], r["position"], r["state"]) for r in data["items"]] == [
         ("test", 1, "ready"),
-        ("images", 2, "yielded"),
-        ("early", 3, "yielded"),
+        ("early", 2, "yielded"),
+        ("images", 3, "yielded"),
         ("late", 4, "yielded"),
         ("pause", None, "paused"),
     ]
@@ -263,4 +263,24 @@ def test_waiting_parent_has_no_permit_position(db):
     assert data["target"] == "video"
     assert [(item["state"], item["position"]) for item in data["items"]] == [
         ("ready", 1), ("queued", None)
+    ]
+
+
+def test_active_video_batch_allows_same_kind_single_ahead_and_yields_image(db):
+    batch(db, "vbatch", kind="video", position=1)
+    batch(db, "ibatch", kind="image", position=2)
+    db.add(ShotImageJob(id="solo-v", request_id="sv", batch_id=None, book_id="b1", port=8189,
+                        shot_id="sv", workflow_json="{}", workflow_sha256="", output_node="9",
+                        media_kind="video", workspace=".", status="pending"))
+    db.add(ShotImageJob(id="solo-i", request_id="si", batch_id=None, book_id="b2", port=8189,
+                        shot_id="si", workflow_json="{}", workflow_sha256="", output_node="9",
+                        media_kind="image", workspace=".", status="pending"))
+    db.commit()
+    data = snapshot(db)
+    assert data["target"] == "video"
+    assert [(r["id"], r["position"], r["state"]) for r in data["items"]] == [
+        ("solo-v", 1, "ready"),
+        ("vbatch", 2, "ready"),
+        ("ibatch", 3, "yielded"),
+        ("solo-i", 4, "yielded"),
     ]

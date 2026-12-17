@@ -631,15 +631,19 @@ def queued_batch_positions():
     ).where(ShotMediaBatch.status == "queued").subquery()
 
 
+def active_visual_batch(session: Session) -> ShotMediaBatch | None:
+    return session.exec(select(ShotMediaBatch).where(
+        ShotMediaBatch.status.in_(("images", "videos")),
+        ShotMediaBatch.paused.is_(False),
+        ~cloud_gpu.power_blocked(ShotMediaBatch.port),
+    ).order_by(*queued_batch_order())).first()
+
+
 def _start_queued_batches(session: Session) -> None:
-    # A video parent retains its position while another book produces images.
-    # Accepted videos are drained by phase_allowed before image submission.
-    if session.exec(select(ShotMediaBatch.id).where(
-        ShotMediaBatch.status == "images", ShotMediaBatch.paused.is_(False),
-    ).limit(1)).first():
+    # Run one visual batch to completion (images -> videos) before starting the next.
+    if active_visual_batch(session) is not None:
         return
     if session.exec(select(ShotImageJob.id).where(
-        ShotImageJob.media_kind == "image",
         ShotImageJob.status.in_(REMOTE_STATUSES)
         | (ShotImageJob.batch_id.is_(None) & ShotImageJob.status.in_(("pending", "waiting_references"))),
     ).limit(1)).first():
@@ -668,9 +672,7 @@ def _start_queued_batches(session: Session) -> None:
             ShotImageJob.batch_id == batch.id, ShotImageJob.media_kind == "video",
         ).limit(1)).first()
         batch.status = "videos" if has_video else "images"
-        if not has_video:
-            break
-        books.add(batch.book_id)
+        break
     session.flush()
 
 
@@ -808,15 +810,25 @@ def process_next(session: Session, archive_ready: Event | None = None) -> bool:
     ).order_by(ShotImageJob.next_check, ShotImageJob.created_at)).first()
     if job is None:
         runnable_ids = _advance_batches(session)
+        active_batch = active_visual_batch(session)
         allowed = ShotImageJob.id.in_(runnable_ids) | ShotImageJob.batch_id.is_(None)
         job = session.exec(select(ShotImageJob).where(
             ShotImageJob.status == "waiting_references", ShotImageJob.next_check <= now, allowed,
         ).order_by(ShotImageJob.next_check, ShotImageJob.created_at)).first()
     if job is None:
+        if active_batch is not None:
+            active_phase = "video" if active_batch.status == "videos" else "image"
+            allowed_pending = (
+                ((ShotImageJob.batch_id == active_batch.id) & ShotImageJob.id.in_(runnable_ids))
+                | (ShotImageJob.batch_id.is_(None) & (ShotImageJob.media_kind == active_phase))
+            )
+        else:
+            allowed_pending = ShotImageJob.batch_id.is_(None)
         job = session.exec(select(ShotImageJob).where(
-            ShotImageJob.status == "pending", ShotImageJob.next_check <= now, allowed, _has_dispatch_capacity(),
+            ShotImageJob.status == "pending", ShotImageJob.next_check <= now,
+            allowed_pending, _has_dispatch_capacity(),
         ).outerjoin(ShotMediaBatch, ShotMediaBatch.id == ShotImageJob.batch_id).order_by(
-            ShotImageJob.media_kind, ShotImageJob.batch_id.is_(None),
+            ShotImageJob.batch_id.is_not(None), ShotImageJob.media_kind,
             *queued_batch_order(), ShotImageJob.created_at, ShotImageJob.id,
         )).first()
     if job is None:

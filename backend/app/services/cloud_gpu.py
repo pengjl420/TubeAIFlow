@@ -77,9 +77,15 @@ def phase_allowed(session: Session, phase: str, *, permit: GPUDispatch | None = 
                         ((CloudTTSTest.status == "queued") & ~power_blocked(CloudTTSTest.connection_port)
                          & (CloudTTSTest.preparing | (CloudTTSTest.next_check <= now.timestamp()))))):
             candidates.append(Candidate("narration", Group.NARRATION, 0, now))
-    if requested == Group.VIDEO:
-        from app.services.shot_image_queue import ready_visual_ids
-        if ready_visual_ids(session, now.timestamp(), "image"):
+    if requested != Group.NARRATION:
+        from app.services.shot_image_queue import active_visual_batch, ready_visual_ids
+
+        active = active_visual_batch(session)
+        if active is not None:
+            active_phase = "video" if active.status == "videos" else "image"
+            if phase != active_phase:
+                return False
+        elif requested == Group.VIDEO and ready_visual_ids(session, now.timestamp(), "image"):
             candidates.append(Candidate("image", Group.IMAGE, 0, now))
     # The final claim also needs an idle slot and a valid, matching group permit.
     snapshot = Snapshot(now, tuple(candidates))

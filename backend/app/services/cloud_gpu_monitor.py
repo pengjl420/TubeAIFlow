@@ -228,12 +228,17 @@ def _visual(session, now):
 
 
 def snapshot(session: Session):
+    from app.services.shot_image_queue import active_visual_batch
+
     now = datetime.now(UTC)
     stamp = now.timestamp()
     with session.no_autoflush:
         gate = session.get(GPUDispatch, 1)
         instances = {row.visual_port: row for row in session.exec(select(CloudGPUInstance))}
         items = [*_voices(session, stamp), *_visual(session, stamp)]
+        active_batch = active_visual_batch(session)
+    active_batch_id = active_batch.id if active_batch else None
+    active_phase = ("video" if active_batch.status == "videos" else "image") if active_batch else None
     bound = instances.get(gate.port) if gate else None
     permit = (
         gate.phase
@@ -246,16 +251,32 @@ def snapshot(session: Session):
         or bound.owner != ("narration" if permit == "narration" else "visual")
     ):
         permit = None
-    items.sort(
-        key=lambda x: (
-            PHASES[x["phase"]],
-            x["kind"] == "批次" and x["state"] == "queued",
-            x["kind"] in ("单镜", "参考图"),
-            x["sequence"],
-            x["created_at"],
-            x["id"],
+
+    def _rank(item):
+        if item["phase"] == "narration":
+            return (0, 0, item["sequence"], item["created_at"], item["id"])
+        is_single = item["kind"] in ("单镜", "参考图")
+        if active_batch_id is not None:
+            if is_single and item["phase"] == active_phase:
+                tier = 1
+            elif item["kind"] == "批次" and item["id"] == active_batch_id:
+                tier = 2
+            elif item["kind"] == "批次" and item["state"] != "queued":
+                tier = 3
+            elif is_single:
+                tier = 4
+            else:
+                tier = 5
+            return (1, tier, item["sequence"], item["created_at"], item["id"])
+        return (
+            1,
+            PHASES[item["phase"]] if is_single else 4,
+            item["sequence"],
+            item["created_at"],
+            item["id"],
         )
-    )
+
+    items.sort(key=_rank)
     active = [x for x in items if x["state"] in VISUAL_REMOTE]
     for item in items:
         if item["state"] in VISUAL_REMOTE:
@@ -267,15 +288,30 @@ def snapshot(session: Session):
             item["state"] = "power"
     ready = [x for x in items if x["state"] in ("ready", "uploading")]
     successors = [x for x in active if x.pop("continues", False)]
+
+    def _allowed_now(item) -> bool:
+        if item["phase"] == "narration":
+            return True
+        if active_batch_id is None:
+            return True
+        if item["kind"] == "批次":
+            return item["id"] == active_batch_id
+        return item["phase"] == active_phase
+
+    eligible_now = [x for x in successors + ready if _allowed_now(x)]
     candidates = tuple(
-        Candidate(x["id"], PHASES[x["phase"]], i, now) for i, x in enumerate(successors + ready)
+        Candidate(x["id"], PHASES[x["phase"]], i, now) for i, x in enumerate(eligible_now)
     )
     target = decide(Snapshot(now, candidates)).target
     phase = target.name.lower() if target else None
     current = active[0]["phase"] if active else None
     for index, item in enumerate(ready, 1):
         item["position"] = index
-        if PHASES[item["phase"]] > target or (current and PHASES[current] < PHASES[item["phase"]]):
+        if (
+            (target is not None and PHASES[item["phase"]] > target)
+            or not _allowed_now(item)
+            or (current and PHASES[current] < PHASES[item["phase"]] and item["phase"] != phase)
+        ):
             item["state"] = "yielded"
     reason = None
     if any(x["state"] in ("submission_unknown", "waiting_remote") for x in active):

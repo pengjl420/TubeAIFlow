@@ -197,7 +197,7 @@ def test_global_priority_and_unknown_voice_across_ports(database):
         assert cloud_gpu.phase_allowed(session, "video")
 
 
-def test_next_book_images_preempt_video_after_drain(database, tmp_path):
+def test_next_book_waits_until_active_video_batch_finishes_or_pauses(database, tmp_path):
     from app.services import shot_image_queue
 
     with Session(database) as session:
@@ -212,26 +212,27 @@ def test_next_book_images_preempt_video_after_drain(database, tmp_path):
         session.commit()
         cloud_gpu.lock_database(session)
         shot_image_queue._start_queued_batches(session)
-        assert session.get(ShotMediaBatch, "next").status == "images"
+        assert session.get(ShotMediaBatch, "next").status == "queued"
         assert session.get(ShotMediaBatch, "batch").status == "videos"
-        assert cloud_gpu.phase_allowed(session, "image")
-        assert not cloud_gpu.phase_allowed(session, "video")
+        assert cloud_gpu.phase_allowed(session, "video")
+        assert not cloud_gpu.phase_allowed(session, "image")
         current = session.get(ShotImageJob, "shot")
         current.status, current.prompt_id = "remote", "accepted"
         session.commit()
     with Session(database) as session:
+        session.get(ShotMediaBatch, "batch").paused = True
         shot_image_queue._start_queued_batches(session)
+        # Do not start the next batch while an accepted remote job is still in flight.
+        assert session.get(ShotMediaBatch, "next").status == "queued"
         assert not cloud_gpu.phase_allowed(session, "image")
-        assert not cloud_gpu.phase_allowed(session, "video")
         current = session.get(ShotImageJob, "shot")
         assert current.prompt_id == "accepted"
         current.status = "downloading"
+        shot_image_queue._start_queued_batches(session)
+        assert session.get(ShotMediaBatch, "next").status == "images"
         assert cloud_gpu.phase_allowed(session, "image")
-        session.get(ShotMediaBatch, "next").paused = True
-        assert cloud_gpu.phase_allowed(session, "video")
-        session.get(ShotMediaBatch, "next").paused = False
         assert not cloud_gpu.phase_allowed(session, "video")
-        session.get(ShotImageJob, "next-shot").status = "succeeded"
+        session.get(ShotMediaBatch, "next").paused = True
         assert cloud_gpu.phase_allowed(session, "video")
 
 
@@ -294,7 +295,7 @@ def test_phase_index_upgrade_is_atomic(tmp_path, monkeypatch):
     engine.dispose()
 
 
-def test_single_video_blocks_only_same_book(database):
+def test_pending_single_video_holds_queued_batches_until_done(database):
     from app.services import shot_image_queue as queue
 
     with Session(database) as session:
@@ -303,21 +304,26 @@ def test_single_video_blocks_only_same_book(database):
         job = session.get(ShotImageJob, "shot")
         job.status, job.asset_id, job.shot_id = "queued", None, "s"
         session.flush()
-        session.add(ShotImageJob(**{**job.model_dump(), "id": "single", "request_id": "solo",
-                                   "batch_id": None, "status": "pending", "media_kind": "video"}))
+        single = ShotImageJob(**{**job.model_dump(), "id": "single", "request_id": "solo",
+                                 "batch_id": None, "status": "pending", "media_kind": "video"})
+        session.add(single)
         session.add(ShotMediaBatch(id="other", book_id="other", port=8189, workspace=".",
                                    created_at=2, status="queued"))
         queue._start_queued_batches(session)
         assert batch.status == job.status == "queued"
+        assert session.get(ShotMediaBatch, "other").status == "queued"
+        single.status = "downloading"
+        queue._start_queued_batches(session)
+        assert batch.status == "queued"
         assert session.get(ShotMediaBatch, "other").status == "images"
 
 
-@pytest.mark.parametrize("batch_id", [None, "batch"])
-def test_download_wait_does_not_block_video(database, batch_id):
+def test_download_wait_single_does_not_block_video_without_active_batch(database):
     with Session(database) as session:
         session.get(CloudTTSTest, "tts").status = "succeeded"
+        session.get(ShotMediaBatch, "batch").paused = True
         job = session.get(ShotImageJob, "shot")
-        job.batch_id, job.status = batch_id, "waiting_download"
+        job.batch_id, job.status = None, "waiting_download"
         assert cloud_gpu.phase_allowed(session, "video")
 
 
@@ -429,20 +435,76 @@ def test_dispatch_across_books_preserves_video_order_and_reuses_models(database,
 
     monkeypatch.setattr(cloud_gpu, "_handoff", handoff)
     monkeypatch.setattr(queue, "_dispatch", dispatch)
-    for expected in ([], ["b"], ["b", "va"], ["b", "va", "vb"]):
+    for expected in ([], ["va"], ["va"], ["va", "b"], ["va", "b"], ["va", "b", "vb"]):
         with Session(database) as session:
             queue.process_next(session)
             assert submitted == expected
             if not expected:
                 handoff.assert_not_called()
                 assert session.get(ShotMediaBatch, "batch").status == "videos"
-                assert session.get(ShotMediaBatch, "second").status == "images"
-    assert handoff.call_count == 2
+                assert session.get(ShotMediaBatch, "second").status == "queued"
+    assert handoff.call_count == 3
     with Session(database) as session:
         queue._advance_batches(session)
-        assert handoff.call_count == 2
+        assert handoff.call_count == 3
         for parent_id in ("batch", "second"):
             assert session.get(ShotMediaBatch, parent_id).status == "merge_pending"
+
+
+def test_same_kind_single_job_runs_before_active_batch_without_switching_models(database, monkeypatch):
+    from app.services import shot_image_queue as queue
+
+    with Session(database) as session:
+        session.get(CloudTTSTest, "tts").status = "succeeded"
+        batch = session.get(ShotMediaBatch, "batch")
+        template = session.get(ShotImageJob, "shot")
+        template.asset_id, template.shot_id = None, "s1"
+        batch.items_json = json.dumps([{"shot_id": "s1", "image_id": template.id, "video_id": "v1"}])
+        # Add both an image single (same kind as active images batch) and a video single (different kind).
+        session.add(ShotImageJob(**{**template.model_dump(), "id": "solo-img", "request_id": "si",
+                                    "batch_id": None, "book_id": "solo1", "shot_id": "x1", "media_kind": "image"}))
+        session.add(ShotImageJob(**{**template.model_dump(), "id": "solo-vid", "request_id": "sv",
+                                    "batch_id": None, "book_id": "solo2", "shot_id": "x2", "media_kind": "video"}))
+        session.commit()
+
+    submitted = []
+
+    def dispatch(session, job):
+        assert cloud_gpu.can_submit_locked(session, job.port, "visual", job.batch_id, phase=job.media_kind)
+        submitted.append(job.id)
+        job.status = "succeeded"
+        session.commit()
+
+    monkeypatch.setattr(cloud_gpu, "_handoff", lambda *_: None)
+    monkeypatch.setattr(queue, "_dispatch", dispatch)
+    # In images phase: same-kind single image runs before batch image; single video waits.
+    with Session(database) as session:
+        assert queue.process_next(session)
+        assert submitted == ["solo-img"]
+    with Session(database) as session:
+        assert queue.process_next(session)
+        assert submitted == ["solo-img", "shot"]
+    # Switch batch to videos phase with a batch video job: same-kind single video runs before batch video,
+    # while a new single image must wait and not switch models back.
+    with Session(database) as session:
+        template = session.get(ShotImageJob, "shot")
+        session.get(ShotMediaBatch, "batch").status = "videos"
+        session.add(ShotImageJob(**{**template.model_dump(), "id": "v1", "request_id": "v1",
+                                    "batch_id": "batch", "media_kind": "video", "status": "pending"}))
+        session.add(ShotImageJob(**{**template.model_dump(), "id": "solo-img-2", "request_id": "si2",
+                                    "batch_id": None, "book_id": "solo3", "shot_id": "x3",
+                                    "media_kind": "image", "status": "pending"}))
+        session.commit()
+    with Session(database) as session:
+        assert queue.process_next(session)
+        assert submitted == ["solo-img", "shot", "solo-vid"]
+    with Session(database) as session:
+        assert queue.process_next(session)
+        assert submitted == ["solo-img", "shot", "solo-vid", "v1"]
+    # Once the batch enters merge_pending, the waiting single image runs.
+    with Session(database) as session:
+        assert queue.process_next(session)
+        assert submitted == ["solo-img", "shot", "solo-vid", "v1", "solo-img-2"]
 
 
 def test_two_threads_consume_only_one_direct_permit(database):
@@ -552,6 +614,7 @@ def test_managed_image_video_switch_rejects_stale_preparation(database, monkeypa
     monkeypatch.setattr(cloud_gpu, "_handoff", lambda _, row: switches.append(row.owner))
     with Session(database) as old, Session(database) as new:
         old.get(CloudTTSTest, "tts").status = "succeeded"
+        old.get(ShotMediaBatch, "batch").status = "succeeded"
         old.get(ShotImageJob, "shot").status = "succeeded"
         old.commit()
         assert cloud_gpu.prepare_dispatch(old, 8189, "visual", phase="image")
@@ -618,7 +681,7 @@ def test_preparing_voice_has_priority_but_backoff_yields(database, production):
 
 
 @pytest.mark.parametrize("block", ["waiting_download", "capacity", "reference", "retry"])
-def test_blocked_images_yield_to_video(database, block):
+def test_blocked_images_keep_batch_phase_without_switching_to_video(database, block):
     from app.services.cloud_gpu_monitor import snapshot
 
     with Session(database) as session:
@@ -634,8 +697,11 @@ def test_blocked_images_yield_to_video(database, block):
                 "status": {"retry": "pending", "waiting_download": "waiting_download"}.get(block, "downloading"),
                 "asset_id": "ref" if block == "reference" else None, "next_check": time.time() + 100}))
         session.commit()
-        assert cloud_gpu.phase_allowed(session, "video")
+        assert not cloud_gpu.phase_allowed(session, "video")
         assert snapshot(session)["target"] is None
+        parent.paused = True
+        session.commit()
+        assert cloud_gpu.phase_allowed(session, "video")
 
 
 @pytest.mark.parametrize("role", ["visual", "narration"])

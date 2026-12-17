@@ -41,7 +41,7 @@ onBeforeUnmount(() => window.clearInterval(timer))
     </header>
     <p v-if="failed" role="alert">无法更新调度信息。{{ schedule ? '以下为上次读取的记录。' : '请检查本地引擎。' }}</p>
     <GpuScheduleDetails v-if="schedule" :schedule="schedule" />
-    <small>按配音、图片、视频的优先级预计排序，实际提交前会复核依赖。自动让出的任务会继续排队，用户暂停的任务需手动恢复。许可不代表模型已加载。</small>
+    <small>云配音优先；分镜批次逐个完成（图→视频），同类型单镜可优先插入不切换模型。自动让出的任务会继续排队，用户暂停的任务需手动恢复。许可不代表模型已加载。</small>
   </section>
 </template>
 

@@ -112,7 +112,8 @@ function clearBookFilters() {
 }
 
 const resolutions = ['640x360', '854x480', '1280x720', '1920x1080', '2560x1440', '3840x2160']
-const resolutionLabels: Record<string, string> = { '2560x1440': '（2K）', '3840x2160': '（4K UHD）' }
+const resolutionLabels: Record<string, string> = { '1280x720': '（默认）', '2560x1440': '（2K）', '3840x2160': '（4K UHD）' }
+const highResolutions = new Set(['2560x1440', '3840x2160'])
 const resolutionDialog = ref<HTMLDialogElement>()
 const preset = ref('')
 const width = ref(1280)
@@ -999,7 +1000,7 @@ async function remove(shotId?: string) {
         </div>
         <small>仅影响本项目新建的视频任务和批次，已排队任务和已有视频保持不变。</small>
         <small v-if="preset">宽高须为 128 至 4096 的偶数。自定义工作流需在云 GPU 设置中绑定宽高节点。</small>
-        <small v-if="resolutionLabels[preset]">高分辨率输出需要更多显存，建议先试生成一个镜头，再创建批次。</small>
+        <small v-if="highResolutions.has(preset)">高分辨率输出需要更多显存，建议先试生成一个镜头，再创建批次。</small>
         <p v-if="resolutionError" class="shot-error" role="alert">{{ resolutionError }}</p>
         <div class="rename-actions">
           <button type="button" :disabled="savingResolution" @click="resolutionDialog?.close()">取消</button>

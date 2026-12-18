@@ -1075,6 +1075,7 @@ def test_archives_only_formal_output_and_retries_temporary_download_failure(setu
 def test_video_waits_for_archived_image_and_regeneration_uses_latest_image(setup, monkeypatch):
     api, engine = setup
     with Session(engine) as session:
+        session.get(ShotBook, "book").video_resolution = ""
         shot = session.get(BookShot, ("book", "s1"))
         shot.motion_prompt = "Dolly toward the lighthouse"
         shot.duration_ms = 14160
@@ -1494,6 +1495,7 @@ def test_media_batch_waits_for_every_image_and_preserves_order_through_merge(set
         "4": {"class_type": "ImageToVideo", "inputs": {"image": ["1", 0], "positive": ["2", 0]}},
     }
     with Session(engine) as session:
+        session.get(ShotBook, "book").video_resolution = ""
         first = session.get(BookShot, ("book", "s1"))
         first.shot_order = 2
         first.start_ms, first.end_ms = 1000, 2000
@@ -2075,6 +2077,7 @@ def test_reuse_shot_batch_and_single_video_generation(setup, monkeypatch, tmp_pa
         "3": {"class_type": "ImageSampler", "inputs": {"positive": ["1", 0]}},
     }
     with Session(engine) as session:
+        session.get(ShotBook, "book").video_resolution = ""
         first = session.get(BookShot, ("book", "s1"))
         first.motion_prompt = "first camera move"
         session.add(BookShot(
@@ -2230,13 +2233,106 @@ def test_project_resolution_can_change_and_reset(setup):
     url = "/api/shot-books/book"
     with Session(engine) as session:
         original = session.get(ShotBook, "book")
+        assert original.video_resolution == "1280x720"
         session.add(ShotBook.model_validate(original.model_dump() | {"id": "other"}))
         session.commit()
-    for size in ("1280x720", "2560x1408", ""):
+    for size in ("1920x1080", "2560x1408", "", "1280x720"):
         assert api.patch(url + "/video-resolution", json={"video_resolution": size}).status_code == 200
         assert api.patch(url + "/video-resolution", json={"video_resolution": "721x480"}).status_code == 422
         assert api.get(url).json()["data"]["book"]["video_resolution"] == size
-        assert api.get("/api/shot-books/other").json()["data"]["book"]["video_resolution"] == ""
+        assert api.get("/api/shot-books/other").json()["data"]["book"]["video_resolution"] == "1280x720"
+
+
+def test_video_resolution_syncs_pending_jobs_and_batches(setup, monkeypatch):
+    api, engine = setup
+    video_wf = {
+        "1": {"class_type": "LoadImage", "inputs": {"image": "placeholder.png"}},
+        "2": {"class_type": "CLIPTextEncode", "inputs": {"text": "placeholder"}},
+        "3": {"class_type": "SaveVideo", "inputs": {"video": ["4", 0], "filename_prefix": "video"}},
+        "4": {"class_type": "ImageToVideo", "inputs": {"image": ["1", 0], "positive": ["2", 0],
+                                                      "width": ["5", 0], "height": ["6", 0]}},
+        "5": {"class_type": "PrimitiveInt", "inputs": {"value": 1280}},
+        "6": {"class_type": "PrimitiveInt", "inputs": {"value": 720}},
+    }
+    image_wf = {
+        "1": {"class_type": "CLIPTextEncode", "inputs": {"text": "placeholder"}},
+        "2": {"class_type": "SaveImage", "inputs": {"images": ["3", 0]}},
+        "3": {"class_type": "ImageSampler", "inputs": {"positive": ["1", 0]}},
+    }
+    with Session(engine) as session:
+        book = session.get(ShotBook, "book")
+        assert book.video_resolution == "1280x720"
+        book.video_resolution = "1920x1080"
+        first = session.get(BookShot, ("book", "s1"))
+        first.motion_prompt = "first camera move"
+        session.add(BookShot(
+            book_id="book", shot_id="s2", shot_order=2, start_ms=1000, end_ms=2000, duration_ms=1000,
+            visual_source="reuse_shot", reuse_shot_id="s1", visual_description="Reuse lighthouse",
+            image_prompt="", motion_prompt="slow tilt down",
+        ))
+        spec = shot_workflows.VideoWorkflow(
+            workflow=json.dumps(video_wf), input_node="1", positive_node="2",
+            output_node="3", width_node="5", height_node="6",
+        )
+        image = shot_workflows.SavedImageWorkflow(
+            workflow=json.dumps(image_wf), remote_path="image.api.json", positive_node="1", output_node="2",
+        )
+        session.add(ShotImageConnection(port=8189, credential_id="res-token",
+                                        video_workflow_json=spec.model_dump_json(),
+                                        image_workflow_json=image.model_dump_json()))
+        session.commit()
+    monkeypatch.setattr(queue.credential_store, "load_secret", lambda _: TOKEN)
+    assert api.put("/api/shot-image-connections/default", json={"port": 8189}).status_code == 200
+
+    res = api.post("/api/shot-books/book/media-batches", json={"request_id": str(uuid4())})
+    assert res.status_code == 202, res.text
+    batch_id = res.json()["data"]["id"]
+
+    # Before changing resolution, queued batch items and embedded video jobs are 1920x1080.
+    with Session(engine) as session:
+        batch = session.get(ShotMediaBatch, batch_id)
+        items = json.loads(batch.items_json)
+        assert items[0]["video_resolution"] == "1920x1080"
+        s1_img = session.get(ShotImageJob, items[0]["image_id"])
+        s1_vid_wf = json.loads(json.loads(s1_img.video_json)["workflow_json"])
+        assert (s1_vid_wf["5"]["inputs"]["value"], s1_vid_wf["6"]["inputs"]["value"]) == (1920, 1080)
+        s2_vid_wf = json.loads(json.loads(items[1]["video_job_json"])["workflow_json"])
+        assert (s2_vid_wf["5"]["inputs"]["value"], s2_vid_wf["6"]["inputs"]["value"]) == (1920, 1080)
+
+    # Change book resolution to 1280x720 while batch is queued -> syncs items + embedded follow-up video jobs.
+    assert api.patch("/api/shot-books/book/video-resolution", json={"video_resolution": "1280x720"}).status_code == 200
+    with Session(engine) as session:
+        batch = session.get(ShotMediaBatch, batch_id)
+        items = json.loads(batch.items_json)
+        assert all(item["video_resolution"] == "1280x720" for item in items)
+        s1_img = session.get(ShotImageJob, items[0]["image_id"])
+        s1_vid_wf = json.loads(json.loads(s1_img.video_json)["workflow_json"])
+        assert (s1_vid_wf["5"]["inputs"]["value"], s1_vid_wf["6"]["inputs"]["value"]) == (1280, 720)
+        s2_vid_wf = json.loads(json.loads(items[1]["video_job_json"])["workflow_json"])
+        assert (s2_vid_wf["5"]["inputs"]["value"], s2_vid_wf["6"]["inputs"]["value"]) == (1280, 720)
+
+        # Simulate transitioning to videos with s1 succeeded and s2 pending.
+        batch.status = "videos"
+        s1_vid = ShotImageJob.model_validate_json(s1_img.video_json)
+        s1_vid.batch_id = batch.id
+        s1_vid.status = "succeeded"
+        s2_vid = ShotImageJob.model_validate_json(items[1]["video_job_json"])
+        s2_vid.batch_id = batch.id
+        s2_vid.status = "pending"
+        session.add(s1_vid)
+        session.add(s2_vid)
+        session.commit()
+        s1_vid_id, s2_vid_id = s1_vid.id, s2_vid.id
+
+    # Change resolution to 1920x1080 mid-videos -> updates pending s2 + batch items, leaves succeeded s1 untouched.
+    assert api.patch("/api/shot-books/book/video-resolution", json={"video_resolution": "1920x1080"}).status_code == 200
+    with Session(engine) as session:
+        batch = session.get(ShotMediaBatch, batch_id)
+        assert all(item["video_resolution"] == "1920x1080" for item in json.loads(batch.items_json))
+        s1_vid_wf = json.loads(session.get(ShotImageJob, s1_vid_id).workflow_json)
+        s2_vid_wf = json.loads(session.get(ShotImageJob, s2_vid_id).workflow_json)
+        assert (s1_vid_wf["5"]["inputs"]["value"], s1_vid_wf["6"]["inputs"]["value"]) == (1280, 720)
+        assert (s2_vid_wf["5"]["inputs"]["value"], s2_vid_wf["6"]["inputs"]["value"]) == (1920, 1080)
 
 
 def test_export_stream_copy_and_resume(tmp_path, monkeypatch):

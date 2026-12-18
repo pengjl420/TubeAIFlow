@@ -1,6 +1,7 @@
 from sqlalchemy import ForeignKeyConstraint, Index
 from sqlmodel import Field, SQLModel
 
+from app.services.video_resolution import DEFAULT_VIDEO_RESOLUTION
 from app.shared.time import utc_now_iso
 
 
@@ -19,7 +20,10 @@ class ShotBook(SQLModel, table=True):
     source_kind: str
     source_name: str
     source_sha256: str
-    video_resolution: str = Field(default="", sa_column_kwargs={"server_default": ""})
+    video_resolution: str = Field(
+        default=DEFAULT_VIDEO_RESOLUTION,
+        sa_column_kwargs={"server_default": DEFAULT_VIDEO_RESOLUTION},
+    )
     aspect_ratio: str
     style_prompt: str
     style_negative_prompt: str

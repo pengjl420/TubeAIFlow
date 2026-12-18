@@ -134,6 +134,121 @@ def new_video_job(
     )
 
 
+def _recompile_video_job(
+    session: Session,
+    job: ShotImageJob,
+    shot: BookShot,
+    spec: VideoWorkflow,
+    resolution: str,
+) -> None:
+    workflow, ltx23 = _compile_video(spec, shot.motion_prompt, job.id, shot.duration_ms, resolution)
+    job.workflow_json = workflow
+    job.output_node = spec.output_node
+    job.workflow_sha256 = hashlib.sha256(spec.workflow.encode()).hexdigest()
+    video = json.loads(job.video_json) if job.video_json else {}
+    video["input_node"] = spec.input_node
+    if ltx23:
+        video["ltx23_compatibility"] = True
+    else:
+        video.pop("ltx23_compatibility", None)
+    job.video_json = json.dumps(video)
+    source_id = video.get("source_image_job_id")
+    if ltx23 and source_id:
+        source = session.get(ShotImageJob, source_id)
+        if source is not None:
+            shot_image_queue.bind_video_source(job, source)
+
+
+def sync_book_video_resolution(session: Session, book: ShotBook, resolution: str) -> int:
+    """Recompile unsubmitted video jobs and active batch metadata to match the book's video resolution."""
+    shots = {
+        shot.shot_id: shot
+        for shot in session.exec(select(BookShot).where(BookShot.book_id == book.id)).all()
+    }
+    specs: dict[int, VideoWorkflow | None] = {}
+
+    def video_spec(port: int) -> VideoWorkflow | None:
+        if port not in specs:
+            connection = session.get(ShotImageConnection, port)
+            specs[port] = (
+                VideoWorkflow.model_validate_json(connection.video_workflow_json)
+                if connection and connection.video_workflow_json
+                else None
+            )
+        return specs[port]
+
+    updated = 0
+    pending_videos = session.exec(
+        select(ShotImageJob).where(
+            ShotImageJob.book_id == book.id,
+            ShotImageJob.media_kind == "video",
+            ShotImageJob.status.in_(("pending", "queued")),
+        )
+    ).all()
+    for job in pending_videos:
+        shot = shots.get(job.shot_id or "")
+        spec = video_spec(job.port)
+        if shot is None or spec is None or not shot.motion_prompt.strip():
+            continue
+        _recompile_video_job(session, job, shot, spec, resolution)
+        updated += 1
+
+    batches = session.exec(
+        select(ShotMediaBatch).where(
+            ShotMediaBatch.book_id == book.id,
+            ShotMediaBatch.status.in_(("queued", "images", "videos")),
+        )
+    ).all()
+    pre_video_batch_ids = [batch.id for batch in batches if batch.status in ("queued", "images")]
+    for batch in batches:
+        items = json.loads(batch.items_json)
+        for item in items:
+            if resolution:
+                item["video_resolution"] = resolution
+            else:
+                item.pop("video_resolution", None)
+            if batch.status in ("queued", "images") and item.get("video_job_json"):
+                video_job = ShotImageJob.model_validate_json(item["video_job_json"])
+                shot = shots.get(video_job.shot_id or "")
+                spec = video_spec(video_job.port)
+                if shot is not None and spec is not None and shot.motion_prompt.strip():
+                    _recompile_video_job(session, video_job, shot, spec, resolution)
+                    item["video_job_json"] = video_job.model_dump_json()
+                    updated += 1
+        batch.items_json = json.dumps(items, ensure_ascii=False)
+
+    standalone_pending = ShotImageJob.batch_id.is_(None) & ShotImageJob.status.notin_(
+        ("succeeded", "failed", "closed", "batch_skipped")
+    )
+    image_scope = (
+        ShotImageJob.batch_id.in_(pre_video_batch_ids) | standalone_pending
+        if pre_video_batch_ids
+        else standalone_pending
+    )
+    followup_images = session.exec(
+        select(ShotImageJob).where(
+            ShotImageJob.book_id == book.id,
+            ShotImageJob.media_kind == "image",
+            ShotImageJob.video_json.notin_(("", "{}")),
+            image_scope,
+        )
+    ).all()
+    for image in followup_images:
+        raw = json.loads(image.video_json)
+        if raw.get("media_kind") != "video":
+            continue
+        video_job = ShotImageJob.model_validate(raw)
+        shot = shots.get(video_job.shot_id or "")
+        spec = video_spec(video_job.port)
+        if shot is None or spec is None or not shot.motion_prompt.strip():
+            continue
+        _recompile_video_job(session, video_job, shot, spec, resolution)
+        image.video_json = video_job.model_dump_json()
+        updated += 1
+
+    return updated
+
+
 def existing_request(
     session: Session,
     request_id: str,

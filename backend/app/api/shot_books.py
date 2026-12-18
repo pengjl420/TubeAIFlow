@@ -14,6 +14,7 @@ from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.orm import aliased
 from sqlmodel import Session, select
 
+from app.services.shot_generation_service import sync_book_video_resolution
 from app.services.video_resolution import parse_resolution
 from app.services.video_production_service import (
     ReleaseDateInput,
@@ -240,6 +241,11 @@ def set_video_resolution(book_id: str, payload: VideoResolutionInput, session: S
     begin_immediate(session)
     book = _require(session, book_id)
     book.video_resolution = payload.video_resolution
+    try:
+        sync_book_video_resolution(session, book, payload.video_resolution)
+    except (ValueError, RecursionError) as exc:
+        session.rollback()
+        raise HTTPException(422, str(exc)) from exc
     session.commit()
     session.refresh(book)
     return {"success": True, "data": book}

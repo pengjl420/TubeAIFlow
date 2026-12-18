@@ -33,6 +33,7 @@ from app.services.shot_generation_service import (
     generation_connection,
     latest_shot_image_job,
     new_video_job as _new_video_job,
+    sync_book_video_resolution,
 )
 from app.services.shot_output_paths import book_archive_name
 from app.services.shot_workflows import ImageRequest
@@ -526,6 +527,12 @@ def _restore_failed_batch(session: Session, batch: ShotMediaBatch) -> None:
         job.archive_attempt += 1
     batch.status = "videos" if videos_exist else "images"
     batch.finished_at = 0
+    book = session.get(ShotBook, batch.book_id)
+    if book is not None:
+        try:
+            sync_book_video_resolution(session, book, book.video_resolution)
+        except (ValueError, RecursionError) as exc:
+            raise HTTPException(422, str(exc)) from exc
 
 
 # Single local engine. Claim under BEGIN IMMEDIATE so a retry cannot slip

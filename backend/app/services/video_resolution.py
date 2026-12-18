@@ -1,5 +1,7 @@
 import re
 
+DEFAULT_VIDEO_RESOLUTION = "1280x720"
+
 
 def parse_resolution(value: str) -> tuple[int, int] | None:
     if value == "":

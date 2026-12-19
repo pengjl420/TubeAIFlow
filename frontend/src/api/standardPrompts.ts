@@ -25,6 +25,30 @@ export interface CategoryFields {
   name: string
 }
 
+export interface ExportedPromptItem {
+  title: string
+  usage_notes: string
+  content: string
+}
+
+export interface ExportedCategoryItem {
+  name: string
+  prompts: ExportedPromptItem[]
+}
+
+export interface PromptCategoryBundle {
+  format: string
+  version: number
+  exported_at?: string
+  categories: ExportedCategoryItem[]
+}
+
+export interface ImportPromptCategoriesResult {
+  categories: PromptCategory[]
+  prompts: StandardPrompt[]
+  renamed: Array<{ original: string; resolved: string }>
+}
+
 export async function listStandardPrompts() {
   return unwrap<StandardPrompt[]>(await apiClient.get('/standard-prompts'))
 }
@@ -54,4 +78,16 @@ export async function listPromptCategories() {
 
 export async function updatePromptCategories(expected: CategoryFields[], categories: CategoryFields[]) {
   return unwrap<PromptCategory[]>(await apiClient.put('/standard-prompts/categories', { expected, categories }))
+}
+
+export async function exportPromptCategories(categoryIds: string[]) {
+  return unwrap<PromptCategoryBundle>(
+    await apiClient.post('/standard-prompts/categories/export', { category_ids: categoryIds }),
+  )
+}
+
+export async function importPromptCategories(bundle: PromptCategoryBundle) {
+  return unwrap<ImportPromptCategoriesResult>(
+    await apiClient.post('/standard-prompts/categories/import', bundle),
+  )
 }

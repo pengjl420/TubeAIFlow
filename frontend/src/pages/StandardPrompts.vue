@@ -1,15 +1,17 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 import { onBeforeRouteLeave } from 'vue-router'
-import { ArrowDown, ArrowUp, Check, Copy, Eye, FileText, Pencil, Plus, Settings2, Trash2, Upload, X } from 'lucide-vue-next'
+import { ArrowDown, ArrowUp, Check, Copy, Download, Eye, FileText, Pencil, Plus, Settings2, Trash2, Upload, X } from 'lucide-vue-next'
 import MarkdownPreview from '../components/common/MarkdownPreview.vue'
 import SearchField from '../components/common/SearchField.vue'
 import {
-  createStandardPrompt, deleteStandardPrompt, listPromptCategories, listStandardPrompts,
-  TRANSCRIPT_PROMPT_KEY, updatePromptCategories, updateStandardPrompt, updateStandardPromptOrder,
+  createStandardPrompt, deleteStandardPrompt, exportPromptCategories, importPromptCategories,
+  listPromptCategories, listStandardPrompts, TRANSCRIPT_PROMPT_KEY, updatePromptCategories,
+  updateStandardPrompt, updateStandardPromptOrder,
   type CategoryFields, type PromptCategory, type PromptFields, type StandardPrompt,
 } from '../api/standardPrompts'
 import { confirmAction, showToast, usePageFeedback } from '../services/feedback'
+import { buildExportFilename, downloadJsonFile, parsePromptCategoryBundle } from '../utils/promptCategoryBundle'
 
 const prompts = ref<StandardPrompt[]>([])
 const categories = ref<PromptCategory[]>([])
@@ -24,13 +26,19 @@ const loadError = ref('')
 const operationError = ref('')
 const nameInput = ref<HTMLInputElement>()
 const contentInput = ref<HTMLTextAreaElement>()
-const markdownFileInput = ref<HTMLInputElement>()
+const categoryImportInput = ref<HTMLInputElement>()
 const newPromptButton = ref<HTMLButtonElement>()
 const tabList = ref<HTMLElement>()
 const list = ref<HTMLElement>()
 const contentView = ref<'preview' | 'edit'>('preview')
 const copied = ref(false)
 let copiedTimer: ReturnType<typeof setTimeout> | undefined
+
+const exportDialog = ref<HTMLDialogElement>()
+const selectedExportCategoryIds = ref<string[]>([])
+const exportingCategories = ref(false)
+const importingCategories = ref(false)
+const exportError = ref('')
 
 const categoryDialog = ref<HTMLDialogElement>()
 const newCategoryInput = ref<HTMLInputElement>()
@@ -97,21 +105,33 @@ const dirty = computed(() => {
 const canSave = computed(() => dirty.value && draft.value?.title.trim() && draft.value?.content.trim())
 const savedCategoryFields = computed(() => categories.value.map(({ id, name }) => ({ id, name })))
 const proposedCategoryFields = computed(() => categoryDraft.value.map(({ id, name }) => ({ id, name: name.trim() })))
+const removedCategoryIds = computed(() => {
+  const kept = new Set(categoryDraft.value.map(row => row.id).filter((id): id is string => id !== null))
+  return categories.value.map(row => row.id).filter(id => !kept.has(id))
+})
+const removedCategoryPromptCount = computed(() =>
+  removedCategoryIds.value.reduce((total, id) => total + (counts.value.get(id) ?? 0), 0))
 const categoryDirty = computed(() => JSON.stringify(savedCategoryFields.value) !== JSON.stringify(proposedCategoryFields.value)
   || Boolean(categoryName.value.trim()))
 
 const errorMessage = (error: unknown, fallback: string) => error instanceof Error ? error.message : fallback
 usePageFeedback(operationError, undefined, { errorTitle: '标准提示词操作失败' })
 
+const busy = computed(() => saving.value || exportingCategories.value || importingCategories.value)
+const selectedExportPromptCount = computed(() =>
+  selectedExportCategoryIds.value.reduce((total, id) => total + (counts.value.get(id) ?? 0), 0))
+const allCategoriesSelectedForExport = computed(() =>
+  categories.value.length > 0 && selectedExportCategoryIds.value.length === categories.value.length)
+
 function beforeUnload(event: BeforeUnloadEvent) {
-  if (dirty.value || (categoryDialog.value?.open && categoryDirty.value) || saving.value || savingCategories.value) {
+  if (dirty.value || (categoryDialog.value?.open && categoryDirty.value) || busy.value || savingCategories.value) {
     event.preventDefault()
     event.returnValue = ''
   }
 }
 
 onBeforeRouteLeave(async () => {
-  if (saving.value || savingCategories.value) return false
+  if (busy.value || savingCategories.value) return false
   const dialog = categoryDialog.value
   const categoryOpen = Boolean(dialog?.open)
   if (!dirty.value && !(categoryOpen && categoryDirty.value)) return true
@@ -329,38 +349,117 @@ async function copyPrompt() {
   }
 }
 
-function triggerImportMarkdown() {
-  if (saving.value || !draft.value) return
-  markdownFileInput.value?.click()
+function triggerCategoryImport() {
+  if (busy.value) return
+  categoryImportInput.value?.click()
 }
 
-async function onImportMarkdownFile(event: Event) {
+async function onCategoryImportFile(event: Event) {
   const input = event.target as HTMLInputElement
   const file = input.files?.[0]
   input.value = ''
-  if (!file || !draft.value || saving.value) return
+  if (!file || busy.value) return
+  if (!(await mayDiscardPrompt())) return
+
+  operationError.value = ''
+  let bundle
   try {
     const text = await file.text()
-    if (!text.trim()) {
-      operationError.value = '导入的文件内容为空，请选择包含正文的文件。'
-      return
-    }
-    if (draft.value.content.trim()) {
-      const confirmed = await confirmAction({
-        title: '替换当前内容',
-        description: `导入「${file.name}」会替换当前编辑框中的内容，保存前仍可放弃修改。`,
-        confirmText: '确认导入',
-      })
-      if (!confirmed) return
-    }
-    if (!draft.value.title.trim()) {
-      draft.value.title = file.name.replace(/\.(md|markdown|txt)$/i, '').trim().slice(0, 80)
-    }
-    draft.value.content = text
-    contentView.value = 'preview'
-    showToast({ title: `已导入「${file.name}」，点击保存生效`, tone: 'success' })
+    bundle = parsePromptCategoryBundle(text)
   } catch (error) {
-    operationError.value = errorMessage(error, '读取 Markdown 文件失败')
+    operationError.value = errorMessage(error, '读取分类导入文件失败')
+    return
+  }
+
+  const categoryCount = bundle.categories.length
+  const promptCount = bundle.categories.reduce((total, item) => total + item.prompts.length, 0)
+  const previewNames = bundle.categories.slice(0, 5).map(item => `「${item.name}」`).join('、')
+  const suffix = categoryCount > 5 ? ` 等 ${categoryCount} 个分类` : ''
+  const confirmed = await confirmAction({
+    title: '确认导入分类',
+    description: `即将导入 ${previewNames}${suffix}（共 ${promptCount} 条提示词）。若本地已存在同名分类，将自动添加秒级时间戳后缀。`,
+    confirmText: '确认导入',
+  })
+  if (!confirmed) return
+
+  importingCategories.value = true
+  try {
+    const result = await importPromptCategories(bundle)
+    categories.value = [...categories.value, ...result.categories].sort((a, b) => a.position - b.position)
+    prompts.value = [...prompts.value, ...result.prompts].sort(comparePromptPosition)
+    const firstImported = result.categories[0]
+    if (firstImported) {
+      activeCategory.value = firstImported.id
+      query.value = ''
+      selectPrompt(visiblePrompts.value[0])
+    }
+    const renamedNotice = result.renamed.length ? '，同名分类已自动添加时间戳后缀' : ''
+    showToast({
+      title: `已导入 ${result.categories.length} 个分类（共 ${result.prompts.length} 条提示词）${renamedNotice}`,
+      tone: 'success',
+    })
+  } catch (error) {
+    operationError.value = errorMessage(error, '导入分类失败')
+  } finally {
+    importingCategories.value = false
+  }
+}
+
+function openExportDialog() {
+  if (busy.value || !categories.value.length) return
+  exportError.value = ''
+  if (activeCategory.value !== null && categories.value.some(row => row.id === activeCategory.value)) {
+    selectedExportCategoryIds.value = [activeCategory.value]
+  } else {
+    selectedExportCategoryIds.value = categories.value.map(row => row.id)
+  }
+  exportDialog.value?.showModal()
+}
+
+function closeExportDialog() {
+  if (!exportingCategories.value) exportDialog.value?.close()
+}
+
+function toggleExportCategory(id: string) {
+  exportError.value = ''
+  if (selectedExportCategoryIds.value.includes(id)) {
+    selectedExportCategoryIds.value = selectedExportCategoryIds.value.filter(item => item !== id)
+  } else {
+    selectedExportCategoryIds.value = [...selectedExportCategoryIds.value, id]
+  }
+}
+
+function toggleSelectAllExportCategories() {
+  exportError.value = ''
+  if (allCategoriesSelectedForExport.value) {
+    selectedExportCategoryIds.value = []
+  } else {
+    selectedExportCategoryIds.value = categories.value.map(row => row.id)
+  }
+}
+
+async function confirmExportCategories() {
+  if (exportingCategories.value) return
+  if (!selectedExportCategoryIds.value.length) {
+    exportError.value = '请至少选择一个需要导出的分类。'
+    return
+  }
+  exportError.value = ''
+  exportingCategories.value = true
+  try {
+    const bundle = await exportPromptCategories(selectedExportCategoryIds.value)
+    const exportedNames = bundle.categories.map(item => item.name)
+    const promptCount = bundle.categories.reduce((total, item) => total + item.prompts.length, 0)
+    downloadJsonFile(bundle, buildExportFilename(exportedNames))
+    exportDialog.value?.close()
+    showToast({
+      title: `已导出 ${bundle.categories.length} 个分类（共 ${promptCount} 条提示词）`,
+      tone: 'success',
+    })
+  } catch (error) {
+    exportError.value = errorMessage(error, '导出分类失败')
+  } finally {
+    exportingCategories.value = false
   }
 }
 
@@ -410,11 +509,6 @@ function categoryPromptCount(id: string | null) {
 }
 
 function removeCategory(index: number) {
-  const row = categoryDraft.value[index]
-  if (row.id !== null && counts.value.get(row.id)) {
-    categoryError.value = `「${row.name || '该分类'}」下还有 ${counts.value.get(row.id)} 条提示词，请先移到其他分类后再删除。`
-    return
-  }
   categoryError.value = ''
   categoryDraft.value.splice(index, 1)
   newCategoryInput.value?.focus()
@@ -433,14 +527,19 @@ async function saveCategories() {
   }
   if (!validCategoryNames(proposedCategoryFields.value.map(row => row.name))) return
 
+  const deletedIds = new Set(removedCategoryIds.value)
   savingCategories.value = true
   try {
     categories.value = await updatePromptCategories(savedCategoryFields.value, proposedCategoryFields.value)
-    if (activeCategory.value !== null && !categories.value.some(row => row.id === activeCategory.value)) {
-      activeCategory.value = null
-      if (!draft.value) selectPrompt(visiblePrompts.value[0])
+    if (deletedIds.size) {
+      prompts.value = prompts.value.filter(prompt => !prompt.category_id || !deletedIds.has(prompt.category_id))
     }
-    if (draft.value?.category_id && !categories.value.some(row => row.id === draft.value?.category_id)) {
+    const activeDeleted = activeCategory.value !== null && !categories.value.some(row => row.id === activeCategory.value)
+    if (activeDeleted) activeCategory.value = null
+    const selectedDeleted = selectedKey.value !== null && !prompts.value.some(prompt => prompt.key === selectedKey.value)
+    if (selectedDeleted || (activeDeleted && !draft.value)) {
+      selectPrompt(visiblePrompts.value[0])
+    } else if (draft.value?.category_id && !categories.value.some(row => row.id === draft.value?.category_id)) {
       draft.value.category_id = null
     }
     categoryDialog.value?.close()
@@ -470,10 +569,29 @@ const tabId = (id: string | null) => `standard-prompt-tab-${id ?? 'all'}`
         </button>
       </div>
       <div class="taf-toolbar taf-list-toolbar">
-        <button class="prompt-button" type="button" :disabled="saving" @click="openCategoryManager">
+        <input
+          ref="categoryImportInput"
+          hidden
+          type="file"
+          accept=".json,application/json"
+          @change="onCategoryImportFile"
+        >
+        <button class="prompt-button" type="button" :disabled="busy" @click="triggerCategoryImport">
+          <Upload :size="16" aria-hidden="true" />{{ importingCategories ? '正在导入…' : '导入分类' }}
+        </button>
+        <button
+          class="prompt-button"
+          type="button"
+          :disabled="busy || !categories.length"
+          :title="categories.length ? '选择分类并导出为 JSON 文件' : '暂无可导出的分类'"
+          @click="openExportDialog"
+        >
+          <Download :size="16" aria-hidden="true" />导出分类
+        </button>
+        <button class="prompt-button" type="button" :disabled="busy" @click="openCategoryManager">
           <Settings2 :size="16" aria-hidden="true" />分类管理
         </button>
-        <button ref="newPromptButton" class="prompt-button accent" type="button" :disabled="saving" @click="newPrompt">
+        <button ref="newPromptButton" class="prompt-button accent" type="button" :disabled="busy" @click="newPrompt">
           <Plus :size="16" aria-hidden="true" />新建提示词
         </button>
       </div>
@@ -544,17 +662,7 @@ const tabId = (id: string | null) => `standard-prompt-tab-${id ?? 'all'}`
                 <ArrowDown :size="15" aria-hidden="true" />
               </button>
             </div>
-            <span v-if="canReorderSelected" class="prompt-actions-divider" aria-hidden="true" />
-            <input
-              ref="markdownFileInput"
-              hidden
-              type="file"
-              accept=".md,.markdown,.txt,text/markdown,text/plain"
-              @change="onImportMarkdownFile"
-            >
-            <button class="prompt-button" type="button" :disabled="saving" @click="triggerImportMarkdown">
-              <Upload :size="16" aria-hidden="true" />导入 Markdown
-            </button>
+            <span v-if="canReorderSelected && selected" class="prompt-actions-divider" aria-hidden="true" />
             <button v-if="selected" class="prompt-button danger" type="button" :disabled="saving" @click="removePrompt">
               <Trash2 :size="16" aria-hidden="true" />删除
             </button>
@@ -623,7 +731,7 @@ const tabId = (id: string | null) => `standard-prompt-tab-${id ?? 'all'}`
             v-if="contentView === 'preview'"
             class="prompt-markdown-preview"
             :content="draft.content"
-            empty-text="暂无内容，切换到「编辑」或点击「导入 Markdown」开始编写。"
+            empty-text="暂无内容，切换到「编辑」开始编写。"
           />
           <textarea
             v-else
@@ -710,9 +818,8 @@ const tabId = (id: string | null) => `standard-prompt-tab-${id ?? 'all'}`
               <button
                 class="category-delete-btn"
                 type="button"
-                :title="categoryPromptCount(row.id) > 0 ? `该分类下有 ${categoryPromptCount(row.id)} 条提示词，请先移至其他分类` : '删除分类'"
+                :title="categoryPromptCount(row.id) > 0 ? `删除分类及该分类下的 ${categoryPromptCount(row.id)} 条提示词` : '删除分类'"
                 :aria-label="`删除分类 ${row.name}`"
-                :aria-disabled="savingCategories || categoryPromptCount(row.id) > 0"
                 :disabled="savingCategories"
                 @click="removeCategory(index)"
               >
@@ -726,11 +833,83 @@ const tabId = (id: string | null) => `standard-prompt-tab-${id ?? 'all'}`
       </div>
       <footer class="category-footer">
         <small class="category-summary" :class="{ 'is-dirty': categoryDirty }">
-          {{ categoryDirty ? '有未保存的修改' : `共 ${categoryDraft.length} 个分类` }}
+          {{
+            removedCategoryPromptCount > 0
+              ? `保存后将同时删除 ${removedCategoryPromptCount} 条提示词`
+              : categoryDirty
+                ? '有未保存的修改'
+                : `共 ${categoryDraft.length} 个分类`
+          }}
         </small>
         <div class="category-footer-actions">
           <button class="prompt-button" type="button" :disabled="savingCategories" @click="closeCategoryManager">取消</button>
           <button class="prompt-button accent" type="button" :disabled="savingCategories" @click="saveCategories">{{ savingCategories ? '正在保存…' : '保存分类' }}</button>
+        </div>
+      </footer>
+    </dialog>
+
+    <dialog ref="exportDialog" class="category-dialog" aria-labelledby="prompt-export-title" @cancel.prevent="closeExportDialog">
+      <header class="category-header">
+        <div>
+          <h2 id="prompt-export-title">导出分类</h2>
+          <p class="category-note">勾选需要导出的分类，生成 JSON 文件后可在其他电脑直接导入。</p>
+        </div>
+        <button class="category-close-btn" type="button" aria-label="关闭导出分类" :disabled="exportingCategories" @click="closeExportDialog">
+          <X :size="17" aria-hidden="true" />
+        </button>
+      </header>
+      <div class="category-body">
+        <div class="export-toolbar">
+          <label class="export-select-all">
+            <input
+              type="checkbox"
+              :checked="allCategoriesSelectedForExport"
+              :indeterminate="selectedExportCategoryIds.length > 0 && !allCategoriesSelectedForExport"
+              :disabled="exportingCategories || !categories.length"
+              @change="toggleSelectAllExportCategories"
+            >
+            <span>{{ allCategoriesSelectedForExport ? '取消全选' : '全选所有分类' }}</span>
+          </label>
+          <span class="export-selected-summary">
+            已选 {{ selectedExportCategoryIds.length }} / {{ categories.length }} 个分类（{{ selectedExportPromptCount }} 条提示词）
+          </span>
+        </div>
+        <p v-if="dirty" class="export-dirty-note" role="status">
+          当前编辑区有未保存的修改，导出文件仅包含已保存的内容。
+        </p>
+        <div class="category-list export-category-list">
+          <label
+            v-for="category in categories"
+            :key="category.id"
+            class="category-row export-category-row"
+            :class="{ 'is-selected': selectedExportCategoryIds.includes(category.id) }"
+          >
+            <input
+              type="checkbox"
+              :checked="selectedExportCategoryIds.includes(category.id)"
+              :disabled="exportingCategories"
+              @change="toggleExportCategory(category.id)"
+            >
+            <span class="export-category-name">{{ category.name }}</span>
+            <span class="category-count">{{ categoryPromptCount(category.id) }} 条</span>
+          </label>
+        </div>
+        <p v-if="exportError" class="category-error" role="alert">{{ exportError }}</p>
+      </div>
+      <footer class="category-footer">
+        <small class="category-summary">
+          共导出 {{ selectedExportPromptCount }} 条提示词
+        </small>
+        <div class="category-footer-actions">
+          <button class="prompt-button" type="button" :disabled="exportingCategories" @click="closeExportDialog">取消</button>
+          <button
+            class="prompt-button accent"
+            type="button"
+            :disabled="exportingCategories || !selectedExportCategoryIds.length"
+            @click="confirmExportCategories"
+          >
+            {{ exportingCategories ? '正在导出…' : '导出所选分类' }}
+          </button>
         </div>
       </footer>
     </dialog>
@@ -799,7 +978,7 @@ const tabId = (id: string | null) => `standard-prompt-tab-${id ?? 'all'}`
 .prompt-view-switch button[aria-pressed=true] { background: var(--surface); color: var(--primary); box-shadow: 0 1px 2px rgba(23, 32, 51, 0.08); }
 .prompt-view-switch button:hover:not(:disabled):not([aria-pressed=true]) { color: var(--ink); }
 .prompt-content-field .prompt-markdown-preview { flex: 1 1 0; min-height: 0; overflow: hidden; }
-.prompt-editor input, .prompt-editor select, .prompt-editor textarea, .category-dialog input { width: 100%; min-width: 0; min-height: 39px; padding: 8px 11px; border: 1px solid var(--line-strong); border-radius: var(--radius-sm); background-color: var(--surface); color: var(--ink); font-weight: 400; }
+.prompt-editor input, .prompt-editor select, .prompt-editor textarea, .category-dialog input:not([type=checkbox]) { width: 100%; min-width: 0; min-height: 39px; padding: 8px 11px; border: 1px solid var(--line-strong); border-radius: var(--radius-sm); background-color: var(--surface); color: var(--ink); font-weight: 400; }
 .prompt-editor select { padding-right: 34px; }
 .prompt-editor textarea.prompt-usage-input { flex: 0 0 auto; height: auto; min-height: 64px; max-height: 160px; resize: vertical; overflow-y: auto; overscroll-behavior: contain; line-height: 1.6; }
 .prompt-content-field textarea { flex: 1 1 0; min-height: 0; height: 100%; resize: none; overflow-y: auto; overscroll-behavior: contain; line-height: 1.8; }
@@ -839,6 +1018,17 @@ const tabId = (id: string | null) => `standard-prompt-tab-${id ?? 'all'}`
 .category-footer { flex-shrink: 0; display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 20px; border-top: 1px solid var(--line); background: var(--surface-soft); }
 .category-summary { color: var(--ink-soft); font-size: 13px; }
 .category-footer-actions { display: inline-flex; align-items: center; gap: 8px; }
+.export-toolbar { flex-shrink: 0; display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.export-select-all { display: inline-flex; align-items: center; gap: 8px; font-size: 13px; font-weight: 600; cursor: pointer; }
+.export-select-all input, .export-category-row input { flex: none; margin: 0; cursor: pointer; }
+.export-selected-summary { font-size: 13px; color: var(--ink-soft); }
+.export-dirty-note { flex-shrink: 0; margin: 0; padding: 8px 10px; border: 1px solid #f4d69c; border-radius: var(--radius-sm); background: #fff9ec; color: #855500; font-size: 13px; }
+.export-category-row { min-height: 42px; padding: 8px 12px; cursor: pointer; }
+.export-category-row.is-selected { background: var(--primary-soft); }
+.export-category-row.is-selected:hover { background: var(--primary-soft); }
+.export-category-row.is-selected .export-category-name { color: var(--primary); font-weight: 600; }
+.export-category-row.is-selected .category-count { background: #ffffffc7; color: var(--primary); }
+.export-category-name { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; }
 @media (max-width: 950px) {
   .prompt-page > .prompt-workspace { grid-template-columns: minmax(160px, 220px) minmax(0, 1fr); gap: 12px; }
   .prompt-row-category { max-width: 68px; }

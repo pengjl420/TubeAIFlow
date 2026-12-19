@@ -40,18 +40,13 @@ def test_v48_preserves_prompts_and_persists_library_changes(tmp_path, monkeypatc
         custom = api.create_prompt(api.PromptCreate(title="标题", content="生成标题。", category_id=category_id), session)["data"]
         custom_key = custom.key
         assert custom.category_id == category_id
-        delete_category = api.CategoryUpdate(expected=categories, categories=categories[:-1])
-        with pytest.raises(HTTPException) as in_use:
-            api.update_categories(delete_category, session)
-        assert in_use.value.status_code == 409
-        session.rollback()
-        assert [row.model_dump() for row in api.list_categories(session)["data"]] == categories
 
         update = api.PromptUpdate(title="标题改写", content="  保留换行。\n", category_id=None)
         saved = api.update_prompt(custom_key, update, session)["data"]
         assert saved.content == "  保留换行。\n"
         saved = api.update_prompt(TRANSCRIPT_PROMPT_KEY, api.PromptUpdate(content="每行一句。"), session)["data"]
         assert saved.category_id == "voice"
+        delete_category = api.CategoryUpdate(expected=categories, categories=categories[:-1])
         assert api.update_categories(delete_category, session)["data"] == categories[:-1]
         assert api.delete_prompt(custom_key, session)["success"]
 
@@ -194,4 +189,190 @@ def test_v78_adds_optional_usage_notes_and_preserves_existing_prompts(tmp_path, 
             created_with_notes.key, api.PromptUpdate(content="更新后的正文", usage_notes="用于生成首章脚本"), session,
         )["data"]
         assert updated.usage_notes == "用于生成首章脚本"
+    engine.dispose()
+
+
+def test_export_and_import_categories_roundtrip_and_auto_suffix_duplicates(tmp_path, monkeypatch):
+    source_engine = create_engine(f"sqlite:///{tmp_path / 'source.db'}")
+    monkeypatch.setattr(database, "engine", source_engine)
+    database.create_db_and_tables()
+
+    with Session(source_engine) as session:
+        existing_cats = [row.model_dump() for row in api.list_categories(session)["data"]]
+        cats = api.update_categories(
+            api.CategoryUpdate(
+                expected=existing_cats,
+                categories=[*existing_cats, {"name": "基督3"}, {"name": "空分类"}],
+            ),
+            session,
+        )["data"]
+        cat_a = next(row for row in cats if row["name"] == "基督3")
+        cat_empty = next(row for row in cats if row["name"] == "空分类")
+
+        api.create_prompt(
+            api.PromptCreate(
+                title="内容大纲策划",
+                usage_notes="先粘贴频道定位",
+                content="# 大纲\n\n第一行\n  缩进保留\n",
+                category_id=cat_a["id"],
+            ),
+            session,
+        )
+        api.create_prompt(
+            api.PromptCreate(
+                title="封面生成",
+                usage_notes="",
+                content="Generate thumbnail.",
+                category_id=cat_a["id"],
+            ),
+            session,
+        )
+
+        # Requesting categories in reverse order still exports in system category order
+        bundle = api.export_categories(
+            api.CategoryExportRequest(category_ids=[cat_empty["id"], cat_a["id"], cat_a["id"]]),
+            session,
+        )["data"]
+        assert bundle["format"] == api.CATEGORY_BUNDLE_FORMAT
+        assert bundle["version"] == api.CATEGORY_BUNDLE_VERSION
+        assert [c["name"] for c in bundle["categories"]] == ["基督3", "空分类"]
+        assert bundle["categories"][0]["prompts"] == [
+            {
+                "title": "内容大纲策划",
+                "usage_notes": "先粘贴频道定位",
+                "content": "# 大纲\n\n第一行\n  缩进保留\n",
+            },
+            {
+                "title": "封面生成",
+                "usage_notes": "",
+                "content": "Generate thumbnail.",
+            },
+        ]
+        assert bundle["categories"][1]["prompts"] == []
+
+        with pytest.raises(HTTPException) as missing:
+            api.export_categories(api.CategoryExportRequest(category_ids=["nonexistent"]), session)
+        assert missing.value.status_code == 404
+    source_engine.dispose()
+
+    # Import into another database
+    target_engine = create_engine(f"sqlite:///{tmp_path / 'target.db'}")
+    monkeypatch.setattr(database, "engine", target_engine)
+    database.create_db_and_tables()
+    monkeypatch.setattr(api, "_current_unix_seconds", lambda: 1797682831)
+
+    with Session(target_engine) as session:
+        first_import = api.import_categories(api.CategoryImportRequest(**bundle), session)["data"]
+        assert [c["name"] for c in first_import["categories"]] == ["基督3", "空分类"]
+        assert first_import["renamed"] == []
+        assert [p["title"] for p in first_import["prompts"]] == ["内容大纲策划", "封面生成"]
+        assert first_import["prompts"][0]["content"] == "# 大纲\n\n第一行\n  缩进保留\n"
+        assert first_import["prompts"][0]["usage_notes"] == "先粘贴频道定位"
+
+        # Importing again with same names automatically appends second-level timestamp suffix
+        second_import = api.import_categories(api.CategoryImportRequest(**bundle), session)["data"]
+        assert [c["name"] for c in second_import["categories"]] == ["基督3_1797682831", "空分类_1797682831"]
+        assert second_import["renamed"] == [
+            {"original": "基督3", "resolved": "基督3_1797682831"},
+            {"original": "空分类", "resolved": "空分类_1797682831"},
+        ]
+
+        # Same-second third import increments timestamp so names remain unique
+        third_import = api.import_categories(api.CategoryImportRequest(**bundle), session)["data"]
+        assert [c["name"] for c in third_import["categories"]] == ["基督3_1797682832", "空分类_1797682832"]
+
+        # Long duplicate category name stays within 30 characters
+        long_name = "这是一个长度刚好等于三十个字符的超长分类名称测试一二三四五六"
+        assert len(long_name) == 30
+        long_bundle = {
+            "format": api.CATEGORY_BUNDLE_FORMAT,
+            "version": api.CATEGORY_BUNDLE_VERSION,
+            "categories": [
+                {"name": long_name, "prompts": []},
+                {"name": long_name, "prompts": []},
+            ],
+        }
+        long_import = api.import_categories(api.CategoryImportRequest(**long_bundle), session)["data"]
+        assert long_import["categories"][0]["name"] == long_name
+        suffixed = long_import["categories"][1]["name"]
+        assert suffixed.endswith("_1797682831")
+        assert len(suffixed) <= 30
+    target_engine.dispose()
+
+
+def test_import_categories_rejects_invalid_payloads_without_partial_writes(tmp_path, monkeypatch):
+    engine = create_engine(f"sqlite:///{tmp_path / 'app.db'}")
+    monkeypatch.setattr(database, "engine", engine)
+    database.create_db_and_tables()
+
+    with Session(engine) as session:
+        before_cats = [row.id for row in api.list_categories(session)["data"]]
+        before_prompts = [row.key for row in api.list_prompts(session)["data"]]
+
+        with pytest.raises(HTTPException) as bad_format:
+            api.import_categories(
+                api.CategoryImportRequest(format="other", version=1, categories=[{"name": "测试", "prompts": []}]),
+                session,
+            )
+        assert bad_format.value.status_code == 400
+
+        with pytest.raises(HTTPException) as bad_name:
+            api.import_categories(
+                api.CategoryImportRequest(
+                    format=api.CATEGORY_BUNDLE_FORMAT,
+                    version=api.CATEGORY_BUNDLE_VERSION,
+                    categories=[{"name": "全部", "prompts": []}],
+                ),
+                session,
+            )
+        assert bad_name.value.status_code == 400
+
+        with pytest.raises(HTTPException) as bad_prompt:
+            api.import_categories(
+                api.CategoryImportRequest(
+                    format=api.CATEGORY_BUNDLE_FORMAT,
+                    version=api.CATEGORY_BUNDLE_VERSION,
+                    categories=[
+                        {"name": "有效分类", "prompts": [{"title": "好", "content": "有效正文"}]},
+                        {"name": "坏分类", "prompts": [{"title": "空内容", "content": "   "}]},
+                    ],
+                ),
+                session,
+            )
+        assert bad_prompt.value.status_code == 400
+
+        assert [row.id for row in api.list_categories(session)["data"]] == before_cats
+        assert [row.key for row in api.list_prompts(session)["data"]] == before_prompts
+    engine.dispose()
+
+
+def test_deleting_category_cascades_to_all_prompts_in_that_category(tmp_path, monkeypatch):
+    engine = create_engine(f"sqlite:///{tmp_path / 'app.db'}", connect_args={"check_same_thread": False})
+    event.listen(engine, "connect", database._enable_sqlite_foreign_keys)
+    monkeypatch.setattr(database, "engine", engine)
+    database.create_db_and_tables()
+
+    with Session(engine) as session:
+        existing_cats = [row.model_dump() for row in api.list_categories(session)["data"]]
+        cats = api.update_categories(
+            api.CategoryUpdate(expected=existing_cats, categories=[*existing_cats, {"name": "待删分类"}]),
+            session,
+        )["data"]
+        target_cat = next(row for row in cats if row["name"] == "待删分类")
+
+        p1 = api.create_prompt(api.PromptCreate(title="提示1", content="内容1", category_id=target_cat["id"]), session)["data"]
+        p2 = api.create_prompt(api.PromptCreate(title="提示2", content="内容2", category_id=target_cat["id"]), session)["data"]
+        uncat = api.create_prompt(api.PromptCreate(title="未分类提示", content="保留内容", category_id=None), session)["data"]
+
+        remaining_cats = api.update_categories(
+            api.CategoryUpdate(expected=cats, categories=[row for row in cats if row["id"] != target_cat["id"]]),
+            session,
+        )["data"]
+        assert all(row["id"] != target_cat["id"] for row in remaining_cats)
+
+        remaining_keys = {row.key for row in api.list_prompts(session)["data"]}
+        assert p1.key not in remaining_keys
+        assert p2.key not in remaining_keys
+        assert uncat.key in remaining_keys
+        assert TRANSCRIPT_PROMPT_KEY in remaining_keys
     engine.dispose()

@@ -8,6 +8,7 @@ vi.mock('vue', async importOriginal => ({
 }))
 vi.mock('../api/shotBooks', () => ({
   listMediaBatches: vi.fn(), getMediaBatch: vi.fn(), updateMediaBatch: vi.fn(), clearExportCache: vi.fn(),
+  createMediaBatch: vi.fn(), getDefaultShotConnection: vi.fn(),
 }))
 
 afterEach(() => {
@@ -64,4 +65,43 @@ it('shows the actual export path and only offers an existing previous movie afte
   expect(downloadLabel({ ...details, status: 'merging', video_available: true })).toBe('')
   expect(downloadLabel({ ...details, status: 'succeeded', video_available: false })).toBe('')
   expect(downloadLabel({ ...details, status: 'succeeded', video_available: true })).toBe('下载 MP4')
+})
+
+it('reuses request_id on retry for identical payload and rotates it when options change', async () => {
+  const details = { id: 'batch-1', status: 'queued', paused: false } as api.MediaBatchDetails
+  vi.mocked(api.listMediaBatches).mockResolvedValue([])
+  vi.mocked(api.getMediaBatch).mockResolvedValue(details)
+  vi.mocked(api.getDefaultShotConnection).mockResolvedValue({
+    port: 8188,
+    image_workflow_path: 'img.json',
+    video_configured: true,
+  } as api.ShotImageConnection)
+  const state = useShotMediaBatches({
+    book: ref({
+      book: { id: 'book' },
+      shots: [{ shot_id: 'S001' }, { shot_id: 'S002' }],
+    } as api.BookDetails),
+    batchMode: ref(true),
+    dirty: ref(false),
+    assetBusy: ref(false),
+    deleting: ref(false),
+  })
+  await Promise.all([state.refreshBatchConfig(), state.refreshBatches()])
+
+  vi.mocked(api.createMediaBatch).mockRejectedValueOnce(new Error('network'))
+  expect(await state.submitBatch({ lowCpu: false, useLinkedNarration: false, linkProduction: true })).toBe(false)
+  const firstRequestId = vi.mocked(api.createMediaBatch).mock.calls[0][1].request_id
+
+  vi.mocked(api.createMediaBatch).mockResolvedValueOnce(details)
+  expect(await state.submitBatch({ lowCpu: false, useLinkedNarration: false, linkProduction: true })).toBe(true)
+  expect(vi.mocked(api.createMediaBatch).mock.calls[1][1].request_id).toBe(firstRequestId)
+
+  vi.mocked(api.createMediaBatch).mockResolvedValueOnce(details)
+  expect(await state.submitBatch({ shotIds: ['S001'], lowCpu: true, useLinkedNarration: true, linkProduction: false })).toBe(true)
+  const thirdCall = vi.mocked(api.createMediaBatch).mock.calls[2][1]
+  expect(thirdCall.request_id).not.toBe(firstRequestId)
+  expect(thirdCall.shot_ids).toEqual(['S001'])
+  expect(thirdCall.low_cpu).toBe(true)
+  expect(thirdCall.use_linked_narration).toBe(false)
+  expect(thirdCall.link_production).toBe(false)
 })

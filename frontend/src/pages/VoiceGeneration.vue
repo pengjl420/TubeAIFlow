@@ -1,10 +1,11 @@
 <script setup lang="ts">
 import { generationTime } from '../utils/voiceTime'
+import { loadEnglishSegmentMode, saveEnglishSegmentMode, type EnglishSegmentMode } from '../utils/voicePreferences'
 import { AudioLines as EmptyIcon } from 'lucide-vue-next'
 import ListEmpty from '../components/common/ListEmpty.vue'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { onBeforeRouteLeave, useRoute } from 'vue-router'
-import { AudioLines, CheckCircle2, ChevronLeft, ChevronRight, Clock3, Copy, Download, FileText, Loader2, MoreVertical, Pause, Pencil, Play, Plus, RefreshCw, RotateCcw, Trash2, X, XCircle } from 'lucide-vue-next'
+import { AlertTriangle, AudioLines, CheckCircle2, ChevronLeft, ChevronRight, Clock3, Cloud, Copy, Cpu, Download, FileText, Loader2, MoreVertical, Pause, Pencil, Play, Plus, RefreshCw, RotateCcw, Trash2, X, XCircle } from 'lucide-vue-next'
 import { listReader } from '../api/listCache'
 import BatchActionBar from '../components/common/BatchActionBar.vue'
 import ListSkeleton from '../components/common/ListSkeleton.vue'
@@ -36,7 +37,7 @@ import {
   type VoiceGenerationTask,
 } from '../api/voiceGeneration'
 import { getDefaultShotConnection } from '../api/shotBooks'
-import { createPlanAndGenerateAudio, generatePlanAudio, listVideoPlans, previewTranscript, type TranscriptPreview, type VideoPlanSummary } from '../api/videoPlans'
+import { createPlanAndGenerateAudio, previewTranscript, type TranscriptPreview } from '../api/videoPlans'
 import { activeProgress, cloudProgress, searchTranscripts } from '../api/voiceGeneration'
 import { ApiError } from '../api/client'
 import { confirmAction, dismissToast, showToast, type ToastOptions } from '../services/feedback'
@@ -44,7 +45,6 @@ import { confirmAction, dismissToast, showToast, type ToastOptions } from '../se
 const route = useRoute()
 const releaseDateDialog = ref<InstanceType<typeof ReleaseDateDialog>>()
 const trackProduction = ref(true)
-const releaseDate = ref<string | null>(null)
 const newReleaseDateDefault = ref(releaseDateFromToday(2))
 const newReleaseDateSelection = ref<string | null>()
 const newReleaseDate = computed({
@@ -54,11 +54,29 @@ const newReleaseDate = computed({
 const newReleaseDateBase = computed(() => newReleaseDate.value || releaseDateFromToday(0))
 const previousReleaseDate = computed(() => shiftReleaseDate(newReleaseDateBase.value, -1))
 const nextReleaseDate = computed(() => shiftReleaseDate(newReleaseDateBase.value, 1))
+const weekdays = ['周日', '周一', '周二', '周三', '周四', '周五', '周六']
+const newReleaseDateLabel = computed(() => {
+  const tag = newReleaseDate.value
+  if (!tag || !/^[0-9]{8}$/.test(tag)) return '未设置'
+  const target = new Date(Number(tag.slice(0, 4)), Number(tag.slice(4, 6)) - 1, Number(tag.slice(6, 8)))
+  if (Number.isNaN(target.getTime())) return ''
+  const now = releaseCalendar.value
+  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate())
+  const diffDays = Math.round((target.getTime() - today.getTime()) / 86_400_000)
+  const weekday = weekdays[target.getDay()]
+  if (diffDays === 0) return `今天 · ${weekday}`
+  if (diffDays === 1) return `明天 · ${weekday}`
+  if (diffDays === 2) return `后天 · ${weekday}`
+  if (diffDays === -1) return `昨天 · ${weekday}`
+  return weekday
+})
 const releaseDateFilter = ref('')
 const releaseCalendar = ref(new Date())
 const voices = ref<VoiceProfile[]>([])
 const tasks = ref<VoiceGenerationTask[]>([])
 const voiceProfileId = ref('')
+const selectedVoice = computed(() => voices.value.find(voice => voice.id === voiceProfileId.value))
+const cloudCompatibleVoices = computed(() => voices.value.filter(voice => voice.tts_engine === 'qwen3_tts' && voice.language === 'en-US'))
 const executionKey = 'tube.voice.execution'
 const execution = ref<'local' | 'cloud'>('local')
 try {
@@ -70,26 +88,26 @@ watch(execution, value => {
   try {
     localStorage.setItem(executionKey, value)
   } catch {
-    // The current selection still applies to both forms.
+    // The current selection still applies for this session.
   }
 })
+const cloudVoiceIncompatible = computed(() => execution.value === 'cloud'
+  && !!selectedVoice.value
+  && (selectedVoice.value.tts_engine !== 'qwen3_tts' || selectedVoice.value.language !== 'en-US'))
 const text = ref('')
 const planDrawer = ref<HTMLDialogElement | null>(null)
 const planDrawerHeading = ref<HTMLElement | null>(null)
-const planDrawerView = ref<'new' | 'saved'>('new')
 const drawerError = ref('')
 const historyPanel = ref<HTMLElement | null>(null)
 const title = ref('')
-const plans = ref<VideoPlanSummary[]>([])
-const selectedPlanId = ref('')
 const outputFilename = ref('')
+const customFilenameOpen = ref(false)
+const filenameInput = ref<HTMLInputElement | null>(null)
 const submitting = ref(false)
 const loading = ref(false)
 const voiceLoading = ref(false)
-const planLoading = ref(false)
 const taskError = ref('')
 const voiceError = ref('')
-const planError = ref('')
 const taskConfirming = ref(false)
 type TaskPanel = 'segments' | 'details'
 const taskDrawer = ref<HTMLDialogElement | null>(null)
@@ -125,7 +143,6 @@ let pollTimer: number | undefined
 let pageRevision = 0
 let mounted = false
 let taskRequest: Promise<void> | null = null
-let plansRevision = 0
 let lastToastId: number | undefined
 
 function notify(options: ToastOptions) {
@@ -140,20 +157,32 @@ function notifyError(cause: unknown, title: string) {
 const splitLines = (value: string) => value.split(/\r\n|[\n\r\v\f\x1c-\x1e\x85\u2028\u2029]/).map(line => line.trim()).filter(Boolean)
 const transcriptLines = computed(() => splitLines(text.value))
 const transcriptLength = computed(() => Array.from(text.value).length)
+const isChineseTranscript = computed(() => /[\p{Script=Han}]/u.test(text.value))
+const isEnglishTranscript = computed(() => !isChineseTranscript.value && /[A-Za-z]/.test(text.value))
+const transcriptWordCount = computed(() => text.value.trim() ? text.value.trim().split(/\s+/).length : 0)
 const preview = ref<TranscriptPreview | null>(null)
+const previewLoading = ref(false)
 const previewError = ref('')
 const previewCanRetry = ref(false)
 const previewSource = ref('')
-const englishMode = ref<'auto' | 'lines'>('auto')
+const englishMode = ref<EnglishSegmentMode>(loadEnglishSegmentMode())
+watch(englishMode, value => {
+  saveEnglishSegmentMode(value)
+})
 const previewRevision = ref(0)
 const currentPreview = computed(() => previewSource.value === text.value ? preview.value : null)
+const shortSegmentCount = computed(() => currentPreview.value?.segments.filter(segment => segment.word_count != null && segment.word_count < 250).length ?? 0)
 
 watch([text, englishMode, previewRevision], ([transcript, mode], _, onCleanup) => {
   preview.value = null
   previewError.value = ''
   previewCanRetry.value = false
   previewSource.value = ''
-  if (!transcriptLines.value.length) return
+  if (!transcriptLines.value.length) {
+    previewLoading.value = false
+    return
+  }
+  previewLoading.value = true
   const controller = new AbortController()
   const timer = window.setTimeout(async () => {
     try {
@@ -161,18 +190,21 @@ watch([text, englishMode, previewRevision], ([transcript, mode], _, onCleanup) =
       if (!controller.signal.aborted) {
         preview.value = result
         previewSource.value = transcript
+        previewLoading.value = false
       }
     } catch (error) {
       if (!controller.signal.aborted) {
         previewError.value = message(error, '分段预览失败，请重试。')
         previewCanRetry.value = !(error instanceof ApiError && error.status === 400)
         previewSource.value = transcript
+        previewLoading.value = false
       }
     }
   }, 250)
   onCleanup(() => {
     window.clearTimeout(timer)
     controller.abort()
+    previewLoading.value = false
   })
 })
 const videoExtension = /\.(mp4|mov|mkv|webm|avi|m4v)$/i
@@ -195,9 +227,19 @@ const filenameError = computed(() => {
   if (normalizedFilename.value.length > 200) return '加上 .wav 后，文件名不能超过 200 个字符。'
   return ''
 })
+const showFilenameInput = computed(() => customFilenameOpen.value || !!outputFilename.value.trim() || !!filenameError.value)
+function openCustomFilename() {
+  customFilenameOpen.value = true
+  void nextTick(() => filenameInput.value?.focus())
+}
+function resetCustomFilename() {
+  outputFilename.value = ''
+  customFilenameOpen.value = false
+}
 const validation = computed(() => {
   if (!title.value.trim()) return '请填写视频标题。'
-  if (!voices.value.some(voice => voice.id === voiceProfileId.value)) return '请选择参考音色。'
+  if (!selectedVoice.value) return '请选择参考音色。'
+  if (cloudVoiceIncompatible.value) return '云 GPU 配音需要英文 Qwen3-TTS 音色。'
   if (filenameError.value) return filenameError.value
   if (!transcriptLines.value.length) return '请粘贴或输入已分段的逐字稿。'
 
@@ -205,7 +247,18 @@ const validation = computed(() => {
   if (!currentPreview.value) return '正在计算配音分段。'
   return ''
 })
-const selectedPlan = computed(() => plans.value.find(plan => plan.id === selectedPlanId.value))
+const planFooterStatus = computed<{ tone: 'muted' | 'warning' | 'error' | 'ready'; text: string }>(() => {
+  if (filenameError.value) return { tone: 'error', text: '请先修正输出文件名' }
+  if (cloudVoiceIncompatible.value) return { tone: 'warning', text: '所选音色不支持云 GPU 配音' }
+  const missing: string[] = []
+  if (!title.value.trim()) missing.push('视频标题')
+  if (!selectedVoice.value) missing.push('参考音色')
+  if (!transcriptLines.value.length) missing.push('逐字稿')
+  if (missing.length) return { tone: 'muted', text: `待填写：${missing.join('、')}` }
+  if (previewSource.value === text.value && previewError.value) return { tone: 'error', text: '逐字稿分段校验未通过' }
+  if (previewLoading.value || !currentPreview.value) return { tone: 'muted', text: '正在计算配音分段…' }
+  return { tone: 'ready', text: `已就绪 · 共 ${currentPreview.value.segments.length} 段` }
+})
 const readTasks = listReader('voice', listVoiceGenerationTasks)
 const detailTask = ref<VoiceGenerationTask>()
 const detailError = ref('')
@@ -254,7 +307,6 @@ const statusCounts = computed(() => {
 const activeCount = computed(() => statusCounts.value.running + statusCounts.value.queued)
 const subtitlesPending = computed(() => tasks.value.some(task => task.subtitle_status === 'pending' || task.subtitle_status === 'cloud_queued'))
 const operationBusy = computed(() => !!operatingTaskId.value || taskConfirming.value || batchDeleting.value)
-const planTask = computed(() => tasks.value.find(task => task.id === selectedPlan.value?.task_id))
 const compareVoiceTasks = compareByReleaseDate<VoiceGenerationTask>(task => task.status === 'completed')
 const filteredTasks = computed(() => {
   const query = taskSearch.value.trim().toLocaleLowerCase()
@@ -374,23 +426,6 @@ async function loadVoices() {
     voiceError.value = message(cause, '音色加载失败')
   } finally {
     voiceLoading.value = false
-  }
-}
-
-async function loadPlans() {
-  if (planLoading.value) return
-  planLoading.value = true
-  const revision = plansRevision
-  try {
-    const items = await listVideoPlans()
-    if (revision !== plansRevision) return
-    plans.value = items
-    if (!selectedPlan.value) selectedPlanId.value = items.find(plan => !plan.task_id)?.id ?? items[0]?.id ?? ''
-    planError.value = ''
-  } catch (cause) {
-    planError.value = message(cause, '视频计划加载失败')
-  } finally {
-    planLoading.value = false
   }
 }
 
@@ -540,10 +575,9 @@ function dismissTaskMenu(event: Event) {
     !taskMenuTrigger?.parentElement?.contains(event.target)) closeTaskMenu()
 }
 
-function openPlanDrawer(view: 'new' | 'saved') {
+function openPlanDrawer() {
   if (submitting.value) return
-  if (view === 'new') newReleaseDateDefault.value = releaseDateFromToday(2)
-  planDrawerView.value = view
+  newReleaseDateDefault.value = releaseDateFromToday(2)
   drawerError.value = ''
   if (!planDrawer.value?.open) planDrawer.value?.showModal()
   void nextTick(() => planDrawerHeading.value?.focus())
@@ -577,19 +611,14 @@ function closePlanDrawer() {
   if (!submitting.value) planDrawer.value?.close()
 }
 
-function showPlanTask(id: string) {
-  planDrawer.value?.close()
-  revealTask(id)
-}
-
-async function submitTask(plan?: VideoPlanSummary) {
-  if (submitting.value || (plan ? !!plan.task_id : !!validation.value)) return
+async function submitTask() {
+  if (submitting.value || !!validation.value) return
   submitting.value = true
   drawerError.value = ''
   try {
     let cloudPort: number | undefined
     if (execution.value === 'cloud') {
-      const profile = plan ?? voices.value.find(voice => voice.id === voiceProfileId.value)
+      const profile = selectedVoice.value
       if (profile?.tts_engine !== 'qwen3_tts' || profile.language !== 'en-US') {
         drawerError.value = '云 GPU 配音需要英文 Qwen3-TTS 音色。'
         return
@@ -600,7 +629,7 @@ async function submitTask(plan?: VideoPlanSummary) {
         return
       }
     }
-    const task = plan ? await generatePlanAudio(plan.id, cloudPort, trackProduction.value, releaseDate.value) : await createPlanAndGenerateAudio({
+    const task = await createPlanAndGenerateAudio({
       cloud_port: cloudPort,
       track_production: trackProduction.value,
       release_date: newReleaseDate.value,
@@ -611,36 +640,16 @@ async function submitTask(plan?: VideoPlanSummary) {
       output_filename: normalizedFilename.value,
     })
     trackProduction.value = true
-    releaseDate.value = null
     pageRevision++
-    plansRevision++
-    if (plan) {
-      plans.value = plans.value.map(item => item.id === plan.id ? { ...item, task_id: task.id } : item)
-    } else {
-      newReleaseDateSelection.value = undefined
-      title.value = ''
-      text.value = ''
-      outputFilename.value = ''
-      if (task.plan_id) {
-        const createdPlan = {
-          id: task.plan_id,
-          title: task.video_title || task.output_filename,
-          task_id: task.id,
-          voice_profile_name: task.voice_profile_name,
-          output_filename: task.output_filename,
-        }
-        plans.value = [createdPlan, ...plans.value.filter(item => item.id !== createdPlan.id)]
-        selectedPlanId.value = createdPlan.id
-      }
-    }
+    newReleaseDateSelection.value = undefined
+    title.value = ''
+    text.value = ''
+    outputFilename.value = ''
+    customFilenameOpen.value = false
     tasks.value = [task, ...tasks.value.filter(item => item.id !== task.id)]
-    if (plan) {
-      showPlanTask(task.id)
-    } else {
-      planDrawer.value?.close()
-      clearFilters()
-      focusHistory()
-    }
+    planDrawer.value?.close()
+    clearFilters()
+    focusHistory()
     void refreshAfterMutation()
     notify({
       title: `已提交 ${taskSegmentCount(task)} 个分段`,
@@ -756,12 +765,10 @@ async function deleteTask(task: VoiceGenerationTask) {
   try {
     await deleteVoiceGenerationTask(task.id)
     pageRevision++
-    plansRevision++
     tasks.value = tasks.value.filter(item => item.id !== task.id)
     removeSelectedTaskIds([task.id])
     delete segmentPages.value[task.id]
     if (taskSearch.value === task.id) clearFilters()
-    plans.value = plans.value.map(plan => plan.task_id === task.id ? { ...plan, task_id: null } : plan)
     notify({ title: '任务已删除', description: '生成文件（如有）已移入系统回收站。', tone: 'success' })
   } catch (err) {
     notifyError(err, '删除任务失败')
@@ -790,11 +797,9 @@ async function deleteSelectedTasks() {
     const deletedSet = new Set(result.deleted)
     if (deletedSet.size) {
       pageRevision++
-      plansRevision++
       tasks.value = tasks.value.filter(item => !deletedSet.has(item.id))
       for (const id of deletedSet) delete segmentPages.value[id]
       if (deletedSet.has(taskSearch.value)) clearFilters()
-      plans.value = plans.value.map(plan => plan.task_id && deletedSet.has(plan.task_id) ? { ...plan, task_id: null } : plan)
       removeSelectedTaskIds(result.deleted)
     }
     if (result.failed.length) {
@@ -852,7 +857,7 @@ watch(totalPages, value => { if (taskPage.value > value) taskPage.value = value 
 
 onBeforeRouteLeave(async () => {
   if (submitting.value) return false
-  if (!title.value.trim() && !text.value.trim() && !outputFilename.value.trim() && !releaseDate.value && newReleaseDateSelection.value === undefined) return true
+  if (!title.value.trim() && !text.value.trim() && !outputFilename.value.trim() && newReleaseDateSelection.value === undefined) return true
   const drawerWasOpen = planDrawer.value?.open
   const previousTask = drawerTask.value
   const previousPanel = taskPanel.value
@@ -865,14 +870,14 @@ onBeforeRouteLeave(async () => {
     tone: 'danger',
   })
   if (!confirmed) {
-    if (drawerWasOpen) openPlanDrawer(planDrawerView.value)
+    if (drawerWasOpen) openPlanDrawer()
     else if (previousTask && tasks.value.some(task => task.id === previousTask.id)) openTaskDrawer(previousTask, previousPanel)
   }
   return confirmed
 })
 
 function protectDraft(event: BeforeUnloadEvent) {
-  if (submitting.value || title.value.trim() || text.value.trim() || outputFilename.value.trim() || releaseDate.value || newReleaseDateSelection.value !== undefined) {
+  if (submitting.value || title.value.trim() || text.value.trim() || outputFilename.value.trim() || newReleaseDateSelection.value !== undefined) {
     event.preventDefault()
     event.returnValue = true
   }
@@ -882,7 +887,6 @@ function refreshOnReturn() {
   if (document.hidden) return
   releaseCalendar.value = new Date()
   void refreshTasks()
-  void loadPlans()
   void loadVoices()
 }
 
@@ -897,7 +901,6 @@ watch(() => route.query.task, () => { if (mounted) void openLinkedTask() })
 onMounted(() => {
   mounted = true
   void loadVoices()
-  void loadPlans()
   void openLinkedTask()
   pollTimer = window.setInterval(() => {
     if (document.hidden) return
@@ -934,7 +937,7 @@ onBeforeUnmount(() => {
         <button class="taf-list-action" type="button" aria-label="刷新" title="刷新" :disabled="loading" @click="refreshTasks(true)">
           <RefreshCw :size="15" aria-hidden="true" /><span>刷新</span>
         </button>
-        <button class="taf-list-action primary" type="button" aria-label="新建视频计划" title="新建视频计划" aria-haspopup="dialog" @click="openPlanDrawer('new')">
+        <button class="taf-list-action primary" type="button" aria-label="新建视频计划" title="新建视频计划" aria-haspopup="dialog" @click="openPlanDrawer()">
           <Plus :size="16" aria-hidden="true" /><span>新建视频计划</span>
         </button>
       </div>
@@ -966,7 +969,7 @@ onBeforeUnmount(() => {
       </div>
       <ListSkeleton v-if="!tasks.length && loading && !taskError" label="正在加载生成记录…" />
       <ListEmpty v-else-if="!tasks.length && !taskError" :icon="EmptyIcon" title="还没有配音任务"
-        action="创建第一个计划" @action="openPlanDrawer('new')">
+        action="创建第一个计划" @action="openPlanDrawer()">
         选择音色并粘贴逐字稿，生成后可在这里试听配音、下载音频和字幕。
       </ListEmpty>
       <div v-else-if="tasks.length && !pagedTasks.length" class="empty" role="status">没有符合筛选条件的配音任务。<button type="button" @click="clearFilters">清除全部筛选</button></div>
@@ -1087,147 +1090,166 @@ onBeforeUnmount(() => {
     <dialog ref="planDrawer" class="voice-plan-drawer taf-drawer" aria-labelledby="voice-plan-drawer-title"
       @cancel.prevent="closePlanDrawer" @click.self="isDrawerBackdropClick($event) && closePlanDrawer()">
       <header class="plan-drawer-header taf-drawer-header">
-        <h2 id="voice-plan-drawer-title" ref="planDrawerHeading" tabindex="-1">{{ planDrawerView === 'new' ? '新建视频计划' : '提交配音' }}</h2>
+        <div>
+          <h2 id="voice-plan-drawer-title" ref="planDrawerHeading" tabindex="-1">新建视频计划</h2>
+          <p>配置标题、音色与逐字稿，提交后将自动分段并生成配音</p>
+        </div>
         <button class="voice-button square compact" type="button" aria-label="关闭视频计划" :disabled="submitting" @click="closePlanDrawer"><X :size="18" /></button>
       </header>
-      <form v-if="planDrawerView === 'new'" class="drawer-form" @submit.prevent="submitTask()">
+      <form class="drawer-form" @submit.prevent="submitTask()" @keydown.ctrl.enter.prevent="submitTask()" @keydown.meta.enter.prevent="submitTask()">
         <div class="plan-drawer-body plan-content">
           <p v-if="drawerError" class="inline-message warning" role="alert">{{ drawerError }}</p>
-          <fieldset class="plan-fields form-card" :disabled="submitting">
-            <label class="plan-field wide">
-              <span>视频标题</span>
-              <input v-model="title" required maxlength="200" placeholder="输入视频标题" />
-            </label>
-            <div class="plan-field">
-              <div class="field-heading">
-                <label for="voice-profile">参考音色</label>
-                <RouterLink to="/voices">音色中心</RouterLink>
+          <fieldset class="form-card plan-meta-card" :disabled="submitting">
+            <div class="plan-field wide">
+              <label for="plan-video-title">视频标题<span class="required-mark" aria-hidden="true">*</span></label>
+              <input id="plan-video-title" v-model="title" required maxlength="200" placeholder="输入视频标题，用于任务展示与默认文件名" />
+              <div v-if="!showFilenameInput" class="filename-inline-preview">
+                <span>输出文件：<code>{{ defaultFilename }}</code></span>
+                <button type="button" class="text-action-btn" @click="openCustomFilename">自定义</button>
               </div>
-              <select id="voice-profile" v-model="voiceProfileId" required :disabled="!voices.length">
-                <option value="" disabled>{{ voiceLoading && !voices.length ? '正在加载音色…' : voices.length ? '请选择参考音色' : '暂无可用音色' }}</option>
-                <option v-for="voice in voices" :key="voice.id" :value="voice.id">{{ voice.name }} · {{ voiceTagText(voice.tts_engine, voice.language) }}</option>
-              </select>
-              <div v-if="voiceError" class="inline-message warning" role="status">
-                <span>{{ voiceError }}</span><button class="voice-button" type="button" @click="loadVoices">重试</button>
-              </div>
-              <small v-else-if="!voiceLoading && !voices.length">请先在音色中心创建音色。</small>
-            </div>
-            <label class="plan-field">
-              <span>输出文件名</span>
-              <input v-model="outputFilename" maxlength="200" :placeholder="defaultFilename"
-                :aria-describedby="filenameError ? 'filename-hint' : undefined" :aria-invalid="!!filenameError" />
-              <small v-if="filenameError" id="filename-hint" class="invalid">{{ filenameError }}</small>
-            </label>
-            <div class="plan-field">
-              <label for="new-plan-release-date">发布日期</label>
-              <div class="plan-release-controls">
-                <button class="voice-button square" type="button" aria-label="上一天" title="上一天"
-                  :disabled="!previousReleaseDate" @click="previousReleaseDate && (newReleaseDate = previousReleaseDate)">
-                  <ChevronLeft :size="16" aria-hidden="true" />
-                </button>
-                <ReleaseDateInput id="new-plan-release-date" v-model="newReleaseDate" />
-                <button class="voice-button square" type="button" aria-label="下一天" title="下一天"
-                  :disabled="!nextReleaseDate" @click="nextReleaseDate && (newReleaseDate = nextReleaseDate)">
-                  <ChevronRight :size="16" aria-hidden="true" />
-                </button>
+              <div v-else class="filename-custom-box">
+                <div class="field-heading">
+                  <label for="plan-output-filename">输出文件名</label>
+                  <button type="button" class="text-action-btn" @click="resetCustomFilename">恢复默认</button>
+                </div>
+                <input id="plan-output-filename" ref="filenameInput" v-model="outputFilename" maxlength="200" :placeholder="defaultFilename"
+                  :aria-describedby="filenameError ? 'filename-hint' : undefined" :aria-invalid="!!filenameError" />
+                <small v-if="filenameError" id="filename-hint" class="invalid">{{ filenameError }}</small>
               </div>
             </div>
-            <label class="plan-field">
-              <span>TTS 执行位置</span>
-              <select v-model="execution">
-                <option value="local">本地配音</option>
-                <option value="cloud">云 GPU（英文 Qwen3-TTS）</option>
-              </select>
-            </label>
+
+            <div class="plan-field wide">
+              <span id="execution-label" class="field-label">TTS 执行位置</span>
+              <div class="execution-switch" role="radiogroup" aria-labelledby="execution-label">
+                <button type="button" role="radio" :aria-checked="execution === 'local'"
+                  class="execution-option" :class="{ active: execution === 'local' }" @click="execution = 'local'">
+                  <Cpu :size="16" aria-hidden="true" />
+                  <span>
+                    <strong>本地配音</strong>
+                    <small>本机推理，支持全部音色</small>
+                  </span>
+                </button>
+                <button type="button" role="radio" :aria-checked="execution === 'cloud'"
+                  class="execution-option" :class="{ active: execution === 'cloud' }" @click="execution = 'cloud'">
+                  <Cloud :size="16" aria-hidden="true" />
+                  <span>
+                    <strong>云 GPU 配音</strong>
+                    <small>英文 Qwen3-TTS 加速</small>
+                  </span>
+                </button>
+              </div>
+            </div>
+
+            <div class="plan-fields-row">
+              <div class="plan-field">
+                <div class="field-heading">
+                  <label for="voice-profile">参考音色<span class="required-mark" aria-hidden="true">*</span></label>
+                  <RouterLink to="/voices" class="text-action-link">音色中心</RouterLink>
+                </div>
+                <select id="voice-profile" v-model="voiceProfileId" required :disabled="!voices.length" :aria-invalid="cloudVoiceIncompatible">
+                  <option value="" disabled>{{ voiceLoading && !voices.length ? '正在加载音色…' : voices.length ? '请选择参考音色' : '暂无可用音色' }}</option>
+                  <option v-for="voice in voices" :key="voice.id" :value="voice.id">{{ voice.name }} · {{ voiceTagText(voice.tts_engine, voice.language) }}</option>
+                </select>
+                <div v-if="voiceError" class="inline-message warning" role="status">
+                  <span>{{ voiceError }}</span><button class="voice-button compact" type="button" @click="loadVoices">重试</button>
+                </div>
+                <small v-else-if="!voiceLoading && !voices.length">请先在音色中心创建音色。</small>
+              </div>
+
+              <div class="plan-field">
+                <div class="field-heading">
+                  <label for="new-plan-release-date">发布日期</label>
+                  <span v-if="newReleaseDateLabel" class="date-relative-badge">{{ newReleaseDateLabel }}</span>
+                </div>
+                <div class="plan-release-stepper">
+                  <button class="stepper-btn" type="button" aria-label="上一天" title="上一天"
+                    :disabled="!previousReleaseDate" @click="previousReleaseDate && (newReleaseDate = previousReleaseDate)">
+                    <ChevronLeft :size="15" aria-hidden="true" />
+                  </button>
+                  <ReleaseDateInput id="new-plan-release-date" v-model="newReleaseDate" />
+                  <button class="stepper-btn" type="button" aria-label="下一天" title="下一天"
+                    :disabled="!nextReleaseDate" @click="nextReleaseDate && (newReleaseDate = nextReleaseDate)">
+                    <ChevronRight :size="15" aria-hidden="true" />
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <div v-if="cloudVoiceIncompatible" class="compat-banner" role="alert">
+              <AlertTriangle :size="15" aria-hidden="true" />
+              <div class="compat-body">
+                <span>云 GPU 仅支持英文 Qwen3-TTS 音色，当前所选音色不兼容。</span>
+                <div class="compat-actions">
+                  <button v-if="cloudCompatibleVoices.length" type="button" class="compat-btn primary"
+                    @click="voiceProfileId = cloudCompatibleVoices[0].id">选用 {{ cloudCompatibleVoices[0].name }}</button>
+                  <button type="button" class="compat-btn" @click="execution = 'local'">改用本地配音</button>
+                </div>
+              </div>
+            </div>
           </fieldset>
-          <fieldset class="form-card" :disabled="submitting">
+
+          <fieldset class="form-card plan-transcript-card" :disabled="submitting">
             <div class="plan-field">
-              <div class="field-heading">
-                <label for="voice-transcript">逐字稿</label>
+              <div class="transcript-header">
+                <label for="voice-transcript">逐字稿<span class="required-mark" aria-hidden="true">*</span></label>
+                <div class="transcript-tools">
+                  <div v-if="!isChineseTranscript" class="segment-mode-switch" role="radiogroup" aria-label="逐字稿分段方式">
+                    <button type="button" role="radio" :aria-checked="englishMode === 'auto'"
+                      class="segment-mode-option" :class="{ active: englishMode === 'auto' }" @click="englishMode = 'auto'">
+                      自动分段（250～400 词）
+                    </button>
+                    <button type="button" role="radio" :aria-checked="englishMode === 'lines'"
+                      class="segment-mode-option" :class="{ active: englishMode === 'lines' }" @click="englishMode = 'lines'">
+                      按行手动分段
+                    </button>
+                  </div>
+                  <button v-if="text.length" type="button" class="text-action-btn" @click="text = ''">清空</button>
+                </div>
               </div>
-              <label v-if="!/[\p{Script=Han}]/u.test(text) && /[A-Za-z]/.test(text)">英文分段
-                <select v-model="englishMode"><option value="auto">自动分段（250～400 词）</option><option value="lines">按行手动分段</option></select>
-              </label>
               <textarea id="voice-transcript" v-model="text" required aria-describedby="transcript-hint transcript-count"
                 :aria-invalid="!!previewError" placeholder="粘贴逐字稿，可按自然段换行。" />
               <div class="editor-footer">
-                <small id="transcript-hint" :class="{ invalid: !!previewError }">{{ previewError || (/[\p{Script=Han}]/u.test(text) ? '中文逐字稿会优先按换行和标点自动分段。' : englishMode === 'lines' ? '每个非空行生成一个分段。' : '英文稿用空行区分自然段，自动分段优先保留完整段落。') }}</small>
-                <small id="transcript-count">{{ transcriptLength.toLocaleString() }} 字符</small>
+                <small id="transcript-hint" :class="{ invalid: !!previewError }">{{ previewError || (isChineseTranscript ? '中文逐字稿会优先按换行和标点自动分段。' : englishMode === 'lines' ? '每个非空行生成一个分段。' : '英文稿用空行区分自然段，自动分段优先保留完整段落。') }}</small>
+                <div class="editor-metrics">
+                  <small id="transcript-count">{{ isEnglishTranscript ? `${transcriptWordCount.toLocaleString()} 词 · ` : '' }}{{ transcriptLength.toLocaleString() }} 字符</small>
+                  <span v-if="previewLoading" class="segment-pill loading"><Loader2 class="spin" :size="12" aria-hidden="true" /> 计算分段…</span>
+                  <span v-else-if="currentPreview" class="segment-pill" :class="{ warn: shortSegmentCount > 0 }">共 {{ currentPreview.segments.length }} 段<template v-if="shortSegmentCount"> · {{ shortSegmentCount }} 段偏短</template></span>
+                </div>
               </div>
             </div>
+            <button v-if="previewCanRetry" class="voice-button compact retry-preview-btn" type="button" @click="previewRevision++">重试分段预览</button>
+            <details v-if="currentPreview" class="disclosure segment-preview">
+              <summary><ChevronRight :size="15" /> 预览分段 <span>{{ currentPreview.segments.length }} 段</span></summary>
+              <ol>
+                <li v-for="(segment, index) in currentPreview.segments" :key="index">
+                  <span aria-hidden="true">{{ index + 1 }}</span>
+                  <div><small>{{ segment.word_count == null ? segment.character_count + " 字符" : segment.word_count + " 词" }}{{ segment.word_count != null && segment.word_count < 250 ? " · 不足 250 词" : "" }}</small><div class="segment-transcript">{{ segment.text }}</div></div>
+                </li>
+              </ol>
+            </details>
           </fieldset>
-          <button v-if="previewCanRetry" class="voice-button" type="button" @click="previewRevision++">重试分段预览</button>
-          <details v-if="currentPreview" class="disclosure segment-preview form-card">
-            <summary><ChevronRight :size="15" /> 预览分段 <span>{{ currentPreview.segments.length }} 段</span></summary>
-            <ol>
-              <li v-for="(segment, index) in currentPreview.segments" :key="index">
-                <span aria-hidden="true">{{ index + 1 }}</span>
-                <div><small>{{ segment.word_count == null ? segment.character_count + " 字符" : segment.word_count + " 词" }}{{ segment.word_count != null && segment.word_count < 250 ? " · 不足 250 词" : "" }}</small><div class="segment-transcript">{{ segment.text }}</div></div>
-              </li>
-            </ol>
-          </details>
         </div>
-        <label class="production-option">
-          <input v-model="trackProduction" type="checkbox" role="switch" :disabled="submitting" />
-          <span>同步到制作管理 <small>开启后，提交配音时自动建立制作记录。</small></span>
-        </label>
-        <footer class="plan-footer">
-          <small v-if="validation" id="save-hint">{{ validation }}</small>
-          <button class="voice-button" type="button" :disabled="submitting" @click="openPlanDrawer('saved')">使用已有计划</button>
-          <button class="voice-button primary" type="submit" :disabled="!!validation || submitting"
-            :aria-describedby="validation ? 'save-hint' : undefined">
-            <Loader2 v-if="submitting" class="spin" :size="16" /><Play v-else :size="16" />
-            {{ submitting ? '正在提交…' : execution === 'cloud' ? '云 GPU 生成配音' : '生成配音' }}
-          </button>
-        </footer>
-      </form>
 
-      <form v-else class="drawer-form" @submit.prevent="selectedPlan && submitTask(selectedPlan)">
-        <div class="plan-drawer-body plan-content">
-          <p v-if="drawerError" class="inline-message warning" role="alert">{{ drawerError }}</p>
-          <section class="form-card">
-            <label class="plan-field">
-              <span>已保存的视频计划</span>
-              <select v-model="selectedPlanId" :disabled="submitting || !plans.length" @change="drawerError = ''">
-                <option value="" disabled>{{ planLoading ? '正在读取视频计划…' : plans.length ? '请选择视频计划' : '暂无已保存的视频计划' }}</option>
-                <option v-for="plan in plans" :key="plan.id" :value="plan.id">{{ plan.title }}{{ plan.task_id ? '（已有配音任务）' : '' }}</option>
-              </select>
-            </label>
-            <div v-if="planError" class="inline-message warning" role="status">
-              <span>{{ planError }}</span><button class="voice-button" type="button" @click="loadPlans">重试</button>
+        <div class="plan-drawer-bottom">
+          <label class="production-option">
+            <input v-model="trackProduction" type="checkbox" role="switch" class="plan-switch" :disabled="submitting" />
+            <span class="production-option-copy">
+              <strong>同步到制作管理</strong>
+              <small>开启后，提交配音时自动建立制作记录</small>
+            </span>
+          </label>
+          <footer class="plan-footer">
+            <span id="save-hint" class="footer-status" :data-tone="planFooterStatus.tone">{{ planFooterStatus.text }}</span>
+            <div class="plan-footer-actions">
+              <button class="voice-button" type="button" :disabled="submitting" @click="closePlanDrawer">取消</button>
+              <button class="voice-button primary" type="submit" :disabled="!!validation || submitting"
+                :aria-describedby="validation ? 'save-hint' : undefined">
+                <Loader2 v-if="submitting" class="spin" :size="16" /><Play v-else :size="16" />
+                {{ submitting ? '正在提交…' : execution === 'cloud' ? '云 GPU 生成配音' : '生成配音' }}
+              </button>
             </div>
-            <div v-if="selectedPlan" class="plan-selection">
-              <span v-if="selectedPlan.voice_profile_name">{{ selectedPlan.voice_profile_name }} · {{ selectedPlan.output_filename }}</span>
-              <span v-if="planTask">{{ statusText(planTask) }}</span>
-              <span v-else-if="selectedPlan.task_id">已有配音任务 · {{ lastUpdatedAt ? '当前记录未显示该任务' : '等待加载生成记录' }}</span>
-              <span v-else>提交后加入生成队列。</span>
-            </div>
-            <label v-if="selectedPlan && !selectedPlan.task_id" class="plan-field">
-              <span>TTS 执行位置</span>
-              <select v-model="execution" :disabled="submitting">
-                <option value="local">本地配音</option>
-                <option value="cloud">云 GPU（英文 Qwen3-TTS）</option>
-              </select>
-            </label>
-            <p v-else-if="!planLoading && !planError" class="plan-empty">可从「新建视频计划」直接提交配音。</p>
-            <label v-if="selectedPlan && !selectedPlan.task_id" class="plan-field">
-              <span>发布日期</span>
-              <ReleaseDateInput v-model="releaseDate" :disabled="submitting" />
-            </label>
-          </section>
+          </footer>
         </div>
-        <label v-if="selectedPlan && !selectedPlan.task_id" class="production-option">
-          <input v-model="trackProduction" type="checkbox" role="switch" :disabled="submitting" />
-          <span>同步到制作管理 <small>开启后，提交配音时自动建立制作记录。</small></span>
-        </label>
-        <footer class="plan-footer">
-          <button class="voice-button" type="button" :disabled="submitting" @click="openPlanDrawer('new')">返回新建</button>
-          <button v-if="planTask" class="voice-button" type="button" @click="showPlanTask(planTask.id)">查看配音任务 <ChevronRight :size="16" /></button>
-          <button v-else class="voice-button primary" type="submit" :disabled="!selectedPlan || !!selectedPlan.task_id || submitting">
-            <Loader2 v-if="submitting" class="spin" :size="16" /><Play v-else :size="16" />
-            {{ submitting ? '正在提交…' : selectedPlan?.task_id ? '已提交配音' : execution === 'cloud' ? '云 GPU 生成配音' : '生成配音' }}
-          </button>
-        </footer>
       </form>
     </dialog>
 
@@ -1310,19 +1332,69 @@ onBeforeUnmount(() => {
   </section>
 </template>
 <style scoped>
-.production-option { display:flex; align-items:center; gap:8px; padding:8px 22px; font-size:13px; }
-.production-option input {
-  appearance:none; flex:none; position:relative; width:34px; height:19px; margin:0;
-  border:1px solid var(--line-strong); border-radius:99px; background:#c8d3e2; cursor:pointer;
+.plan-drawer-bottom {
+  background: #fff;
+  border-top: 1px solid var(--voice-border);
+  flex-shrink: 0;
 }
-.production-option input:checked { background:var(--primary); border-color:var(--primary); }
-.production-option input::after {
-  content:""; position:absolute; top:2px; left:2px; width:13px; height:13px;
-  border-radius:50%; background:#fff;
+.production-option {
+  align-items: center;
+  background: #fafcff;
+  border-bottom: 1px solid #edf2f8;
+  cursor: pointer;
+  display: flex;
+  gap: 10px;
+  padding: 10px var(--drawer-padding);
+  user-select: none;
 }
-.production-option input:checked::after { left:17px; }
-.production-option input:disabled { opacity:.55; cursor:wait; }
-.production-option small { display:block; margin-top:2px; color:var(--ink-soft); }
+.production-option-copy {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 8px;
+  min-width: 0;
+}
+.production-option-copy strong { font-size: 13px; font-weight: 650; color: var(--voice-text); }
+.production-option-copy small { color: var(--voice-muted); font-size: 12px; }
+.voice-page dialog input.plan-switch {
+  appearance: none;
+  -webkit-appearance: none;
+  background: #cbd6e4;
+  border: 1px solid #bac7d8;
+  border-radius: 999px;
+  cursor: pointer;
+  flex: none;
+  height: 20px;
+  margin: 0;
+  min-height: 20px;
+  min-width: 36px;
+  padding: 0;
+  position: relative;
+  transition: background-color .16s ease, border-color .16s ease, box-shadow .16s ease;
+  width: 36px;
+}
+.voice-page dialog input.plan-switch::after {
+  background: #fff;
+  border-radius: 50%;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, .22);
+  content: "";
+  height: 14px;
+  left: 2px;
+  position: absolute;
+  top: 2px;
+  transition: transform .16s ease;
+  width: 14px;
+}
+.voice-page dialog input.plan-switch:checked {
+  background: var(--primary);
+  border-color: var(--primary);
+}
+.voice-page dialog input.plan-switch:checked::after { transform: translateX(16px); }
+.voice-page dialog input.plan-switch:focus-visible {
+  box-shadow: 0 0 0 3px rgba(7, 91, 245, .2);
+  outline: none;
+}
+.voice-page dialog input.plan-switch:disabled { cursor: wait; opacity: .55; }
 .voice-page {
   --voice-text: #192537;
   --voice-muted: #53647b;
@@ -1352,34 +1424,242 @@ onBeforeUnmount(() => {
 .task-rename-actions { display: flex; gap: 8px; justify-content: flex-end; margin-top: 4px; }
 @keyframes plan-drawer-slide { from { transform: translateX(100%); } }
 .plan-drawer-header > div { min-width: 0; overflow-wrap: anywhere; }
-.plan-drawer-header h2 { font-size: 23px; margin: 0; }
-.plan-drawer-header p { color: var(--voice-muted); font-size: 13px; margin: 6px 0 0; }
+.plan-drawer-header h2 { font-size: 20px; letter-spacing: -.01em; margin: 0; }
+.plan-drawer-header p { color: var(--voice-muted); font-size: 12px; margin: 4px 0 0; }
 .drawer-form { display: flex; flex: 1; flex-direction: column; min-height: 0; }
 .plan-drawer-body {
+  background: #f6f8fc;
   flex: 1;
   min-height: 0;
   overflow: auto;
   overscroll-behavior: contain;
-  padding: 4px var(--drawer-padding) 20px;
+  padding: 16px var(--drawer-padding) 20px;
 }
 .plan-content { display: flex; flex-direction: column; gap: 14px; }
 .plan-content > * { flex-shrink: 0; }
 .plan-drawer-body > .inline-message { margin: 0; }
 .form-card {
-  border: 1px solid var(--voice-border);
+  background: #fff;
+  border: 1px solid #e2e8f0;
   border-radius: 12px;
+  box-shadow: 0 1px 3px rgba(15, 23, 42, .03);
   margin: 0;
   min-width: 0;
-  padding: 14px;
+  padding: 16px;
 }
-.plan-fields { display: grid; gap: 14px; grid-template-columns: repeat(2, minmax(0, 1fr)); }
-.plan-field { align-content: start; display: grid; gap: 7px; min-width: 0; }
+.plan-meta-card { display: grid; gap: 14px; }
+.plan-fields-row { display: grid; gap: 14px; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.plan-field { align-content: start; display: grid; gap: 6px; min-width: 0; }
 .plan-field.wide { grid-column: 1 / -1; }
-.plan-field > span, .plan-field > label, .field-heading label { font-size: 13px; font-weight: 700; }
-.plan-release-controls { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 6px; }
-.field-heading, .editor-footer { align-items: center; display: flex; flex-wrap: wrap; gap: 6px 12px; justify-content: space-between; }
-.field-heading a { color: var(--voice-accent); font-size: 12px; }
-.voice-page dialog :is(input, select, textarea) {
+.plan-field > span.field-label,
+.plan-field > label,
+.field-heading label,
+.transcript-header label { color: var(--voice-text); font-size: 13px; font-weight: 650; }
+.required-mark { color: #d74855; margin-inline-start: 3px; }
+.field-heading,
+.transcript-header,
+.editor-footer { align-items: center; display: flex; flex-wrap: wrap; gap: 6px 12px; justify-content: space-between; }
+.text-action-link,
+.text-action-btn {
+  background: none;
+  border: 0;
+  color: var(--primary);
+  cursor: pointer;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  min-height: auto;
+  padding: 0;
+  text-decoration: none;
+}
+.text-action-link:hover,
+.text-action-btn:hover { color: var(--primary-hover); text-decoration: underline; }
+.filename-inline-preview {
+  align-items: center;
+  color: var(--voice-muted);
+  display: flex;
+  flex-wrap: wrap;
+  font-size: 12px;
+  gap: 6px 10px;
+  margin-top: 2px;
+}
+.filename-inline-preview code {
+  background: #f1f5fb;
+  border-radius: 5px;
+  color: #2c4260;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11.5px;
+  padding: 1px 6px;
+}
+.filename-custom-box {
+  background: #f8fafd;
+  border: 1px solid #e4ebf4;
+  border-radius: 9px;
+  display: grid;
+  gap: 6px;
+  margin-top: 4px;
+  padding: 10px 12px;
+}
+.execution-switch {
+  display: grid;
+  gap: 8px;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+.execution-option {
+  align-items: flex-start;
+  background: #f8fafd;
+  border: 1px solid #d9e2ee;
+  border-radius: 10px;
+  color: var(--voice-text);
+  cursor: pointer;
+  display: flex;
+  gap: 10px;
+  min-height: 0;
+  padding: 10px 12px;
+  text-align: left;
+  transition: background-color .15s ease, border-color .15s ease, box-shadow .15s ease;
+}
+.execution-option > svg { color: var(--voice-muted); flex: none; margin-top: 2px; }
+.execution-option > span { display: grid; gap: 2px; min-width: 0; }
+.execution-option strong { font-size: 13px; font-weight: 650; line-height: 1.3; }
+.execution-option small { color: var(--voice-muted); font-size: 11.5px; line-height: 1.35; }
+.execution-option:hover:not(.active) { background: #f1f6fd; border-color: #b7cae6; }
+.execution-option.active {
+  background: var(--primary-soft);
+  border-color: var(--primary);
+  box-shadow: inset 0 0 0 1px rgba(7, 91, 245, .15);
+}
+.execution-option.active > svg,
+.execution-option.active strong { color: var(--primary); }
+.date-relative-badge {
+  background: #eef3fb;
+  border-radius: 999px;
+  color: #35527a;
+  font-size: 11px;
+  font-weight: 600;
+  padding: 1px 8px;
+}
+.plan-release-stepper {
+  align-items: stretch;
+  background: #fff;
+  border: 1px solid #cfdbe9;
+  border-radius: 8px;
+  display: grid;
+  grid-template-columns: 34px minmax(0, 1fr) 34px;
+  min-height: 40px;
+  overflow: hidden;
+  transition: border-color .15s ease, box-shadow .15s ease;
+}
+.plan-release-stepper:focus-within {
+  border-color: var(--primary);
+  box-shadow: 0 0 0 3px rgba(7, 91, 245, .14);
+}
+.plan-release-stepper .stepper-btn {
+  align-items: center;
+  background: #f8fafd;
+  border: 0;
+  color: #3b5170;
+  cursor: pointer;
+  display: inline-flex;
+  justify-content: center;
+  min-height: 38px;
+  padding: 0;
+  transition: background-color .14s ease, color .14s ease;
+}
+.plan-release-stepper .stepper-btn:first-child { border-inline-end: 1px solid #e2e9f2; }
+.plan-release-stepper .stepper-btn:last-child { border-inline-start: 1px solid #e2e9f2; }
+.plan-release-stepper .stepper-btn:hover:not(:disabled) { background: #ebf2ff; color: var(--primary); }
+.plan-release-stepper .stepper-btn:disabled { cursor: not-allowed; opacity: .4; }
+.voice-page dialog .plan-release-stepper input[type="date"] {
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+  min-height: 38px;
+  outline: none;
+  padding: 6px 8px;
+  text-align: center;
+}
+.compat-banner {
+  align-items: flex-start;
+  background: #fff8ed;
+  border: 1px solid #f0d4a8;
+  border-radius: 9px;
+  color: #7c4d12;
+  display: flex;
+  font-size: 12.5px;
+  gap: 8px;
+  padding: 10px 12px;
+}
+.compat-banner > svg { flex: none; margin-top: 2px; color: #b8750b; }
+.compat-body { display: grid; gap: 8px; min-width: 0; }
+.compat-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.compat-btn {
+  background: #fff;
+  border: 1px solid #e5c38b;
+  border-radius: 6px;
+  color: #6b410d;
+  cursor: pointer;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  min-height: 28px;
+  padding: 3px 10px;
+}
+.compat-btn:hover { background: #fff3dc; }
+.compat-btn.primary {
+  background: var(--primary);
+  border-color: var(--primary);
+  color: #fff;
+}
+.compat-btn.primary:hover { background: var(--primary-hover); }
+.plan-transcript-card { display: grid; gap: 10px; }
+.transcript-tools { align-items: center; display: flex; flex-wrap: wrap; gap: 8px 10px; }
+.segment-mode-switch {
+  background: #f1f5fb;
+  border: 1px solid #d9e2ee;
+  border-radius: 8px;
+  display: inline-flex;
+  gap: 2px;
+  padding: 2px;
+}
+.segment-mode-option {
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  color: var(--voice-muted);
+  cursor: pointer;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.3;
+  min-height: 26px;
+  padding: 3px 10px;
+  transition: background-color .15s ease, border-color .15s ease, color .15s ease, box-shadow .15s ease;
+}
+.segment-mode-option:hover:not(.active):not(:disabled) { color: var(--voice-text); }
+.segment-mode-option.active {
+  background: #fff;
+  border-color: #c7d7ee;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, .06);
+  color: var(--primary);
+}
+.segment-mode-option:disabled { cursor: not-allowed; opacity: .55; }
+.editor-metrics { align-items: center; display: flex; flex-wrap: wrap; gap: 8px; }
+.segment-pill {
+  align-items: center;
+  background: #eef4ff;
+  border-radius: 999px;
+  color: #164eae;
+  display: inline-flex;
+  font-size: 11.5px;
+  font-weight: 600;
+  gap: 4px;
+  padding: 2px 9px;
+}
+.segment-pill.loading { background: #f1f5f9; color: var(--voice-muted); }
+.segment-pill.warn { background: #fff4e0; color: #8c550b; }
+.retry-preview-btn { justify-self: start; }
+.voice-page dialog :is(input:not([type="checkbox"]):not([type="radio"]), select, textarea) {
   background: #fff;
   border: 1px solid #cfdbe9;
   border-radius: 8px;
@@ -1388,16 +1668,23 @@ onBeforeUnmount(() => {
   font-size: 14px;
   min-height: 40px;
   min-width: 0;
-  padding: 8px 10px;
+  padding: 8px 11px;
+  transition: border-color .15s ease, box-shadow .15s ease;
 }
-.plan-field :is(input, select, textarea) { width: 100%; }
-.voice-page dialog :is(input, textarea)::placeholder { color: #65778f; }
-.voice-page dialog textarea { line-height: 1.65; min-height: 180px; resize: vertical; }
-.voice-page :is(dialog, .task-card) :is(button, a, input, select, textarea, summary, audio, h2):focus-visible { outline: 2px solid var(--voice-accent); outline-offset: 3px; }
-.voice-page [aria-invalid="true"] { border-color: #b72c42; }
+.plan-field :is(input:not([type="checkbox"]):not([type="radio"]), select, textarea) { width: 100%; }
+.voice-page dialog :is(input:not([type="checkbox"]):not([type="radio"]), select, textarea):focus-visible {
+  border-color: var(--primary);
+  box-shadow: 0 0 0 3px rgba(7, 91, 245, .14);
+  outline: none;
+}
+.voice-page dialog :is(input, textarea)::placeholder { color: #7a8ba3; }
+.voice-page dialog textarea { line-height: 1.65; min-height: 196px; resize: vertical; }
+.voice-page :is(dialog, .task-card) :is(button, a, summary, audio, h2):focus-visible { outline: 2px solid var(--voice-accent); outline-offset: 2px; }
+.voice-page [aria-invalid="true"] { border-color: #d74855; }
 .voice-page small { color: var(--voice-muted); font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }
 .voice-page .invalid { color: #a61f38; }
-.editor-footer small:last-child { font-variant-numeric: tabular-nums; }
+.editor-footer small:last-child,
+#transcript-count { font-variant-numeric: tabular-nums; }
 .voice-button {
   align-items: center;
   background: #fff;
@@ -1413,39 +1700,42 @@ onBeforeUnmount(() => {
   gap: 7px;
   justify-content: center;
   min-height: 38px;
-  padding: 7px 12px;
+  padding: 7px 14px;
   text-decoration: none;
+  transition: background-color .14s ease, border-color .14s ease, color .14s ease;
 }
 .voice-button:hover:not(:disabled) { background: #eef5ff; border-color: #aac3ea; color: #164eae; }
-.voice-button:disabled, .voice-page select:disabled { cursor: not-allowed; opacity: .6; }
-.voice-button.primary { background: var(--voice-accent); border-color: var(--voice-accent); color: #fff; min-height: 42px; }
-.voice-button.primary:hover:not(:disabled) { background: #104cb7; color: #fff; }
+.voice-button:disabled, .voice-page select:disabled { cursor: not-allowed; opacity: .55; }
+.voice-button.primary { background: var(--primary); border-color: var(--primary); color: #fff; min-height: 40px; padding-inline: 18px; }
+.voice-button.primary:hover:not(:disabled) { background: var(--primary-hover); border-color: var(--primary-hover); color: #fff; }
 .voice-button.compact { min-height: 32px; padding: 5px 9px; }
 .voice-button.square { min-width: 36px; padding: 5px; }
 .voice-button.danger { color: #a61f38; }
 .voice-button.danger:hover:not(:disabled) { background: #fff1f2; border-color: #e8aab5; color: #93162e; }
 .plan-footer {
-  border-top: 1px solid var(--voice-border);
-  display: grid;
-  flex-shrink: 0;
-  gap: 8px 12px;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-items: center;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px 14px;
+  justify-content: space-between;
   padding: 12px var(--drawer-padding) 16px;
 }
-.plan-footer small { grid-column: 1 / -1; }
-.plan-footer .voice-button { min-height: 42px; white-space: normal; }
-.plan-selection, .plan-empty {
-  background: #f4f7fb;
-  border: 1px solid #e6edf5;
-  border-radius: 9px;
+.footer-status {
   color: var(--voice-muted);
-  display: grid;
-  font-size: 13px;
-  gap: 6px;
-  margin: 14px 0 0;
-  overflow-wrap: anywhere;
-  padding: 12px;
+  font-size: 12.5px;
+  line-height: 1.4;
+  min-width: 0;
 }
+.footer-status[data-tone="ready"] { color: var(--success); font-weight: 600; }
+.footer-status[data-tone="warning"] { color: var(--warning); font-weight: 600; }
+.footer-status[data-tone="error"] { color: #a61f38; font-weight: 600; }
+.plan-footer-actions {
+  align-items: center;
+  display: flex;
+  gap: 8px;
+  margin-inline-start: auto;
+}
+.plan-footer .voice-button { min-height: 40px; }
 .inline-message { align-items: center; border: 1px solid #f0d4a8; border-radius: 8px; display: flex; font-size: 13px; gap: 8px; justify-content: space-between; margin-block: 8px; overflow-wrap: anywhere; padding: 9px 12px; }
 .warning { background: #fff8ed; color: #79501c; }
 
@@ -1514,6 +1804,7 @@ onBeforeUnmount(() => {
 .disclosure summary { color: #2c4260; cursor: pointer; font-size: 13px; font-weight: 650; min-height: 32px; padding: 6px 2px; }
 .disclosure summary span { color: var(--voice-muted); font-size: 12px; font-weight: 500; margin-inline-start: auto; }
 .disclosure p, .disclosure ol { color: var(--voice-muted); font-size: 13px; margin: 6px 0; overflow-wrap: anywhere; }
+.segment-preview { border-top: 1px solid #edf2f8; padding-top: 8px; }
 .segment-preview summary { align-items: center; display: flex; gap: 6px; list-style: none; }
 .segment-preview summary::-webkit-details-marker { display: none; }
 .segment-preview[open] summary svg { transform: rotate(90deg); }
@@ -1572,7 +1863,8 @@ onBeforeUnmount(() => {
   .full-audio > .voice-button { justify-self: start; }
 }
 @media (max-width: 500px) {
-  .plan-fields { grid-template-columns: minmax(0, 1fr); }
+  .plan-fields-row,
+  .execution-switch { grid-template-columns: minmax(0, 1fr); }
 }
 @media (prefers-reduced-motion: reduce) {
   .spin, .voice-plan-drawer[open] { animation: none; }

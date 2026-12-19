@@ -9,12 +9,12 @@ import ListStatusTabs from '../components/common/ListStatusTabs.vue'
 import ReleaseDateFilter from '../components/common/ReleaseDateFilter.vue'
 import SearchField from '../components/common/SearchField.vue'
 import { useBatchSelection } from '../composables/useBatchSelection'
-import { isDrawerBackdropClick } from '../utils/dialog'
 import { compareByReleaseDate, matchesReleaseDate } from '../utils/releaseDate'
 import { formatDuration } from '../utils/time'
 import { onBeforeRouteLeave, onBeforeRouteUpdate, useRoute, useRouter } from 'vue-router'
 import ShotBookLibrary from '../components/common/ShotBookLibrary.vue'
 import ShotBookImportDrawer from '../components/common/ShotBookImportDrawer.vue'
+import ShotBatchCreateDrawer, { type BatchCreatePayload } from '../components/common/ShotBatchCreateDrawer.vue'
 import ShotBatchQueueDialog from '../components/common/ShotBatchQueueDialog.vue'
 import ShotCloudTest from '../components/common/ShotCloudTest.vue'
 import { canPauseBatch, downloadLabel, mergeDescription, useShotMediaBatches } from '../workflows/useShotMediaBatches'
@@ -289,14 +289,13 @@ const pages = computed(() => Math.max(1, Math.ceil(filtered.value.length / pageS
 const visible = computed(() => filtered.value.slice((page.value - 1) * pageSize, page.value * pageSize))
 const dirty = computed(() => fields.some(({ key }) => draft.value?.[key] !== detail.value?.shot[key]))
 const {
-  batchQuery, batchMatches, allBatchMatchesSelected, toggleBatchMatches, batchBusy,
-  batchConnection, batchConfigLoading, batchConfigError, lowCpu, retryLowCpu, batchScope, batchShots,
+  batchBusy, batchConnection, batchConfigLoading, batchConfigError, retryLowCpu,
   useLatestVideos, batchHistory, batchId,
   batchDetails, batchRefreshError, batchResult, activeBatch,
   batchHistoryError, overviewBatch, queuedBatches,
-  batchCount, batchCompleted, batchLabels,
-  batchStatus, batchBlock, batchHasLoaded, refreshBatchConfig, refreshBatches,
-  resetBatchState, submitBatch, changeBatch,
+  batchCompleted, batchLabels,
+  batchStatus, batchHasLoaded, refreshBatchConfig, refreshBatches,
+  resetBatchState, resetBatchRequest, submitBatch, changeBatch,
   batchTime,
 } = useShotMediaBatches({ book, batchMode, dirty, assetBusy, deleting })
 const queueDialogOpen = ref(false)
@@ -315,16 +314,12 @@ const batchOverviewLabel = computed(() => {
     ? `${batchStatus(run)} · ${queuedBatches.value.length} 个待执行`
     : batchStatus(run)
 })
-const batchDialog = ref<HTMLDialogElement>()
+const batchDrawerRef = ref<InstanceType<typeof ShotBatchCreateDrawer>>()
 const batchDrawerOpen = ref(false)
 const productionLink = ref<ProductionAssociation | null>()
 const productionLinkLoading = ref(false)
 const productionLinkError = ref('')
-const linkBatchToProduction = ref(true)
 let productionLinkRequest = 0
-const fullBatchScope = computed(() => !!book.value?.shots.length && batchCount.value === book.value.shots.length)
-const canLinkProduction = computed(() => productionLink.value && !productionLink.value.published
-  && !productionLink.value.batch_id && fullBatchScope.value)
 
 async function loadProductionLink() {
   const id = bookId.value
@@ -349,7 +344,6 @@ watch([bookId, batchMode], () => {
   if (batchMode.value) void loadProductionLink()
   else { productionLinkRequest++; productionLinkLoading.value = false }
 })
-const useLinkedNarration = ref(false)
 const batchPage = ref(1)
 const batchPageInput = ref('1')
 const batchTable = ref<HTMLElement>()
@@ -394,21 +388,19 @@ async function selectBatch(id: string) {
 
 function openBatchDrawer() {
   batchResult.value = ''
-  useLinkedNarration.value = false
-  linkBatchToProduction.value = true
+  resetBatchRequest()
   void loadProductionLink()
   batchDrawerOpen.value = true
-  batchDialog.value?.showModal()
 }
 
-function closeBatchDrawer() {
-  if (!batchBusy.value) batchDialog.value?.close()
+function handleBatchDrawerClosed() {
+  batchDrawerOpen.value = false
+  resetBatchRequest()
 }
 
-async function createBatch() {
-  const link = !!canLinkProduction.value && linkBatchToProduction.value
-  const created = await submitBatch(useLinkedNarration.value, link)
-  if (created) closeBatchDrawer()
+async function createBatch(payload: BatchCreatePayload) {
+  const created = await submitBatch(payload)
+  if (created) batchDrawerRef.value?.close()
   void loadProductionLink()
 }
 
@@ -875,7 +867,6 @@ async function remove(shotId?: string) {
         shots: current.shots.filter(shot => shot.shot_id !== shotId),
         issues: current.issues.filter(issue => issue.object_id !== shotId),
       }
-      batchShots.value = batchShots.value.filter(shot => shot !== shotId)
       detail.value = undefined
       draft.value = undefined
       selected.value = ''
@@ -1337,77 +1328,31 @@ async function removeSelectedBooks() {
           </template>
         </article>
       </div>
-      <dialog ref="batchDialog" class="batch-drawer taf-drawer" aria-labelledby="create-batch-title"
-        @cancel.prevent="closeBatchDrawer" @click.self="isDrawerBackdropClick($event) && closeBatchDrawer()" @close="batchDrawerOpen = false">
-        <header class="heading drawer-header taf-drawer-header">
-          <div><h2 id="create-batch-title">创建批次</h2><p>先生成并归档图片，再生成视频和合并成片。</p></div>
-          <button type="button" aria-label="关闭创建批次" :disabled="batchBusy" autofocus @click="closeBatchDrawer"><X :size="18" /></button>
-        </header>
-        <form v-if="batchDrawerOpen" id="create-shot-batch" class="batch-controls" @submit.prevent="createBatch">
-          <fieldset :disabled="batchBusy">
-            <legend>生成范围</legend>
-            <div class="subnav">
-              <button type="button" :aria-pressed="batchScope === 'all'" @click="batchScope = 'all'">全部 {{ book.shots.length }} 镜</button>
-              <button type="button" :aria-pressed="batchScope === 'selected'" @click="batchScope = 'selected'">选择镜头</button>
-            </div>
-          </fieldset>
-          <section class="notice production-association" aria-label="视频制作关联">
-            <strong>视频制作关联</strong>
-            <p v-if="productionLinkLoading" role="status">正在读取关联状态…</p>
-            <p v-else-if="productionLinkError" role="status">
-              {{ productionLinkError }} <button type="button" @click="loadProductionLink">重试</button>
-            </p>
-            <p v-else-if="!productionLink">当前分镜尚未关联视频制作记录。</p>
-            <p v-else-if="productionLink.published">「{{ productionLink.title }}」已发布。</p>
-            <p v-else-if="productionLink.batch_id">「{{ productionLink.title }}」已关联批次 {{ productionLink.batch_id }}。可在「制作管理」中更换关联。</p>
-            <p v-else-if="!fullBatchScope">「{{ productionLink.title }}」需要覆盖全部镜头的批次来推进制作状态。</p>
-            <label v-else><input v-model="linkBatchToProduction" type="checkbox" :disabled="batchBusy"> 关联到「{{ productionLink.title }}」</label>
-            <small v-if="canLinkProduction && linkBatchToProduction">提交后同步排队、生成与合并状态。</small>
-          </section>
-          <label><input v-model="lowCpu" type="checkbox" :disabled="batchBusy" /> 降低本地转码 CPU 占用（导出可能更慢）</label>
-          <label v-if="batchScope === 'all' && book.voice_title">
-            <input v-model="useLinkedNarration" type="checkbox" :disabled="batchBusy"> 使用关联配音 · {{ book.voice_title }}
-          </label>
-          <div v-if="batchScope === 'selected'" class="batch-picker">
-            <SearchField v-model="batchQuery" label="搜索批次镜头" placeholder="搜索编号或画面描述" />
-            <div class="filters picker-toolbar">
-              <small>已选 {{ batchShots.length }} / {{ book.shots.length }} 镜</small>
-              <button type="button" :disabled="batchBusy || !batchMatches.length" @click="toggleBatchMatches">
-                {{ allBatchMatchesSelected ? '取消选择筛选结果' : '选择筛选结果' }}
-              </button>
-              <button type="button" :disabled="batchBusy || !batchShots.length" @click="batchShots = []">清空选择</button>
-            </div>
-            <p v-if="!batchMatches.length" class="empty">没有匹配的镜头</p>
-            <div v-else class="batch-options">
-              <label v-for="shot in batchMatches" :key="shot.shot_id">
-                <input v-model="batchShots" type="checkbox" :value="shot.shot_id" :disabled="batchBusy">
-                <strong>{{ shot.shot_id }}</strong><span>{{ shot.visual_description }}</span>
-              </label>
-            </div>
-          </div>
-          <details class="disclosure">
-            <summary>合并配置与时长规则</summary>
-            <p>图片全部归档后生成视频。合并时按分镜裁切至 30 fps，导出无音轨 MP4。</p>
-          </details>
-          <p v-if="batchBlock" class="notice">
-            {{ batchConfigError || batchBlock }}
-            <button v-if="batchConfigError" type="button" @click="refreshBatchConfig">重试</button>
-            <RouterLink v-else-if="!batchConfigLoading && (!batchConnection?.image_workflow_path || !batchConnection?.video_configured)"
-              to="/settings/cloud-gpu#comfyui">前往 ComfyUI 生成配置</RouterLink>
-          </p>
-          <p v-if="batchResult || batchRefreshError" class="batch-result" role="alert">
-            {{ batchResult || batchRefreshError }}
-            <button v-if="batchRefreshError" type="button" @click="refreshBatches">重试</button>
-          </p>
-        </form>
-        <footer class="heading drawer-footer">
-          <button type="button" :disabled="batchBusy" @click="closeBatchDrawer">取消</button>
-          <button form="create-shot-batch" type="submit" class="shot-primary"
-            :disabled="batchBusy || assetBusy || deleting || productionLinkLoading || !batchHasLoaded || !!batchRefreshError || !!batchBlock">
-            {{ batchBusy ? '正在提交…' : `提交 ${batchCount} 镜到队列` }}
-          </button>
-        </footer>
-      </dialog>
+      <ShotBatchCreateDrawer
+        v-if="batchDrawerOpen && book"
+        ref="batchDrawerRef"
+        :book="book"
+        :busy="batchBusy"
+        :asset-busy="assetBusy"
+        :deleting="deleting"
+        :dirty="dirty"
+        :batch-has-loaded="batchHasLoaded"
+        :batch-refresh-error="batchRefreshError"
+        :batch-result="batchResult"
+        :connection="batchConnection"
+        :config-loading="batchConfigLoading"
+        :config-error="batchConfigError"
+        :production-link="productionLink"
+        :production-link-loading="productionLinkLoading"
+        :production-link-error="productionLinkError"
+        @close="handleBatchDrawerClosed"
+        @submit="createBatch"
+        @open-resolution="openResolution"
+        @retry-config="refreshBatchConfig"
+        @retry-batches="refreshBatches"
+        @retry-production-link="loadProductionLink"
+        @clear-error="batchResult = ''"
+      />
     </section>
 
     <div v-if="book" v-show="view === 'shots'" id="workspace-panel-shots" ref="shotViewport" role="tabpanel" tabindex="0" aria-labelledby="workspace-tab-shots" class="workspace-grid taf-list-scroll">
@@ -1538,8 +1483,6 @@ async function removeSelectedBooks() {
   </div>
 </template>
 <style scoped>
-.production-association { display:grid; gap:4px; }
-.production-association :is(p,small) { margin:0; overflow-wrap:anywhere; }
 .shot-workspace { --storyboard-preview-width: 224px; max-width: 1560px; margin: 0 auto; color: var(--ink); font-size: 14px; container-type: inline-size; }
 .shot-workspace.taf-list-view { width: 100%; }
 .heading, .links, .book-meta, .save-bar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
@@ -1644,7 +1587,7 @@ select:not(.taf-release-filter), input:not([type=checkbox]), textarea { color: i
 .asset-upload:focus-within { outline: 2px solid var(--primary); outline-offset: 2px; }
 .asset-upload input[type=file] { position: absolute; opacity: 0; inset: 0; cursor: inherit; }
 .asset-upload:has(input:disabled) { opacity: .52; cursor: default; }
-.disclosure, .batch-picker { padding: 12px; border: 1px solid var(--line); border-radius: 8px; margin: 12px 0; }
+.disclosure { padding: 12px; border: 1px solid var(--line); border-radius: 8px; margin: 12px 0; }
 .disclosure .links { margin-top: 8px; }
 .issue-toolbar { margin-bottom: 12px; }
 .issue-toolbar .shot-search { flex: 0 1 350px; }
@@ -1696,20 +1639,6 @@ progress.complete { accent-color: #218162; }
 .batch-monitor .pagination, .batch-monitor .pagination .links { gap: 4px 8px; }
 .batch-monitor .pagination button { min-height: 30px; padding: 3px 8px; }
 .batch-monitor .pagination input { box-sizing: border-box; width: 44px; min-height: 30px; padding: 3px; border: 1px solid var(--line); border-radius: 6px; background: var(--surface); color: inherit; text-align: center; }
-.batch-drawer[open] { display: flex; flex-direction: column; }
-.drawer-footer { flex: none; padding: 16px 22px; }
-.drawer-header p { margin: 4px 0 0; color: var(--ink-soft); }
-.drawer-footer { border-top: 1px solid var(--line); }
-.batch-controls { flex: 1; overflow: auto; overscroll-behavior: contain; padding: 16px 22px; }
-.batch-controls fieldset { border: 0; padding: 0; margin: 0 0 12px; min-width: 0; }
-.batch-controls legend { padding: 0; margin-bottom: 8px; font-weight: 650; }
-.upload-trigger { display: inline-flex; align-items: center; gap: 6px; min-height: 36px; padding: 6px 11px; border: 1px solid var(--line); border-radius: 8px; cursor: pointer; }
-.picker-toolbar { margin-top: 8px; }
-.picker-toolbar small { margin-right: auto; }
-.picker-toolbar button { min-height: 30px; font-size: 12px; }
-.batch-options { max-height: 270px; overflow: auto; margin-top: 8px; }
-.batch-options label { display: flex; align-items: baseline; gap: 8px; padding: 9px 2px; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
-.batch-options strong { flex-shrink: 0; }
 @container (min-width: 810px) {
   .asset-layout { grid-template-columns: minmax(270px, 1fr) minmax(0, 1.95fr); }
   .batch-layout { grid-template-columns: minmax(225px, .33fr) minmax(0, 1fr); grid-template-rows: minmax(auto, 1fr); }

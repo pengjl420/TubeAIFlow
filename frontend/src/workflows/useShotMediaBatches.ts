@@ -35,6 +35,13 @@ export function canPauseBatch(batch: Pick<MediaBatch, 'status'>) {
   return ['queued', 'images', 'videos', 'merge_pending'].includes(batch.status)
 }
 
+export interface SubmitBatchInput {
+  shotIds?: string[]
+  lowCpu?: boolean
+  useLinkedNarration?: boolean
+  linkProduction?: boolean
+}
+
 export function useShotMediaBatches({ book, batchMode, dirty, assetBusy, deleting }: {
   book: Ref<BookDetails | undefined>
   batchMode: Ref<boolean>
@@ -42,34 +49,12 @@ export function useShotMediaBatches({ book, batchMode, dirty, assetBusy, deletin
   assetBusy: Ref<boolean>
   deleting: Ref<boolean>
 }) {
-  const batchQuery = ref('')
-  const batchMatches = computed(() => {
-    const term = batchQuery.value.trim().toLowerCase()
-    return (book.value?.shots || []).filter(shot =>
-      [shot.shot_id, shot.visual_description].some(value => value.toLowerCase().includes(term)))
-  })
-  const batchSelection = computed(() => new Set(batchShots.value))
-  const allBatchMatchesSelected = computed(() => !!batchMatches.value.length &&
-    batchMatches.value.every(shot => batchSelection.value.has(shot.shot_id)))
-
-  function toggleBatchMatches() {
-    const ids = batchMatches.value.map(shot => shot.shot_id)
-    if (allBatchMatchesSelected.value) {
-      const matches = new Set(ids)
-      batchShots.value = batchShots.value.filter(id => !matches.has(id))
-    } else {
-      batchShots.value = [...new Set([...batchShots.value, ...ids])]
-    }
-  }
   const batchBusy = ref(false)
   const batchConnection = ref<ShotImageConnection | null>(null)
   const batchConfigLoading = ref(false)
   const batchConfigError = ref('')
   let batchConfigRequest = 0
-  const lowCpu = ref(false)
   const retryLowCpu = ref(false)
-  const batchScope = ref<'all' | 'selected'>('all')
-  const batchShots = ref<string[]>([])
   const useLatestVideos = ref(false)
   const batchHistory = ref<MediaBatch[]>([])
   const batchHistoryError = ref(false)
@@ -83,30 +68,32 @@ export function useShotMediaBatches({ book, batchMode, dirty, assetBusy, deletin
     .sort((a, b) => (a.queue_position ?? Infinity) - (b.queue_position ?? Infinity)))
   const overviewBatch = computed(() => activeBatch.value || queuedBatches.value.find(item => !item.paused) ||
     queuedBatches.value[0] || batchHistory.value[0])
-  const batchCount = computed(() => batchScope.value === 'all' ? book.value?.shots.length || 0 : batchShots.value.length)
   const batchCompleted = computed(() => (batchDetails.value?.items || []).reduce((counts, item) => ({
     images: counts.images + Number(item.image?.status === 'succeeded' || item.image?.status === 'reused'),
     videos: counts.videos + Number(item.video?.status === 'succeeded'),
   }), { images: 0, videos: 0 }))
   const bookId = computed(() => book.value?.book.id)
   let batchRequestId = ''
+  let batchRequestKey = ''
   let batchRefresh = 0
   let disposed = false
 
   function resetBatchState() {
-    lowCpu.value = false
     retryLowCpu.value = false
     batchHasLoaded.value = false
-    batchQuery.value = ''
-    batchScope.value = 'all'
-    batchShots.value = []
     batchHistory.value = []
     batchHistoryError.value = false
     batchDetails.value = undefined
     batchId.value = ''
     batchRequestId = ''
+    batchRequestKey = ''
     batchRefreshError.value = ''
     batchResult.value = ''
+  }
+
+  function resetBatchRequest() {
+    batchRequestId = ''
+    batchRequestKey = ''
   }
 
   onBeforeUnmount(() => {
@@ -128,15 +115,9 @@ export function useShotMediaBatches({ book, batchMode, dirty, assetBusy, deletin
     void poll()
   })
 
-  const batchBlock = computed(() => {
-    if (dirty.value) return '请先回到镜头工作台保存修改。'
-    if (batchConfigLoading.value) return '正在读取云端生成配置…'
-    if (batchConfigError.value) return '无法读取云端生成配置。'
-    if (!batchConnection.value?.image_workflow_path || !batchConnection.value.video_configured)
-      return '批量生成需要默认连接及其图片和视频工作流。'
-    if (!batchCount.value) return '请选择要生成的镜头。'
-    return ''
-  })
+  const batchConfigReady = computed(() =>
+    !dirty.value && !batchConfigLoading.value && !batchConfigError.value
+    && !!batchConnection.value?.image_workflow_path && !!batchConnection.value.video_configured)
   const batchHasLoaded = ref(false)
   watch(batchId, () => { useLatestVideos.value = false })
 
@@ -186,22 +167,30 @@ export function useShotMediaBatches({ book, batchMode, dirty, assetBusy, deletin
     }
   }
 
-  async function submitBatch(useLinkedNarration = false, linkProduction?: boolean) {
-    if (!book.value || deleting.value || batchBusy.value || assetBusy.value || !batchHasLoaded.value || batchRefreshError.value || batchBlock.value) return false
+  async function submitBatch(input: SubmitBatchInput = {}) {
+    const shotIds = input.shotIds
+    const count = shotIds ? shotIds.length : book.value?.shots.length || 0
+    if (!book.value || deleting.value || batchBusy.value || assetBusy.value
+      || !batchHasLoaded.value || batchRefreshError.value || !batchConfigReady.value || !count) return false
     const bookId = book.value.book.id
     batchBusy.value = true
     batchResult.value = ''
     try {
-      batchRequestId ||= crypto.randomUUID()
+      const requestKey = JSON.stringify([bookId, shotIds ?? null, !!input.lowCpu, !!input.useLinkedNarration, input.linkProduction ?? null])
+      if (requestKey !== batchRequestKey || !batchRequestId) {
+        batchRequestId = crypto.randomUUID()
+        batchRequestKey = requestKey
+      }
       const batch = await createMediaBatch(bookId, {
         request_id: batchRequestId,
-        shot_ids: batchScope.value === 'selected' ? batchShots.value : undefined,
-        low_cpu: lowCpu.value,
-        use_linked_narration: batchScope.value === 'all' && useLinkedNarration,
-        link_production: linkProduction,
+        shot_ids: shotIds,
+        low_cpu: !!input.lowCpu,
+        use_linked_narration: !shotIds && !!input.useLinkedNarration,
+        link_production: input.linkProduction,
       })
       if (book.value?.book.id !== bookId) return false
       batchRequestId = ''
+      batchRequestKey = ''
       batchId.value = batch.id
       batchDetails.value = undefined
       await refreshBatches()
@@ -260,14 +249,13 @@ export function useShotMediaBatches({ book, batchMode, dirty, assetBusy, deletin
   }
 
   return {
-    batchQuery, batchMatches, allBatchMatchesSelected, toggleBatchMatches, batchBusy,
-    batchConnection, batchConfigLoading, batchConfigError, lowCpu, retryLowCpu, batchScope, batchShots,
+    batchBusy, batchConnection, batchConfigLoading, batchConfigError, retryLowCpu,
     useLatestVideos, batchHistory, batchId,
     batchDetails, batchRefreshError, batchResult, activeBatch,
     batchHistoryError, overviewBatch, queuedBatches,
-    batchCount, batchCompleted, batchLabels,
-    batchStatus, batchBlock, batchHasLoaded, refreshBatchConfig, refreshBatches,
-    resetBatchState, submitBatch, changeBatch,
+    batchCompleted, batchLabels,
+    batchStatus, batchHasLoaded, refreshBatchConfig, refreshBatches,
+    resetBatchState, resetBatchRequest, submitBatch, changeBatch,
     batchTime,
   }
 }

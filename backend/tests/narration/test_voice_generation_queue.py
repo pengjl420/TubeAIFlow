@@ -1,3 +1,4 @@
+import json
 import tempfile
 import unittest
 import logging
@@ -127,6 +128,34 @@ class VoiceGenerationQueueTests(unittest.TestCase):
                         result["content"],
                     )
             self.assertEqual(task.status, "completed")
+
+    def test_completed_task_passes_saved_segment_pauses_to_subtitles(self) -> None:
+        directory = Path(self.temp_dir.name)
+        wav = directory / "voice.wav"
+        wav.touch()
+        segment_dir = directory / "segments"
+        segment_dir.mkdir()
+        segments = [segment_dir / f"voice_{index:04d}.wav" for index in (1, 2)]
+        for path in segments:
+            path.touch()
+        (directory / "segments.json").write_text(
+            json.dumps([{"index": 1, "pause_after": 0.42}, {"index": 2, "pause_after": 0.0}]),
+            encoding="utf-8",
+        )
+
+        with Session(self.engine) as session:
+            task = VoiceGenerationTask(
+                id="subtitles-pause", voice_profile_id="voice", voice_profile_name="Narrator",
+                text="第一段。\n第二段。", output_filename=wav.name, output_path=str(wav),
+                queue_sequence=1, status="completed",
+            )
+            session.add(task)
+            session.commit()
+            with patch.object(voice_generation_queue.forced_subtitles, "generate_srt", return_value="SRT\n") as align:
+                voice_generation_queue.generate_task_subtitles(session, task, "spoken")
+                align.assert_called_with(
+                    list(zip(segments, ["第一段。", "第二段。"])), "spoken", "Chinese", pauses=[0.42, 0.0]
+                )
 
     def test_short_id_is_unique_and_persisted_through_resume_and_restart(self) -> None:
         with Session(self.engine) as session:

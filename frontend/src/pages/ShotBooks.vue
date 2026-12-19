@@ -2,11 +2,13 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { ArrowDownToLine, ChevronLeft, ChevronRight, Clapperboard, Images, ListChecks, ListOrdered, MoreHorizontal, Plus, Upload, Workflow, X } from 'lucide-vue-next'
 import { listReader } from '../api/listCache'
+import BatchActionBar from '../components/common/BatchActionBar.vue'
 import ListSkeleton from '../components/common/ListSkeleton.vue'
 import ListPagination from '../components/common/ListPagination.vue'
 import ListStatusTabs from '../components/common/ListStatusTabs.vue'
 import ReleaseDateFilter from '../components/common/ReleaseDateFilter.vue'
 import SearchField from '../components/common/SearchField.vue'
+import { useBatchSelection } from '../composables/useBatchSelection'
 import { isDrawerBackdropClick } from '../utils/dialog'
 import { compareByReleaseDate, matchesReleaseDate } from '../utils/releaseDate'
 import { formatDuration } from '../utils/time'
@@ -19,7 +21,7 @@ import { canPauseBatch, downloadLabel, mergeDescription, useShotMediaBatches } f
 import { ApiError } from '../api/client'
 import { confirmAction, showToast } from '../services/feedback'
 import {
-  deleteBook, deleteShot, getBook, getBookProduction, getShot, listBookAssets, listBooks,
+  batchDeleteBooks, deleteBook, deleteShot, getBook, getBookProduction, getShot, listBookAssets, listBooks,
   mediaBatchVideoUrl, pendingExportCleanup, retryExportCleanup, referenceImageUrl, renameBook, saveBookResolution, saveBookReleaseDate,
   saveShot, selectGeneratedReference, setReferenceRequirement, uploadReference, type AssetWithDependencies, type BookAsset,
   type BookDetails, type ProductionAssociation, type Reference, type ShotBook,
@@ -101,6 +103,20 @@ const pagedBooks = computed(() => {
   const start = (bookPage.value - 1) * bookPageSize.value
   return matchingBooks.value.slice(start, start + bookPageSize.value)
 })
+const {
+  selectedIds: selectedBookIds,
+  selectedCount: selectedBookCount,
+  selectableAllCount: selectableBookAllCount,
+  selectablePageCount: selectableBookPageCount,
+  allPageSelected: allBookPageSelected,
+  somePageSelected: someBookPageSelected,
+  toggleItem: toggleBookSelection,
+  togglePage: toggleBookPage,
+  selectAll: selectAllBooks,
+  clearSelection: clearBookSelection,
+  removeIds: removeSelectedBookIds,
+} = useBatchSelection(matchingBooks, pagedBooks, { getId: item => item.id })
+const selectedBookSet = computed(() => new Set(selectedBookIds.value))
 watch([bookSearchTerm, bookStatusFilter, releaseDateFilter, bookPageSize], () => { bookPage.value = 1 })
 watch(bookPages, count => { bookPage.value = Math.min(bookPage.value, count) })
 watch([bookSearchTerm, bookStatusFilter, releaseDateFilter, bookPageSize, bookPage], () => { libraryViewport.value?.scrollTo(0, 0) }, { flush: 'post' })
@@ -867,6 +883,7 @@ async function remove(shotId?: string) {
       await Promise.all([openShot(next?.shot_id || '', true), refreshReferences(), refreshBatches()])
     } else {
       books.value = books.value.filter(item => item.id !== id)
+      removeSelectedBookIds([id])
       book.value = undefined
       detail.value = undefined
       draft.value = undefined
@@ -884,6 +901,67 @@ async function remove(shotId?: string) {
     deleting.value = false
   }
   if (removedBook) await router.replace({ query: {} })
+}
+
+async function removeSelectedBooks() {
+  if (deleting.value || loading.value || !selectedBookCount.value) return
+  const ids = [...selectedBookIds.value]
+  const confirmed = await confirmAction({
+    title: '批量删除分镜文档',
+    description: `确定删除选中的 ${ids.length} 个分镜文档及其镜头、参考资产和生成记录吗？`,
+    detail: '删除后无法撤销。保留归档素材和成片，清理相关转码缓存。',
+    confirmText: '批量删除',
+    tone: 'danger',
+  })
+  if (!confirmed || deleting.value) return
+
+  deleting.value = true
+  deleteFeedback.value = ''
+  error.value = ''
+  try {
+    let result
+    try {
+      result = await batchDeleteBooks(ids, false)
+    } catch (reason) {
+      if (!(reason instanceof ApiError) || reason.code !== 'SHOT_DELETE_REQUIRES_TERMINATION') throw reason
+      const details = reason.details as { book_ids?: unknown } | undefined
+      const conflictCount = Array.isArray(details?.book_ids) ? details.book_ids.length : ids.length
+      const terminate = await confirmAction({
+        title: '终止关联任务并批量删除',
+        description: `选中的分镜文档中有 ${conflictCount} 个仍有关联的生成任务。确定终止任务并删除全部 ${ids.length} 个文档吗？`,
+        detail: '如果无法确认云端任务已停止，页面会提示你在 ComfyUI 中核对。',
+        confirmText: '终止任务并删除',
+        tone: 'danger',
+      })
+      if (!terminate) return
+      result = await batchDeleteBooks(ids, true)
+    }
+    const deletedSet = new Set(result.deleted)
+    if (deletedSet.size) {
+      books.value = books.value.filter(item => !deletedSet.has(item.id))
+      removeSelectedBookIds(result.deleted)
+    }
+    if (result.pending_cleanup) await checkCleanup()
+    let summary = result.failed.length
+      ? `已删除 ${result.deleted.length} 个分镜文档，${result.failed.length} 个失败`
+      : `已删除 ${result.deleted.length} 个分镜文档`
+    if (result.unconfirmed_remote) {
+      summary += `。有 ${result.unconfirmed_remote} 个云端任务无法确认已停止，请在 ComfyUI 队列中核对。`
+    }
+    deleteFeedback.value = summary
+    showToast({
+      title: result.failed.length
+        ? `已删除 ${result.deleted.length} 个分镜文档，${result.failed.length} 个失败`
+        : `已删除 ${result.deleted.length} 个分镜文档`,
+      description: result.failed[0]?.error
+        || (result.unconfirmed_remote ? `有 ${result.unconfirmed_remote} 个云端任务无法确认已停止，请在 ComfyUI 队列中核对。` : undefined),
+      tone: result.failed.length || result.unconfirmed_remote ? 'warning' : 'success',
+    })
+  } catch (reason) {
+    error.value = (reason as Error).message
+  } finally {
+    deleting.value = false
+  }
 }
 </script>
 
@@ -961,6 +1039,19 @@ async function remove(shotId?: string) {
         </button>
       </div>
     </header>
+    <BatchActionBar
+      v-if="!bookId"
+      :selected-count="selectedBookCount"
+      :page-selectable-count="selectableBookPageCount"
+      :total-selectable-count="selectableBookAllCount"
+      :all-page-selected="allBookPageSelected"
+      :some-page-selected="someBookPageSelected"
+      :deleting="deleting"
+      @toggle-page="toggleBookPage"
+      @select-all="selectAllBooks"
+      @clear="clearBookSelection"
+      @delete="removeSelectedBooks"
+    />
     <div ref="libraryViewport" :id="bookId ? undefined : 'shot-book-results'"
       :class="{ 'taf-list-scroll': !bookId }" :tabindex="bookId ? undefined : 0"
       :role="bookId ? undefined : 'tabpanel'" :aria-labelledby="bookId ? undefined : `shot-book-results-status-${bookStatusFilter}`">
@@ -979,8 +1070,11 @@ async function remove(shotId?: string) {
       <button v-if="error && !book && !loading" @click="refresh">重新读取</button>
       <p v-if="!bookId && !initialized && books.length && loading" role="status">正在核对上次保存的分镜记录…</p>
       <ShotBookLibrary v-if="!bookId" @import-book="importOpen = true" @reset-filters="clearBookFilters"
-         :books="pagedBooks" :has-books="books.length > 0" :loading="loading && !books.length" :has-error="!!error"
-        :refresh-failed="listRefreshFailed" :release-calendar="releaseCalendar" :save-release-date="saveLibraryReleaseDate" :preview="!initialized" />
+        @toggle-item="toggleBookSelection" @toggle-page="toggleBookPage"
+        :books="pagedBooks" :has-books="books.length > 0" :loading="loading && !books.length" :has-error="!!error"
+        :refresh-failed="listRefreshFailed" :release-calendar="releaseCalendar" :save-release-date="saveLibraryReleaseDate"
+        :selected-ids="selectedBookSet" :all-page-selected="allBookPageSelected" :some-page-selected="someBookPageSelected"
+        :deleting="deleting" :preview="!initialized" />
     </div>
     <ListPagination v-if="!bookId && matchingBooks.length" v-model:page="bookPage" v-model:page-size="bookPageSize" :pages="bookPages" :total="matchingBooks.length" />
     <ShotBookImportDrawer v-if="importOpen && !bookId" @close="closeImport" @imported="openImportedBook" />

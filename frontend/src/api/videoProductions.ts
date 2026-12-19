@@ -36,9 +36,19 @@ export interface ProductionDetail extends Production {
   batch_progress: { total: number, images: number, videos: number } | null
   events: { id: number, stage: Stage | '', action: string, source: string, note: string, created_at: string }[]
 }
+export interface BatchDeleteFailure {
+  id: string
+  error: string
+}
+export interface BatchDeleteResult {
+  deleted: string[]
+  failed: BatchDeleteFailure[]
+}
 const base = '/video-productions'
 export const listProductions = async () => unwrap<Production[]>(await apiClient.get(base))
 export const deleteProduction = async (id: string) => { unwrap(await apiClient.delete(`${base}/${encodeURIComponent(id)}`)) }
+export const batchDeleteProductions = async (ids: string[]) =>
+  unwrap<BatchDeleteResult>(await apiClient.post(`${base}/batch-delete`, { ids }))
 export const getProduction = async (id: string) => unwrap<ProductionDetail>(await apiClient.get(`${base}/${encodeURIComponent(id)}`))
 export const saveProductionReleaseDate = async (id: string, releaseDate: string | null) =>
   unwrap<ProductionDetail>(await apiClient.patch(`${base}/${encodeURIComponent(id)}/release-date`, { release_date: releaseDate }))

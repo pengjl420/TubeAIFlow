@@ -216,7 +216,12 @@ def test_long_cloud_narration_resumes_and_retries_alignment(tmp_path, monkeypatc
     tick(11)  # Finish the resumed batch, remaining batches and final merge.
     with Session(store) as session:
         task = session.get(VoiceGenerationTask, task_id)
-        assert (task.status, task.subtitle_status, task.duration) == ("completed", "failed", 12 * segment_seconds)
+        pauses = cloud_voice.tts_service.load_segment_pauses(Path(task.output_path).parent, 12)
+        assert len(pauses) == 12
+        assert all(0.3 <= pause <= 0.6 for pause in pauses[:-1])
+        assert pauses[-1] == 0.0
+        assert (task.status, task.subtitle_status) == ("completed", "failed")
+        assert task.duration == pytest.approx(12 * segment_seconds + sum(pauses))
         assert calls == [("IndexTTS", [1, 2, 3, 4]), ("IndexTTS", [2, 5, 6, 7]),
                          ("IndexTTS", [8, 9, 10, 11]), ("IndexTTS", [12])]
         assert references and all(fake_wav.getvalue() in content for content in references)
@@ -227,7 +232,7 @@ def test_long_cloud_narration_resumes_and_retries_alignment(tmp_path, monkeypatc
         assert task.subtitle_status == "ready"
         assert len(prepared) >= len(calls) and set(prepared) == {"narration"}
         assert calls[-1] == ("alignment", [1]) and len(calls) == 5
-        last = 11 * segment_seconds
+        last = 11 * segment_seconds + sum(pauses[:-1])
         timing = f"{seconds_to_srt_time(last)} --> {seconds_to_srt_time(last + 1)}"
         assert timing in voice_generation_queue.spoken_subtitle_path(task).read_text(encoding="utf-8")
 

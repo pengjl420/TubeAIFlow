@@ -9,11 +9,20 @@ import ReleaseDateDialog from './ReleaseDateDialog.vue'
 
 import ListEmpty from './ListEmpty.vue'
 
-defineEmits<{ importBook: []; resetFilters: [] }>()
+defineEmits<{
+  importBook: []
+  resetFilters: []
+  toggleItem: [id: string, checked: boolean]
+  togglePage: [checked: boolean]
+}>()
 defineProps<{
   preview?: boolean
   books: ShotBook[]; hasBooks: boolean; loading: boolean; hasError: boolean; refreshFailed: boolean; releaseCalendar: Date
   saveReleaseDate: (id: string, date: string | null) => Promise<void>
+  selectedIds: ReadonlySet<string>
+  allPageSelected: boolean
+  somePageSelected: boolean
+  deleting?: boolean
 }>()
 const releaseDateDialog = ref<InstanceType<typeof ReleaseDateDialog>>()
 </script>
@@ -25,12 +34,22 @@ const releaseDateDialog = ref<InstanceType<typeof ReleaseDateDialog>>()
   </ListEmpty>
 
   <section v-if="hasBooks" :inert="preview" class="panel book-library" aria-labelledby="book-library-title">
-    <div v-if="books.length" class="book-columns" aria-hidden="true">
+    <div v-if="books.length" class="book-columns">
+      <label class="book-select">
+        <input type="checkbox" aria-label="全选本页分镜文档" :checked="allPageSelected"
+          :indeterminate="somePageSelected" :disabled="deleting || !books.length"
+          @change="$emit('togglePage', ($event.target as HTMLInputElement).checked)" />
+      </label>
       <span>文档名称</span><span>发布日期 ↓</span><span>配音时长</span><span>字幕来源</span><span>画幅</span><span>生成状态</span><span>操作</span>
     </div>
     <p v-if="refreshFailed" class="refresh-notice" role="status">生成状态暂时无法更新，正在自动重试。</p>
     <ul v-if="books.length" class="book-list">
-      <li v-for="item in books" :key="item.id" class="book-row">
+      <li v-for="item in books" :key="item.id" class="book-row" :class="{ selected: selectedIds.has(item.id) }">
+          <label class="book-select" @click.stop>
+            <input type="checkbox" :aria-label="`选择分镜文档 ${item.project_title}`"
+              :checked="selectedIds.has(item.id)" :disabled="deleting"
+              @change="$emit('toggleItem', item.id, ($event.target as HTMLInputElement).checked)" />
+          </label>
           <RouterLink class="book-name" :to="{ path: '/shot-books', query: { book: item.id } }">
             <span class="book-icon"><FileSpreadsheet :size="20" aria-hidden="true" /></span>
             <span class="book-row-text">
@@ -74,9 +93,12 @@ small { color: var(--ink-soft); }
 .empty { padding: 10px 18px; color: var(--ink-soft); }
 .book-list { list-style: none; padding: 0; margin: 0; }
 .book-list li { border-top: 1px solid var(--line); }
-.book-row, .book-columns { display: grid; grid-template-columns: minmax(0, 2fr) 88px 64px minmax(0, 1fr) minmax(44px, .5fr) minmax(84px, .7fr) 96px; align-items: center; gap: 14px; padding: 13px 18px; }
+.book-row, .book-columns { display: grid; grid-template-columns: 24px minmax(0, 2fr) 88px 64px minmax(0, 1fr) minmax(44px, .5fr) minmax(84px, .7fr) 96px; align-items: center; gap: 14px; padding: 13px 18px; }
 .book-columns { position: sticky; top: 0; z-index: 1; border-radius: 11px 11px 0 0; font-size: 13px; font-weight: 600; background: var(--surface-soft); color: var(--ink-soft); }
 .book-row { position: relative; isolation: isolate; }
+.book-row.selected { background: var(--primary-soft); }
+.book-select { position: relative; z-index: 1; display: inline-flex; align-items: center; justify-content: center; cursor: pointer; }
+.book-select input { width: 16px; height: 16px; margin: 0; accent-color: var(--primary); cursor: pointer; }
 .book-name { color: var(--ink); text-decoration: none; }
 .book-name::after { content: ''; position: absolute; inset: 0; border-radius: inherit; }
 .book-name:focus-visible::after { outline: 2px solid var(--primary); outline-offset: -2px; }
@@ -99,12 +121,13 @@ small { color: var(--ink-soft); }
 .book-action { color: var(--primary); font-size: 13px; font-weight: 650; white-space: nowrap; }
 @container (max-width: 620px) {
   .book-columns { display: none; }
-  .book-row { grid-template-columns: minmax(0, 1fr) auto auto; gap: 5px 10px; }
-  .book-name { grid-column: 1 / -1; }
-  .book-source { padding-left: 49px; }
-  .book-status { grid-column: 1 / 3; grid-row: 2; padding-left: 49px; }
-  .book-release { grid-column: 3; grid-row: 2; justify-self: end; }
-  .book-duration { grid-column: 1 / -1; padding-left: 49px; }
+  .book-row { grid-template-columns: 24px minmax(0, 1fr) auto auto; gap: 5px 10px; }
+  .book-select { grid-column: 1; grid-row: 1; }
+  .book-name { grid-column: 2 / -1; }
+  .book-source { grid-column: 2 / -1; padding-left: 49px; }
+  .book-status { grid-column: 2 / 4; grid-row: 2; padding-left: 49px; }
+  .book-release { grid-column: 4; grid-row: 2; justify-self: end; }
+  .book-duration { grid-column: 2 / -1; padding-left: 49px; }
   .mobile-meta-label { display: inline; }
 }
 @container (max-width: 360px) {

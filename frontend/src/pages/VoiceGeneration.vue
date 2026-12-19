@@ -6,6 +6,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { onBeforeRouteLeave, useRoute } from 'vue-router'
 import { AudioLines, CheckCircle2, ChevronLeft, ChevronRight, Clock3, Copy, Download, FileText, Loader2, MoreVertical, Pause, Pencil, Play, Plus, RefreshCw, RotateCcw, Trash2, X, XCircle } from 'lucide-vue-next'
 import { listReader } from '../api/listCache'
+import BatchActionBar from '../components/common/BatchActionBar.vue'
 import ListSkeleton from '../components/common/ListSkeleton.vue'
 import ListPagination from '../components/common/ListPagination.vue'
 import ListStatusTabs from '../components/common/ListStatusTabs.vue'
@@ -13,11 +14,13 @@ import ReleaseDateDialog from '../components/common/ReleaseDateDialog.vue'
 import ReleaseDateFilter from '../components/common/ReleaseDateFilter.vue'
 import ReleaseDateInput from '../components/common/ReleaseDateInput.vue'
 import SearchField from '../components/common/SearchField.vue'
+import { useBatchSelection } from '../composables/useBatchSelection'
 import { isDrawerBackdropClick } from '../utils/dialog'
 import { compareByReleaseDate, matchesReleaseDate, productionReleaseTone, releaseDateFromToday, shiftReleaseDate } from '../utils/releaseDate'
 import { listVoices, type VoiceProfile } from '../api/voices'
 import { voiceTagText } from '../utils/tts'
 import {
+  batchDeleteVoiceGenerationTasks,
   deleteVoiceGenerationTask,
   listVoiceGenerationTasks,
   getVoiceGenerationTask,
@@ -107,6 +110,7 @@ const canRename = computed(() => !!taskName.value.trim() && taskName.value.trim(
 const audioErrors = ref<Record<string, boolean>>({})
 let playingAudio: HTMLAudioElement | null = null
 const operatingTaskId = ref('')
+const batchDeleting = ref(false)
 const taskSearch = ref('')
 const statusLabels = {
   all: '全部配音', running: '生成中', queued: '排队中', paused: '已暂停', failed: '失败', completed: '已完成',
@@ -249,7 +253,7 @@ const statusCounts = computed(() => {
 })
 const activeCount = computed(() => statusCounts.value.running + statusCounts.value.queued)
 const subtitlesPending = computed(() => tasks.value.some(task => task.subtitle_status === 'pending' || task.subtitle_status === 'cloud_queued'))
-const operationBusy = computed(() => !!operatingTaskId.value || taskConfirming.value)
+const operationBusy = computed(() => !!operatingTaskId.value || taskConfirming.value || batchDeleting.value)
 const planTask = computed(() => tasks.value.find(task => task.id === selectedPlan.value?.task_id))
 const compareVoiceTasks = compareByReleaseDate<VoiceGenerationTask>(task => task.status === 'completed')
 const filteredTasks = computed(() => {
@@ -267,6 +271,23 @@ const filteredTasks = computed(() => {
 })
 const totalPages = computed(() => Math.max(1, Math.ceil(filteredTasks.value.length / pageSize.value)))
 const pagedTasks = computed(() => filteredTasks.value.slice((taskPage.value - 1) * pageSize.value, taskPage.value * pageSize.value))
+const {
+  selectedIds: selectedTaskIds,
+  selectedCount: selectedTaskCount,
+  selectableAllCount: selectableTaskAllCount,
+  selectablePageCount: selectableTaskPageCount,
+  allPageSelected: allTaskPageSelected,
+  somePageSelected: someTaskPageSelected,
+  isSelected: isTaskSelected,
+  toggleItem: toggleTaskSelection,
+  togglePage: toggleTaskPage,
+  selectAll: selectAllTasks,
+  clearSelection: clearTaskSelection,
+  removeIds: removeSelectedTaskIds,
+} = useBatchSelection(filteredTasks, pagedTasks, {
+  getId: task => task.id,
+  canSelect: task => task.status !== 'running',
+})
 
 function taskSegments(task: VoiceGenerationTask) {
   return task.segments || []
@@ -737,6 +758,7 @@ async function deleteTask(task: VoiceGenerationTask) {
     pageRevision++
     plansRevision++
     tasks.value = tasks.value.filter(item => item.id !== task.id)
+    removeSelectedTaskIds([task.id])
     delete segmentPages.value[task.id]
     if (taskSearch.value === task.id) clearFilters()
     plans.value = plans.value.map(plan => plan.task_id === task.id ? { ...plan, task_id: null } : plan)
@@ -745,6 +767,53 @@ async function deleteTask(task: VoiceGenerationTask) {
     notifyError(err, '删除任务失败')
   } finally {
     operatingTaskId.value = ''
+    void refreshAfterMutation()
+  }
+}
+
+async function deleteSelectedTasks() {
+  if (operationBusy.value || !selectedTaskCount.value) return
+  const ids = [...selectedTaskIds.value]
+  taskConfirming.value = true
+  const confirmed = await confirmAction({
+    title: '批量删除配音任务',
+    description: `确定删除选中的 ${ids.length} 个配音任务吗？`,
+    detail: '任务记录将永久删除，已有生成文件会移入系统回收站。保存的视频计划可再次提交。',
+    confirmText: '批量删除',
+    tone: 'danger',
+  })
+  taskConfirming.value = false
+  if (!confirmed) return
+  batchDeleting.value = true
+  try {
+    const result = await batchDeleteVoiceGenerationTasks(ids)
+    const deletedSet = new Set(result.deleted)
+    if (deletedSet.size) {
+      pageRevision++
+      plansRevision++
+      tasks.value = tasks.value.filter(item => !deletedSet.has(item.id))
+      for (const id of deletedSet) delete segmentPages.value[id]
+      if (deletedSet.has(taskSearch.value)) clearFilters()
+      plans.value = plans.value.map(plan => plan.task_id && deletedSet.has(plan.task_id) ? { ...plan, task_id: null } : plan)
+      removeSelectedTaskIds(result.deleted)
+    }
+    if (result.failed.length) {
+      notify({
+        title: `已删除 ${result.deleted.length} 个任务，${result.failed.length} 个失败`,
+        description: result.failed[0].error,
+        tone: result.deleted.length ? 'warning' : 'danger',
+      })
+    } else {
+      notify({
+        title: `已删除 ${result.deleted.length} 个配音任务`,
+        description: '生成文件（如有）已移入系统回收站。',
+        tone: 'success',
+      })
+    }
+  } catch (err) {
+    notifyError(err, '批量删除任务失败')
+  } finally {
+    batchDeleting.value = false
     void refreshAfterMutation()
   }
 }
@@ -871,6 +940,21 @@ onBeforeUnmount(() => {
       </div>
     </header>
 
+    <BatchActionBar
+      v-if="filteredTasks.length && lastUpdatedAt"
+      :selected-count="selectedTaskCount"
+      :page-selectable-count="selectableTaskPageCount"
+      :total-selectable-count="selectableTaskAllCount"
+      :all-page-selected="allTaskPageSelected"
+      :some-page-selected="someTaskPageSelected"
+      :deleting="operationBusy"
+      show-select-all
+      @toggle-page="toggleTaskPage"
+      @select-all="selectAllTasks"
+      @clear="clearTaskSelection"
+      @delete="deleteSelectedTasks"
+    />
+
     <div id="voice-results" ref="historyPanel" class="taf-list-scroll" role="tabpanel" :aria-labelledby="`voice-results-status-${statusFilter}`" tabindex="0">
       <div v-if="!lastUpdatedAt && tasks.length && loading" role="status">正在核对上次保存的配音记录…</div>
       <div v-if="searchError" role="status">{{ searchError }}</div>
@@ -887,8 +971,13 @@ onBeforeUnmount(() => {
       </ListEmpty>
       <div v-else-if="tasks.length && !pagedTasks.length" class="empty" role="status">没有符合筛选条件的配音任务。<button type="button" @click="clearFilters">清除全部筛选</button></div>
       <div v-else class="task-list" :inert="!lastUpdatedAt">
-        <article v-for="task in pagedTasks" :key="task.id" class="task-card" :class="{ selected: taskDrawerId === task.id }">
+        <article v-for="task in pagedTasks" :key="task.id" class="task-card" :class="{ selected: taskDrawerId === task.id, checked: isTaskSelected(task.id) }">
           <header class="task-heading">
+            <label class="task-select" :title="task.status === 'running' ? '生成中的任务需先暂停后再删除' : `选择 ${task.display_name}`">
+              <input type="checkbox" :aria-label="`选择配音任务 ${task.display_name}`"
+                :checked="isTaskSelected(task.id)" :disabled="operationBusy || task.status === 'running'"
+                @change="toggleTaskSelection(task.id, ($event.target as HTMLInputElement).checked)" />
+            </label>
             <div class="task-title">
               <h3 :title="task.display_name">{{ task.display_name }}</h3>
               <p><strong>{{ task.execution === 'cloud' ? '云 GPU' : '本地' }}</strong> · {{ task.voice_profile_name }} · {{ voiceTagText(task.tts_engine, task.language) }} · {{ taskSegmentCount(task) }} 段
@@ -1375,8 +1464,12 @@ onBeforeUnmount(() => {
   position: relative;
 }
 .task-card.selected { border-color: var(--voice-accent); }
+.task-card.checked { border-color: #93b4e5; background: #f8fbff; }
 .task-card:has(.task-menu-items) { z-index: 1; }
-.task-heading { align-items: flex-start; display: flex; flex-wrap: wrap; gap: 8px 14px; justify-content: space-between; }
+.task-heading { align-items: flex-start; display: flex; flex-wrap: wrap; gap: 8px 12px; justify-content: space-between; }
+.task-select { align-items: center; cursor: pointer; display: inline-flex; flex: none; padding-top: 3px; }
+.task-select input { accent-color: var(--primary); cursor: pointer; height: 16px; margin: 0; width: 16px; }
+.task-select input:disabled { cursor: not-allowed; opacity: .45; }
 .task-badges { align-items: center; display: flex; gap: 6px; margin-inline-start: auto; }
 .task-title { flex: 1 1 160px; min-width: 0; overflow-wrap: anywhere; }
 .task-title h3 { font-size: 16px; line-height: 1.35; margin: 0; }

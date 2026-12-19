@@ -106,6 +106,12 @@ export const pendingExportCleanup = async () => unwrap<number>(await apiClient.g
 export const retryExportCleanup = async () =>
   unwrap<number>(await apiClient.post('/shot-books/export-cache/abandoned/retry', undefined, { timeout: 120000 }))
 interface DeleteResult { unconfirmed_remote: number, pending_cleanup?: number }
+export interface BatchDeleteBooksResult {
+  deleted: string[]
+  failed: { id: string; error: string }[]
+  unconfirmed_remote: number
+  pending_cleanup: number
+}
 async function deleteContent(path: string, terminateTasks: boolean): Promise<DeleteResult> {
   const result = unwrap<true | DeleteResult>(await apiClient.delete(path, {
     params: { terminate_tasks: terminateTasks },
@@ -114,6 +120,11 @@ async function deleteContent(path: string, terminateTasks: boolean): Promise<Del
   return result === true ? { unconfirmed_remote: 0 } : result
 }
 export const deleteBook = (id: string, terminateTasks = false) => deleteContent(bookPath(id), terminateTasks)
+export const batchDeleteBooks = async (ids: string[], terminateTasks = false) =>
+  unwrap<BatchDeleteBooksResult>(await apiClient.post(`${base}/batch-delete`, {
+    ids,
+    terminate_tasks: terminateTasks,
+  }, { timeout: 120000 }))
 export const deleteShot = (id: string, shot: string, terminateTasks = false) =>
   deleteContent(shotPath(id, shot), terminateTasks)
 export const saveShot = async (id: string, shot: string, fields: ShotFields) =>

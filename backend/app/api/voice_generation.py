@@ -5,7 +5,7 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import FileResponse
-from pydantic import BaseModel, StringConstraints
+from pydantic import BaseModel, Field, StringConstraints
 from sqlalchemy import case
 from sqlmodel import Session, select
 
@@ -33,6 +33,10 @@ class SubtitleRequest(BaseModel):
 
 class TaskRename(BaseModel):
     display_name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)]
+
+
+class TaskBatchDelete(BaseModel):
+    ids: list[Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]] = Field(min_length=1, max_length=500)
 
 
 @router.get("/tasks")
@@ -191,6 +195,24 @@ def resume_task(task_id: str, session: Session = Depends(get_session)) -> dict:
         return {"success": True, "data": data}
     except ValueError as exc:
         raise HTTPException(status_code=409, detail={"success": False, "error": str(exc)}) from exc
+
+
+@router.post("/tasks/batch-delete")
+def batch_delete_tasks(payload: TaskBatchDelete, session: Session = Depends(get_session)) -> dict:
+    deleted: list[str] = []
+    failed: list[dict[str, str]] = []
+    for task_id in dict.fromkeys(payload.ids):
+        task = session.get(VoiceGenerationTask, task_id)
+        if not task:
+            failed.append({"id": task_id, "error": "配音任务不存在"})
+            continue
+        try:
+            voice_generation_queue.delete_task(session, task)
+            deleted.append(task_id)
+        except (OSError, ValueError) as exc:
+            session.rollback()
+            failed.append({"id": task_id, "error": str(exc)})
+    return {"success": True, "data": {"deleted": deleted, "failed": failed}}
 
 
 @router.delete("/tasks/{task_id}")

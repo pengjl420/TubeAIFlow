@@ -4,6 +4,7 @@ from sqlmodel import Session
 from app.database import get_session
 from app.services import video_production_service as service
 from app.services.video_production_service import (
+    BatchDeleteInput,
     ProductionInput,
     ProgressInput,
     PublishInput,
@@ -30,6 +31,11 @@ def get_production(production_id: str, session: Session = Depends(get_session)) 
 @router.post("", status_code=201)
 def create_production(payload: ProductionInput, session: Session = Depends(get_session)) -> dict:
     return {"success": True, "data": service.create_production(session, payload)}
+
+
+@router.post("/batch-delete")
+def batch_delete_productions(payload: BatchDeleteInput, session: Session = Depends(get_session)) -> dict:
+    return {"success": True, "data": service.batch_delete_productions(session, payload.ids)}
 
 
 @router.put("/{production_id}/links")

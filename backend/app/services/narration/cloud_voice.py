@@ -137,10 +137,11 @@ def _segments(session, task):
 
 def _complete_subtitles(task, entries, output_path):
     try:
+        pauses = tts_service.load_segment_pauses(Path(output_path).parent, len(entries))
         content = forced_subtitles.srt_from_spoken_segments([
             (entry["text"], [SimpleNamespace(**row) for row in entry["alignment"]], entry["duration"])
             for entry in entries
-        ])
+        ], pauses=pauses)
         path = Path(output_path).with_name(f"{Path(task.output_filename).stem}.spoken.srt")
         write_text_atomic(path, content)
     except (OSError, ValueError) as exc:

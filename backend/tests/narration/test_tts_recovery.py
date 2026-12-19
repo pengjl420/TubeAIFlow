@@ -206,5 +206,55 @@ def test_cantonese_checkpoint_discards_pre_verification_audio(tmp_path):
     assert list(recovered.segments) == ["talk_0002"]
 
 
+def test_merge_segment_outputs_inserts_random_pauses_and_persists_them(tmp_path, monkeypatch):
+    output_dir = tmp_path / "task"
+    seg_dir = output_dir / "segments"
+    seg_dir.mkdir(parents=True)
+    seg1 = seg_dir / "talk_0001.wav"
+    seg2 = seg_dir / "talk_0002.wav"
+    seg3 = seg_dir / "talk_0003.wav"
+    write_wav(seg1, 1)
+    write_wav(seg2, 2)
+    write_wav(seg3, 3)
+
+    chosen = iter([350, 525])
+    monkeypatch.setattr(tts_service, "_random_segment_pause_ms", lambda: next(chosen))
+
+    concat_durations: list[float] = []
+
+    def fake_ffmpeg(args):
+        files = [Path(line[6:-1]) for line in Path(args[args.index("-i") + 1]).read_text(encoding="utf-8").splitlines()]
+        with wave.open(args[-1], "wb") as output:
+            output.setparams((1, 2, 8000, 0, "NONE", "not compressed"))
+            for file in files:
+                with wave.open(str(file), "rb") as wav:
+                    concat_durations.append(wav.getnframes() / wav.getframerate())
+                    output.writeframes(wav.readframes(wav.getnframes()))
+
+    def probe(path):
+        with wave.open(str(path), "rb") as wav:
+            return wav.getnframes() / wav.getframerate()
+
+    monkeypatch.setattr(tts_service, "run_ffmpeg", fake_ffmpeg)
+    monkeypatch.setattr(tts_service, "probe_duration", probe)
+
+    result = tts_service.merge_segment_outputs(
+        output_dir,
+        "talk.wav",
+        [
+            {"index": 1, "text": "First", "filename": seg1.name, "output_path": str(seg1), "duration": 1.0},
+            {"index": 2, "text": "Second", "filename": seg2.name, "output_path": str(seg2), "duration": 1.0},
+            {"index": 3, "text": "Third", "filename": seg3.name, "output_path": str(seg3), "duration": 1.0},
+        ],
+        "voice-generation-task",
+    )
+
+    assert concat_durations == [1.0, 0.35, 1.0, 0.525, 1.0]
+    assert result["duration"] == pytest.approx(3.875)
+    assert [item["pause_after"] for item in result["segments"]] == [0.35, 0.525, 0.0]
+    assert tts_service.load_segment_pauses(output_dir, 3) == [0.35, 0.525, 0.0]
+    assert not list((output_dir / "logs").glob("pauses-*"))
+
+
 if __name__ == "__main__":
     unittest.main()

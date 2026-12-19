@@ -98,9 +98,25 @@ export async function reconcileVoiceCloudBatch(taskId: string) {
   return unwrap<VoiceGenerationTask>(await apiClient.post(`/tools/voice-generation/tasks/${taskId}/cloud/reconcile`))
 }
 
+export interface BatchDeleteFailure {
+  id: string
+  error: string
+}
+
+export interface BatchDeleteResult {
+  deleted: string[]
+  failed: BatchDeleteFailure[]
+}
+
 export async function deleteVoiceGenerationTask(taskId: string) {
   return unwrap<{ id: string; recycled_paths: string[] }>(
     await apiClient.delete(`/tools/voice-generation/tasks/${taskId}`),
+  )
+}
+
+export async function batchDeleteVoiceGenerationTasks(ids: string[]) {
+  return unwrap<BatchDeleteResult>(
+    await apiClient.post('/tools/voice-generation/tasks/batch-delete', { ids }, { timeout: 120000 }),
   )
 }
 

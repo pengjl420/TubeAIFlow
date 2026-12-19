@@ -3,7 +3,7 @@ import re
 import unicodedata
 import wave
 from bisect import bisect_right
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from contextlib import ExitStack, contextmanager, nullcontext
 from pathlib import Path
 from threading import Lock
@@ -139,7 +139,14 @@ def srt_from_spoken_alignment(text: str, items, duration: float) -> str:
     return srt_from_spoken_segments([(text, items, duration)])
 
 
-def srt_from_spoken_segments(sources) -> str:
+def _pause_for(pauses: Sequence[float] | None, index: int) -> float:
+    if pauses is None or index >= len(pauses):
+        return 0.0
+    value = pauses[index]
+    return float(value) if isinstance(value, (int, float)) and math.isfinite(value) and value > 0 else 0.0
+
+
+def srt_from_spoken_segments(sources, pauses: Sequence[float] | None = None) -> str:
     blocks: list[str] = []
     offset = 0.0
     previous_end = 0
@@ -150,13 +157,18 @@ def srt_from_spoken_segments(sources) -> str:
         previous_end = _append_srt_blocks(
             blocks, _cue_groups(chunks, items, "spoken", duration), offset, duration, previous_end, index,
         )
-        offset += duration
+        offset += duration + _pause_for(pauses, index - 1)
     if not blocks:
         raise ValueError("没有生成可用的字幕，请核对音频和原文")
     return "\n\n".join(blocks) + "\n"
 
 
-def generate_srt(sources: Iterable[tuple[Path, str]], mode: SubtitleMode, language: str) -> str:
+def generate_srt(
+    sources: Iterable[tuple[Path, str]],
+    mode: SubtitleMode,
+    language: str,
+    pauses: Sequence[float] | None = None,
+) -> str:
     blocks = []
     offset = 0.0
     previous_end = 0
@@ -179,7 +191,7 @@ def generate_srt(sources: Iterable[tuple[Path, str]], mode: SubtitleMode, langua
             previous_end = _append_srt_blocks(
                 blocks, _cue_groups(chunks, items, mode, duration), offset, duration, previous_end, index,
             )
-            offset += duration
+            offset += duration + _pause_for(pauses, index - 1)
     if not blocks:
         raise ValueError("没有生成可用的字幕，请核对音频和原文")
     return "\n\n".join(blocks) + "\n"

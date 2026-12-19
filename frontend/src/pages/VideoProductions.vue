@@ -2,12 +2,13 @@
 import { computed, nextTick, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue'
 import { ArrowUpRight, Check, ChevronLeft, ChevronRight, Link2, ListChecks as EmptyIcon, Plus, RefreshCw, X } from 'lucide-vue-next'
 import {
-  deleteProduction, getProduction, listProductions, publishProduction, saveProductionLinks,
+  batchDeleteProductions, deleteProduction, getProduction, listProductions, publishProduction, saveProductionLinks,
   saveProductionProgress, saveProductionReleaseDate, undoProductionPublication,
   type Production, type ProductionDetail, type ProductionLinks, type ProductionStatus, type Stage,
 } from '../api/videoProductions'
 import { listBooks, listMediaBatches, listShotBookVoiceTasks } from '../api/shotBooks'
 import { listReader } from '../api/listCache'
+import BatchActionBar from '../components/common/BatchActionBar.vue'
 import ListEmpty from '../components/common/ListEmpty.vue'
 import ListSkeleton from '../components/common/ListSkeleton.vue'
 import ListPagination from '../components/common/ListPagination.vue'
@@ -15,9 +16,10 @@ import ListStatusTabs from '../components/common/ListStatusTabs.vue'
 import ReleaseDateFilter from '../components/common/ReleaseDateFilter.vue'
 import ReleaseDateInput from '../components/common/ReleaseDateInput.vue'
 import SearchField from '../components/common/SearchField.vue'
+import { useBatchSelection } from '../composables/useBatchSelection'
 import { usePagination } from '../composables/usePagination'
 import { ApiError } from '../api/client'
-import { confirmAction } from '../services/feedback'
+import { confirmAction, showToast } from '../services/feedback'
 import { formatDateTime, formatDuration } from '../utils/time'
 import { isDrawerBackdropClick } from '../utils/dialog'
 import { compareByReleaseDate, matchesReleaseDate, productionReleaseTone, releaseDateFromToday, shiftReleaseDate } from '../utils/releaseDate'
@@ -109,6 +111,20 @@ const {
   totalPages: pages,
   pagedItems: paged,
 } = usePagination(filtered, { initialPageSize: 10, resetOn: [query, filter, stageFilter, releaseDateFilter] })
+const {
+  selectedIds,
+  selectedCount,
+  selectableAllCount,
+  selectablePageCount,
+  allPageSelected,
+  somePageSelected,
+  isSelected,
+  toggleItem,
+  togglePage,
+  selectAll,
+  clearSelection,
+  removeIds,
+} = useBatchSelection(filtered, paged, { getId: row => row.id })
 const editable = computed(() => stages.filter(stage =>
   stage !== 'edit' && stage !== 'upload' && detail.value?.stages[stage].source === 'manual',
 ))
@@ -204,7 +220,43 @@ async function removeRecord(row: Production) {
   try {
     await deleteProduction(row.id)
     records.value = records.value.filter(record => record.id !== row.id)
+    removeIds([row.id])
     error.value = ''
+  } catch (err) {
+    error.value = (err as Error).message
+  } finally {
+    deleting.value = false
+  }
+}
+
+async function removeSelectedRecords() {
+  if (deleting.value || !selectedCount.value) return
+  const ids = [...selectedIds.value]
+  const confirmed = await confirmAction({
+    title: '批量删除制作记录',
+    description: `确定删除选中的 ${ids.length} 条制作记录及进度历史吗？`,
+    detail: '关联的配音任务、分镜文档和本地文件将保留。',
+    confirmText: '批量删除',
+    tone: 'danger',
+  })
+  if (!confirmed) return
+  deleting.value = true
+  try {
+    const result = await batchDeleteProductions(ids)
+    const deletedSet = new Set(result.deleted)
+    records.value = records.value.filter(record => !deletedSet.has(record.id))
+    removeIds(result.deleted)
+    if (detailId.value && deletedSet.has(detailId.value)) drawer.value?.close()
+    error.value = ''
+    if (result.failed.length) {
+      showToast({
+        title: `已删除 ${result.deleted.length} 条记录，${result.failed.length} 条失败`,
+        description: result.failed[0].error,
+        tone: result.deleted.length ? 'warning' : 'danger',
+      })
+    } else {
+      showToast({ title: `已删除 ${result.deleted.length} 条制作记录`, tone: 'success' })
+    }
   } catch (err) {
     error.value = (err as Error).message
   } finally {
@@ -399,6 +451,18 @@ onUnmounted(() => { window.clearInterval(timer); detailRevision++ })
         </button>
       </div>
     </header>
+    <BatchActionBar
+      :selected-count="selectedCount"
+      :page-selectable-count="selectablePageCount"
+      :total-selectable-count="selectableAllCount"
+      :all-page-selected="allPageSelected"
+      :some-page-selected="somePageSelected"
+      :deleting="deleting"
+      @toggle-page="togglePage"
+      @select-all="selectAll"
+      @clear="clearSelection"
+      @delete="removeSelectedRecords"
+    />
     <div id="production-results" ref="listViewport" class="taf-list-scroll" role="tabpanel" :aria-labelledby="tabId(filter)" tabindex="0">
       <div v-if="error" class="prod-message prod-error" role="alert">{{ error }} <button class="prod-button" @click="refresh()">重试</button></div>
       <ListSkeleton v-else-if="loading && !records.length" label="正在加载视频制作记录…" />
@@ -412,9 +476,13 @@ onUnmounted(() => { window.clearInterval(timer); detailRevision++ })
       <div v-if="!initialized && records.length && loading" role="status">正在核对上次保存的制作记录…</div>
       <div v-if="filtered.length" class="prod-table" :inert="!initialized">
         <table aria-label="视频制作记录">
-          <thead><tr><th scope="col">视频</th><th scope="col" aria-sort="descending">发布日期 ↓</th><th scope="col">配音时长</th><th scope="col">当前环节</th><th scope="col">状态 / 下一步</th><th scope="col">快捷入口</th><th scope="col">最近更新</th><th scope="col">操作</th></tr></thead>
+          <thead><tr><th scope="col" class="prod-select-col"><input type="checkbox" aria-label="全选本页制作记录" :checked="allPageSelected" :indeterminate="somePageSelected" :disabled="deleting || !paged.length" @change="togglePage(($event.target as HTMLInputElement).checked)" /></th><th scope="col">视频</th><th scope="col" aria-sort="descending">发布日期 ↓</th><th scope="col">配音时长</th><th scope="col">当前环节</th><th scope="col">状态 / 下一步</th><th scope="col">快捷入口</th><th scope="col">最近更新</th><th scope="col">操作</th></tr></thead>
           <tbody>
-            <tr v-for="row in paged" :key="row.id">
+            <tr v-for="row in paged" :key="row.id" :class="{ 'is-selected': isSelected(row.id) }">
+              <td class="prod-select-col">
+                <input type="checkbox" :aria-label="`选择制作记录 ${row.title}`" :checked="isSelected(row.id)" :disabled="deleting"
+                  @change="toggleItem(row.id, ($event.target as HTMLInputElement).checked)" />
+              </td>
               <th scope="row">
                 <button class="prod-title" :title="row.title" @click="open(row)">{{ row.title }}</button>
                 <small>建于 {{ formatDateTime(row.created_at) }}</small>
@@ -612,7 +680,10 @@ thead th:first-child { border-start-start-radius:var(--radius-lg); }
 thead th:last-child { border-start-end-radius:var(--radius-lg); }
 tbody tr > * { border-top:1px solid var(--line); }
 tbody tr:hover { background:#f7faff; }
+tbody tr.is-selected { background:var(--primary-soft); }
 th,td { padding:11px 13px; }
+.prod-select-col { width:38px; padding-right:4px; }
+.prod-select-col input { width:16px; height:16px; margin:0; vertical-align:middle; accent-color:var(--primary); cursor:pointer; }
 td:last-child,th:last-child { text-align:right; }
 tbody th { min-width:160px; width:23%; }
 .prod-release-cell { color:var(--ink-soft); white-space:nowrap; }

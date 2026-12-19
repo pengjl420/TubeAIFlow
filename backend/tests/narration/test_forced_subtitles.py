@@ -80,3 +80,29 @@ def test_tiny_cue_uses_only_available_segment_silence():
     result = forced_subtitles.srt_from_spoken_segments([("Now", [item], 0.8), ("Now", [item], 2)])
     assert "00:00:00,000 --> 00:00:00,800" in result
     assert "00:00:00,800 --> 00:00:01,800" in result
+
+
+def test_spoken_and_generate_srt_shift_offsets_by_segment_pauses(tmp_path, monkeypatch):
+    wav = tmp_path / "sample.wav"
+    with wave.open(str(wav), "wb") as audio:
+        audio.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
+        audio.writeframes(bytes(16000 * 2 * 2))
+
+    items = [
+        SimpleNamespace(text=text, start_time=index * 0.4, end_time=index * 0.4 + 0.3)
+        for index, text in enumerate(("甲", "乙"), start=1)
+    ]
+    spoken = forced_subtitles.srt_from_spoken_segments(
+        [("甲乙", items, 2.0), ("甲乙", items, 2.0)],
+        pauses=[0.45, 0.0],
+    )
+    assert "00:00:00,400 --> 00:00:01,400\n甲乙" in spoken
+    assert "00:00:02,850 --> 00:00:03,850\n甲乙" in spoken
+
+    monkeypatch.setattr(forced_subtitles, "_load_aligner", lambda: nullcontext(
+        SimpleNamespace(align=lambda **_kwargs: [SimpleNamespace(items=items)])
+    ))
+    generated = forced_subtitles.generate_srt(
+        [(wav, "甲乙"), (wav, "甲乙")], "spoken", "Chinese", pauses=[0.45, 0.0]
+    )
+    assert "00:00:02,850 --> 00:00:03,850\n甲乙" in generated

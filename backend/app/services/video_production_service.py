@@ -6,7 +6,7 @@ import json
 from datetime import UTC, datetime
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, StringConstraints
+from pydantic import BaseModel, Field, StringConstraints
 from sqlalchemy import case, delete, func
 from sqlalchemy.orm import aliased, load_only
 from sqlmodel import Session, select
@@ -32,6 +32,10 @@ class ProductionInput(BaseModel):
     voice_task_id: str | None = None
     book_id: str | None = None
     batch_id: str | None = None
+
+
+class BatchDeleteInput(BaseModel):
+    ids: list[Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]] = Field(min_length=1, max_length=500)
 
 
 class ProgressInput(BaseModel):
@@ -422,6 +426,27 @@ def delete_production(session: Session, production_id: str) -> None:
     )
     session.delete(record)
     session.commit()
+
+
+def batch_delete_productions(session: Session, production_ids: list[str]) -> dict:
+    unique_ids = list(dict.fromkeys(production_ids))
+    begin_immediate(session)
+    existing = set(session.exec(
+        select(VideoProduction.id).where(VideoProduction.id.in_(unique_ids))
+    ).all())
+    deleted = [pid for pid in unique_ids if pid in existing]
+    failed = [{"id": pid, "error": "视频制作记录不存在"} for pid in unique_ids if pid not in existing]
+    if deleted:
+        session.execute(
+            delete(VideoProductionEvent).where(VideoProductionEvent.production_id.in_(deleted))
+        )
+        session.execute(
+            delete(VideoProduction).where(VideoProduction.id.in_(deleted))
+        )
+        session.commit()
+    else:
+        session.rollback()
+    return {"deleted": deleted, "failed": failed}
 
 
 def undo_publication(session: Session, production_id: str) -> dict:

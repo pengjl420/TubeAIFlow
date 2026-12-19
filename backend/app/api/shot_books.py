@@ -41,6 +41,7 @@ from app.services.shot_media_delivery import merge_process_id, retry_abandoned
 from app.services.shot_references import describe_asset, image_status, load_references, reference_path, store_reference
 from app.services.shot_output_paths import book_archive_name, book_archive_path
 from app.services.shot_book_import import MAX_FILE_SIZE, parse_shot_book
+from app.shared.errors import AppError
 
 
 router = APIRouter(prefix="/shot-books", tags=["shot-books"])
@@ -48,6 +49,11 @@ router = APIRouter(prefix="/shot-books", tags=["shot-books"])
 
 class BookRename(BaseModel):
     project_title: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+
+
+class BookBatchDelete(BaseModel):
+    ids: list[Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]] = Field(min_length=1, max_length=500)
+    terminate_tasks: bool = False
 
 
 def _read(file: UploadFile):
@@ -279,6 +285,60 @@ def update_book_release_date(book_id: str, payload: ReleaseDateInput, session: S
         owner.release_date = payload.release_date
     session.commit()
     return {"success": True, "data": {"release_date": payload.release_date}}
+
+
+@router.post("/batch-delete")
+def batch_delete_books(payload: BookBatchDelete, session: Session = Depends(get_session)):
+    unique_ids = list(dict.fromkeys(payload.ids))
+    if not payload.terminate_tasks:
+        existing_ids = set(session.exec(select(ShotBook.id).where(ShotBook.id.in_(unique_ids))).all())
+        if existing_ids:
+            active_batches = set(session.exec(select(ShotMediaBatch.book_id).where(
+                ShotMediaBatch.book_id.in_(existing_ids),
+                ShotMediaBatch.status.in_(("queued", "images", "videos", "merge_pending", "merging")),
+            )).all())
+            active_jobs = set(session.exec(select(ShotImageJob.book_id).where(
+                ShotImageJob.book_id.in_(existing_ids),
+                ShotImageJob.status.in_((*ACTIVE_ASSET_STATUSES, "waiting_references")),
+            )).all())
+            conflicts = [book_id for book_id in unique_ids if book_id in active_batches or book_id in active_jobs]
+            if conflicts:
+                raise AppError(
+                    "SHOT_DELETE_REQUIRES_TERMINATION",
+                    "选中的分镜文档中有关联的生成任务或可重试批次，请确认是否终止后删除。",
+                    status_code=409,
+                    details={"book_ids": conflicts},
+                )
+    deleted: list[str] = []
+    failed: list[dict[str, str]] = []
+    unconfirmed_remote = 0
+    pending_cleanup = 0
+    for book_id in unique_ids:
+        try:
+            response = _delete_book_content(session, book_id, terminate_tasks=payload.terminate_tasks)
+        except HTTPException as exc:
+            session.rollback()
+            detail = exc.detail if isinstance(exc.detail, dict) else {}
+            if exc.status_code == 409 and detail.get("code") == "SHOT_DELETE_REQUIRES_TERMINATION" and not deleted:
+                raise AppError(
+                    "SHOT_DELETE_REQUIRES_TERMINATION",
+                    str(detail.get("error") or "选中的分镜文档中有关联的生成任务或可重试批次，请确认是否终止后删除。"),
+                    status_code=409,
+                    details={"book_ids": [book_id]},
+                ) from exc
+            failed.append({"id": book_id, "error": str(detail.get("error") or exc.detail)})
+            continue
+        deleted.append(book_id)
+        data = response.get("data")
+        if isinstance(data, dict):
+            unconfirmed_remote += int(data.get("unconfirmed_remote") or 0)
+            pending_cleanup += int(data.get("pending_cleanup") or 0)
+    return {"success": True, "data": {
+        "deleted": deleted,
+        "failed": failed,
+        "unconfirmed_remote": unconfirmed_remote,
+        "pending_cleanup": pending_cleanup,
+    }}
 
 
 @router.delete("/{book_id}")

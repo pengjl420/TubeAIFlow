@@ -376,15 +376,18 @@ def generate_task_subtitles(
             for i, segment in enumerate(segments):
                 if segment.audio_path and Path(segment.audio_path).parent.name == "aligned-segments":
                     sources[i] = (Path(segment.audio_path), segment.text)
+            pauses = tts_service.load_segment_pauses(audio_path.parent, len(sources))
             if not sources or any(not path.is_file() for path, _ in sources):
                 # Older jobs can have only a merged WAV. The same per-input limit applies.
                 if forced_subtitles.audio_duration(audio_path) > forced_subtitles.MAX_AUDIO_SECONDS:
                     raise ValueError("分段音频缺失，且完整音频超过 5 分钟，请重新生成配音")
                 sources = [(audio_path, task.text)]
+                pauses = None
             task_id = task.id
             session.rollback()
+        kwargs = {"pauses": pauses} if pauses and any(pauses) else {}
         content = forced_subtitles.generate_srt(
-            sources, mode, forced_subtitles.LANGUAGES.get(language, "Chinese")
+            sources, mode, forced_subtitles.LANGUAGES.get(language, "Chinese"), **kwargs
         )
         filename = f"{stem}.{mode}.srt"
         with _queue_state_lock:

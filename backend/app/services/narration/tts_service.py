@@ -3,9 +3,12 @@ import json
 import logging
 import math
 import os
+import random
 import shutil
 import subprocess
 import sys
+import tempfile
+import wave
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -29,6 +32,8 @@ from app.services.narration.transcript_segments import (
 
 logger = logging.getLogger(__name__)
 CANTONESE_ASR_MODEL_DIR = PROJECT_MODELS_DIR / "Qwen3-ASR-0.6B"
+SEGMENT_PAUSE_MIN_MS = 300
+SEGMENT_PAUSE_MAX_MS = 600
 
 
 def generate_segmented_audio(
@@ -174,36 +179,108 @@ def _fit_english_output(item, engine, voice, reference, parent, depth, lineage="
     return outputs
 
 
+def _random_segment_pause_ms() -> int:
+    return random.randint(SEGMENT_PAUSE_MIN_MS, SEGMENT_PAUSE_MAX_MS)
+
+
+def _wav_params(path: Path) -> tuple[int, int, int] | None:
+    try:
+        with wave.open(str(path), "rb") as audio:
+            nchannels, sampwidth, framerate, _, comptype, _ = audio.getparams()
+    except (OSError, wave.Error, EOFError):
+        return None
+    if comptype != "NONE" or nchannels <= 0 or sampwidth <= 0 or framerate <= 0:
+        return None
+    return nchannels, sampwidth, framerate
+
+
+def _write_silence_wav(
+    path: Path, nchannels: int, sampwidth: int, framerate: int, pause_ms: int
+) -> float:
+    frames = round(framerate * pause_ms / 1000)
+    if frames <= 0:
+        return 0.0
+    with wave.open(str(path), "wb") as audio:
+        audio.setparams((nchannels, sampwidth, framerate, 0, "NONE", "not compressed"))
+        audio.writeframes(bytes(frames * nchannels * sampwidth))
+    return frames / framerate
+
+
+def load_segment_pauses(output_dir: Path, expected_count: int) -> list[float]:
+    if expected_count <= 0:
+        return []
+    manifest_path = output_dir / "segments.json"
+    if not manifest_path.is_file():
+        return [0.0] * expected_count
+    try:
+        loaded = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return [0.0] * expected_count
+    if not isinstance(loaded, list) or len(loaded) != expected_count:
+        return [0.0] * expected_count
+    pauses: list[float] = []
+    for item in loaded:
+        value = item.get("pause_after", 0.0) if isinstance(item, dict) else 0.0
+        if (
+            isinstance(value, (int, float))
+            and not isinstance(value, bool)
+            and math.isfinite(value)
+            and value >= 0
+        ):
+            pauses.append(float(value))
+        else:
+            pauses.append(0.0)
+    return pauses
+
+
 def merge_segment_outputs(output_dir: Path, output_filename: str, segment_results: list[dict], runtime_id: str) -> dict:
     logs_dir = output_dir / "logs"
     logs_dir.mkdir(parents=True, exist_ok=True)
     output_path = output_dir / output_filename
     concat_path = logs_dir / "segments.txt"
-    concat_path.write_text(
-        "\n".join(
-            "file '" + Path(item["output_path"]).as_posix().replace("'", r"'\''") + "'"
-            for item in segment_results
-        ),
-        encoding="utf-8",
+    wav_params = (
+        _wav_params(Path(segment_results[0]["output_path"]))
+        if len(segment_results) > 1
+        else None
     )
     logger.info("Audio merge started: segments=%s", len(segment_results))
-    with atomic_wav(output_path) as temporary:
-        args = ["-y", "-f", "concat", "-safe", "0", "-i", str(concat_path), "-c", "copy", str(temporary)]
-        if task_control.status(runtime_id)["running"]:
-            run_ffmpeg(args, project_id=runtime_id)
-        else:
-            run_ffmpeg(args)
-        duration = probe_duration(temporary)
-        if not math.isfinite(duration) or duration <= 0:
-            raise RuntimeError("合并后的完整音频时长无效")
-        task_control.check_cancelled(runtime_id)
+    with tempfile.TemporaryDirectory(prefix="pauses-", dir=logs_dir) as pause_dir:
+        concat_entries: list[Path] = []
+        merged_segments: list[dict] = []
+        for index, item in enumerate(segment_results):
+            concat_entries.append(Path(item["output_path"]))
+            pause_after = 0.0
+            if wav_params is not None and index < len(segment_results) - 1:
+                pause_ms = _random_segment_pause_ms()
+                pause_path = Path(pause_dir) / f"pause_{index + 1:04d}.wav"
+                pause_after = _write_silence_wav(pause_path, *wav_params, pause_ms)
+                if pause_after > 0:
+                    concat_entries.append(pause_path)
+            merged_segments.append({**item, "pause_after": pause_after})
+        concat_path.write_text(
+            "\n".join(
+                "file '" + path.as_posix().replace("'", r"'\''") + "'"
+                for path in concat_entries
+            ),
+            encoding="utf-8",
+        )
+        with atomic_wav(output_path) as temporary:
+            args = ["-y", "-f", "concat", "-safe", "0", "-i", str(concat_path), "-c", "copy", str(temporary)]
+            if task_control.status(runtime_id)["running"]:
+                run_ffmpeg(args, project_id=runtime_id)
+            else:
+                run_ffmpeg(args)
+            duration = probe_duration(temporary)
+            if not math.isfinite(duration) or duration <= 0:
+                raise RuntimeError("合并后的完整音频时长无效")
+            task_control.check_cancelled(runtime_id)
 
     result = {
         "output_path": str(output_path),
         "duration": duration,
-        "segments": segment_results,
+        "segments": merged_segments,
     }
-    write_json(output_dir / "segments.json", segment_results)
+    write_json(output_dir / "segments.json", merged_segments)
     logger.info("Audio merge completed: duration=%.3fs", result["duration"])
     return result
 

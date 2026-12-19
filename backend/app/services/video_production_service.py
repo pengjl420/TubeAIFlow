@@ -252,6 +252,14 @@ def set_production_release_date(
         record_event(session, record, "", "release_date_updated", value or "已清除发布日期")
 
 
+def set_production_title(
+    session: Session, record: VideoProduction, value: str
+) -> None:
+    if record.title != value:
+        record.title = value
+        record_event(session, record, "", "renamed", value)
+
+
 def _set_links(session: Session, record: VideoProduction, payload: ProductionInput) -> None:
     voice = session.get(VoiceGenerationTask, payload.voice_task_id) if payload.voice_task_id else None
     book = session.get(ShotBook, payload.book_id) if payload.book_id else None

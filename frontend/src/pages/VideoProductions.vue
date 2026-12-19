@@ -36,7 +36,7 @@ const labels: Record<string, string> = {
   images: '生成图片中', videos: '生成视频中', merge_pending: '等待合并', merging: '合并中',
   merge_failed: '合并失败', succeeded: '已合并', linked: '更新关联', created: '创建记录',
   published: '已发布', unpublished: '撤销上传标记', youtube_link_updated: '更新链接',
-  release_date_updated: '修改发布日期',
+  release_date_updated: '修改发布日期', renamed: '修改名称',
 }
 const nextActions: Record<Stage, string> = {
   voice: '等待配音', excel: '制作并导入分镜 Excel', batch: '创建批量生成任务',

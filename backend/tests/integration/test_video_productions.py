@@ -257,3 +257,128 @@ def test_lifecycle(tmp_path, monkeypatch):
         assert session.get(VideoProduction, historical_id) is not None
     engine.dispose()
 
+
+def test_rename_voice_task_syncs_shot_books_and_productions(tmp_path, monkeypatch):
+    engine = create_engine("sqlite:///" + (tmp_path / "rename_sync.db").as_posix())
+    monkeypatch.setattr(database, "engine", engine)
+    database.create_db_and_tables()
+    ref = tmp_path / "reference.wav"
+    ref.touch()
+
+    with Session(engine) as session:
+        session.add(VoiceProfile(id="test-voice", name="Narrator", reference_audio_path=str(ref)))
+        session.commit()
+
+        payload = video_plans.VideoPlanRequest(
+            title="Initial Title",
+            original_transcript="A test transcript.",
+            voice_profile_id="test-voice",
+            output_filename="narration.wav",
+        )
+        task = video_plans.create_plan_and_generate_audio(payload, session)["data"]
+        production_id = productions.list_productions(session)["data"][0]["id"]
+
+        other_plan = video_plans.save_plan(
+            payload.model_copy(update={"title": "Unrelated Title"}), session
+        )["data"]
+        other_task = video_plans.generate_plan_audio(
+            other_plan["id"], session, video_plans.ExecutionRequest(track_production=False)
+        )["data"]
+
+        linked_book = ShotBook(
+            id="book-linked-001",
+            workbook_name="Storyboard.xlsx",
+            project_title="Initial Title",
+            voice_task_id=task["id"],
+            schema_version="v1",
+            source_kind="test",
+            source_name="",
+            source_sha256="",
+            aspect_ratio="16:9",
+            style_prompt="",
+            style_negative_prompt="",
+        )
+        unrelated_book = ShotBook(
+            id="book-other-002",
+            workbook_name="Other.xlsx",
+            project_title="Unrelated Title",
+            voice_task_id=other_task["id"],
+            schema_version="v1",
+            source_kind="test",
+            source_name="",
+            source_sha256="",
+            aspect_ratio="16:9",
+            style_prompt="",
+            style_negative_prompt="",
+        )
+        session.add_all([linked_book, unrelated_book])
+        session.commit()
+
+        expected_archive_name = shot_books.book_archive_name(linked_book)
+        renamed = voice_generation.rename_task(
+            task["id"], voice_generation.TaskRename(display_name="Synced Title"), session
+        )["data"]
+        assert renamed["display_name"] == "Synced Title"
+
+        refreshed_book = session.get(ShotBook, linked_book.id)
+        assert refreshed_book.project_title == "Synced Title"
+        assert refreshed_book.archive_name == expected_archive_name
+        assert session.get(ShotBook, unrelated_book.id).project_title == "Unrelated Title"
+
+        production_entry = productions.get_production(production_id, session)["data"]
+        assert production_entry["title"] == "Synced Title"
+        rename_events = [e for e in production_entry["events"] if e.action == "renamed"]
+        assert len(rename_events) == 1
+        assert rename_events[0].note == "Synced Title"
+
+        # Repeating the same name should not append duplicate rename events.
+        voice_generation.rename_task(
+            task["id"], voice_generation.TaskRename(display_name="Synced Title"), session
+        )
+        production_entry = productions.get_production(production_id, session)["data"]
+        assert len([e for e in production_entry["events"] if e.action == "renamed"]) == 1
+
+        # Voice task without a production record still syncs its linked shot book.
+        voice_generation.rename_task(
+            other_task["id"], voice_generation.TaskRename(display_name="Standalone Renamed"), session
+        )
+        assert session.get(ShotBook, unrelated_book.id).project_title == "Standalone Renamed"
+
+        # A shot book linked only through VideoProduction.book_id also syncs when its voice task is renamed.
+        bridged_plan = video_plans.save_plan(
+            payload.model_copy(update={"title": "Bridged Voice"}), session
+        )["data"]
+        bridged_task = video_plans.generate_plan_audio(
+            bridged_plan["id"], session, video_plans.ExecutionRequest(track_production=False)
+        )["data"]
+        bridged_book = ShotBook(
+            id="book-bridged-003",
+            workbook_name="Bridged.xlsx",
+            project_title="Old Bridged Book",
+            voice_task_id=None,
+            schema_version="v1",
+            source_kind="test",
+            source_name="",
+            source_sha256="",
+            aspect_ratio="16:9",
+            style_prompt="",
+            style_negative_prompt="",
+        )
+        session.add(bridged_book)
+        session.commit()
+        bridged_prod = productions.create_production(
+            productions.ProductionInput(
+                title="Old Bridged Production",
+                voice_task_id=bridged_task["id"],
+                book_id=bridged_book.id,
+            ),
+            session,
+        )["data"]
+        voice_generation.rename_task(
+            bridged_task["id"], voice_generation.TaskRename(display_name="Bridged Synced"), session
+        )
+        assert session.get(ShotBook, bridged_book.id).project_title == "Bridged Synced"
+        assert productions.get_production(bridged_prod["id"], session)["data"]["title"] == "Bridged Synced"
+    engine.dispose()
+
+

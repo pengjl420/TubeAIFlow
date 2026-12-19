@@ -6,15 +6,21 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field, StringConstraints
-from sqlalchemy import case
+from sqlalchemy import case, or_
 from sqlmodel import Session, select
 
-from app.services.video_production_service import ReleaseDateInput, set_production_release_date
+from app.services.video_production_service import (
+    ReleaseDateInput,
+    set_production_release_date,
+    set_production_title,
+)
 from app.database import begin_immediate, get_session
 from app.config import get_settings
 from app.infrastructure.file_storage import ensure_inside_workspace
 from app.services.narration.output_paths import voice_output_directory
 from app.services.narration.tts_checkpoint import checkpoint_audio_path
+from app.services.shot_output_paths import book_archive_name
+from app.models.shot_book import ShotBook
 from app.models.video_plan import VoiceSegmentCount
 from app.models.video_production import VideoProduction
 from app.models.voice_generation import VoiceGenerationTask
@@ -105,6 +111,28 @@ def rename_task(task_id: str, payload: TaskRename, session: Session = Depends(ge
     begin_immediate(session)
     task = _get_task_or_404(session, task_id)
     task.display_name = payload.display_name
+    production = session.exec(
+        select(VideoProduction).where(VideoProduction.voice_task_id == task.id)
+    ).one_or_none()
+    book_conditions = [ShotBook.voice_task_id == task.id]
+    if production is not None and production.book_id:
+        book_conditions.append(ShotBook.id == production.book_id)
+    books = session.exec(select(ShotBook).where(or_(*book_conditions))).all()
+    for book in books:
+        if book.project_title != payload.display_name:
+            book.archive_name = book_archive_name(book)
+            book.project_title = payload.display_name
+    productions_by_id: dict[str, VideoProduction] = {}
+    if production is not None:
+        productions_by_id[production.id] = production
+    book_ids = [book.id for book in books]
+    if book_ids:
+        for linked_production in session.exec(
+            select(VideoProduction).where(VideoProduction.book_id.in_(book_ids))
+        ).all():
+            productions_by_id[linked_production.id] = linked_production
+    for linked_production in productions_by_id.values():
+        set_production_title(session, linked_production, payload.display_name)
     session.commit()
     return {"success": True, "data": voice_generation_queue.serialize_task(session, task)}
 

@@ -6,12 +6,13 @@ export interface StandardPrompt {
   key: string
   title: string
   content: string
+  usage_notes: string
   updated_at: string
   category_id: string | null
   position: number
 }
 
-export type PromptFields = Pick<StandardPrompt, 'title' | 'content' | 'category_id'>
+export type PromptFields = Pick<StandardPrompt, 'title' | 'content' | 'usage_notes' | 'category_id'>
 
 export interface PromptCategory {
   id: string

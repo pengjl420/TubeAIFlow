@@ -12,7 +12,7 @@ from sqlmodel import SQLModel
 from app.infrastructure.video_production_triggers import install_video_production_triggers
 from app.shared.time import utc_now_iso
 
-LATEST_SCHEMA_VERSION = 77
+LATEST_SCHEMA_VERSION = 78
 BASELINE_SCHEMA_VERSION = 43
 
 _COMPUTE_POWER_CONFLICT_TRIGGER = """
@@ -385,6 +385,12 @@ def _upgrade_60_onward(connection, version: int) -> None:
             CREATE UNIQUE INDEX uq_voice_generation_tasks_running ON voice_generation_tasks (status)
             WHERE status = 'running' AND cloud_config_json = ''
         """)
+
+    elif version == 78 and inspect(connection).has_table("standard_prompts"):
+        if "usage_notes" not in _columns(connection, "standard_prompts"):
+            connection.exec_driver_sql(
+                "ALTER TABLE standard_prompts ADD COLUMN usage_notes VARCHAR NOT NULL DEFAULT ''"
+            )
 
 
 def bootstrap_or_upgrade(connection, *, target_version: int, validate_fn) -> None:

@@ -943,21 +943,6 @@ onBeforeUnmount(() => {
       </div>
     </header>
 
-    <BatchActionBar
-      v-if="filteredTasks.length && lastUpdatedAt"
-      :selected-count="selectedTaskCount"
-      :page-selectable-count="selectableTaskPageCount"
-      :total-selectable-count="selectableTaskAllCount"
-      :all-page-selected="allTaskPageSelected"
-      :some-page-selected="someTaskPageSelected"
-      :deleting="operationBusy"
-      show-select-all
-      @toggle-page="toggleTaskPage"
-      @select-all="selectAllTasks"
-      @clear="clearTaskSelection"
-      @delete="deleteSelectedTasks"
-    />
-
     <div id="voice-results" ref="historyPanel" class="taf-list-scroll" role="tabpanel" :aria-labelledby="`voice-results-status-${statusFilter}`" tabindex="0">
       <div v-if="!lastUpdatedAt && tasks.length && loading" role="status">正在核对上次保存的配音记录…</div>
       <div v-if="searchError" role="status">{{ searchError }}</div>
@@ -1085,7 +1070,30 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
-    <ListPagination v-if="filteredTasks.length" v-model:page="taskPage" v-model:page-size="pageSize" :pages="totalPages" :total="filteredTasks.length" />
+    <ListPagination v-if="filteredTasks.length" v-model:page="taskPage" v-model:page-size="pageSize" :pages="totalPages" :total="filteredTasks.length">
+      <template #leading>
+        <label class="voice-select-all" :class="{ disabled: operationBusy || !lastUpdatedAt || !selectableTaskPageCount }">
+          <input
+            type="checkbox"
+            aria-label="全选本页配音任务"
+            :checked="allTaskPageSelected"
+            :indeterminate="someTaskPageSelected"
+            :disabled="operationBusy || !lastUpdatedAt || !selectableTaskPageCount"
+            @change="toggleTaskPage(($event.target as HTMLInputElement).checked)"
+          />
+          <span>全选本页</span>
+        </label>
+      </template>
+    </ListPagination>
+    <BatchActionBar
+      v-if="filteredTasks.length && lastUpdatedAt"
+      :selected-count="selectedTaskCount"
+      :total-selectable-count="selectableTaskAllCount"
+      :deleting="operationBusy"
+      @select-all="selectAllTasks"
+      @clear="clearTaskSelection"
+      @delete="deleteSelectedTasks"
+    />
 
     <dialog ref="planDrawer" class="voice-plan-drawer taf-drawer" aria-labelledby="voice-plan-drawer-title"
       @cancel.prevent="closePlanDrawer" @click.self="isDrawerBackdropClick($event) && closePlanDrawer()">
@@ -1847,6 +1855,32 @@ onBeforeUnmount(() => {
 .segment-meta small { background: var(--voice-inset); border-radius: 7px; font-variant-numeric: tabular-nums; padding: 3px 7px; }
 .segment-audio { border-top: 1px solid var(--voice-border); min-width: 0; padding-top: 8px; }
 .segment-audio small { display: block; margin-top: 4px; }
+.voice-select-all {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 34px;
+  color: var(--ink);
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  user-select: none;
+  white-space: nowrap;
+}
+.voice-select-all.disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+.voice-select-all input {
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  accent-color: var(--primary);
+  cursor: pointer;
+}
+.voice-select-all.disabled input {
+  cursor: not-allowed;
+}
 .spin { animation: voice-spin .8s linear infinite; }
 @keyframes voice-spin { to { transform: rotate(360deg); } }
 @container (max-width: 820px) {

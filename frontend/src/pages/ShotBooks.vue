@@ -107,7 +107,6 @@ const {
   selectedIds: selectedBookIds,
   selectedCount: selectedBookCount,
   selectableAllCount: selectableBookAllCount,
-  selectablePageCount: selectableBookPageCount,
   allPageSelected: allBookPageSelected,
   somePageSelected: someBookPageSelected,
   toggleItem: toggleBookSelection,
@@ -1030,19 +1029,6 @@ async function removeSelectedBooks() {
         </button>
       </div>
     </header>
-    <BatchActionBar
-      v-if="!bookId"
-      :selected-count="selectedBookCount"
-      :page-selectable-count="selectableBookPageCount"
-      :total-selectable-count="selectableBookAllCount"
-      :all-page-selected="allBookPageSelected"
-      :some-page-selected="someBookPageSelected"
-      :deleting="deleting"
-      @toggle-page="toggleBookPage"
-      @select-all="selectAllBooks"
-      @clear="clearBookSelection"
-      @delete="removeSelectedBooks"
-    />
     <div ref="libraryViewport" :id="bookId ? undefined : 'shot-book-results'"
       :class="{ 'taf-list-scroll': !bookId }" :tabindex="bookId ? undefined : 0"
       :role="bookId ? undefined : 'tabpanel'" :aria-labelledby="bookId ? undefined : `shot-book-results-status-${bookStatusFilter}`">
@@ -1068,6 +1054,15 @@ async function removeSelectedBooks() {
         :deleting="deleting" :preview="!initialized" />
     </div>
     <ListPagination v-if="!bookId && matchingBooks.length" v-model:page="bookPage" v-model:page-size="bookPageSize" :pages="bookPages" :total="matchingBooks.length" />
+    <BatchActionBar
+      v-if="!bookId"
+      :selected-count="selectedBookCount"
+      :total-selectable-count="selectableBookAllCount"
+      :deleting="deleting"
+      @select-all="selectAllBooks"
+      @clear="clearBookSelection"
+      @delete="removeSelectedBooks"
+    />
     <ShotBookImportDrawer v-if="importOpen && !bookId" @close="closeImport" @imported="openImportedBook" />
     <ShotBatchQueueDialog v-if="queueDialogOpen && !bookId" :release-calendar="releaseCalendar"
       @close="queueDialogOpen = false" @saved="queuePositionSaved" @refresh="refreshLibraryStatus" />

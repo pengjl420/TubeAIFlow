@@ -24,7 +24,7 @@ def test_v48_preserves_prompts_and_persists_library_changes(tmp_path, monkeypatc
         legacy, = api.list_prompts(session)["data"]
         assert legacy.model_dump() == {
             "key": TRANSCRIPT_PROMPT_KEY, "title": "自定义分段", "content": "保留所有原文。",
-            "updated_at": "previous", "category_id": "voice",
+            "usage_notes": "", "updated_at": "previous", "category_id": "voice",
             "position": 0,
         }
         original = [row.model_dump() for row in api.list_categories(session)["data"]]
@@ -148,4 +148,50 @@ def test_standard_prompt_allows_long_markdown_content(tmp_path, monkeypatch):
             created.key, api.PromptUpdate(content=updated_markdown), session,
         )["data"]
         assert updated.content == updated_markdown
+    engine.dispose()
+
+
+def test_v78_adds_optional_usage_notes_and_preserves_existing_prompts(tmp_path, monkeypatch):
+    engine = create_engine(f"sqlite:///{tmp_path / 'app.db'}")
+    monkeypatch.setattr(database, "engine", engine)
+    database._apply_migrations(target_version=77)
+    with engine.begin() as connection:
+        connection.exec_driver_sql(
+            "INSERT INTO standard_prompts (key, title, content, updated_at, category_id, position) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            ("legacy_key", "旧提示词", "旧内容", "previous", "voice", 1),
+        )
+    database.create_db_and_tables()
+
+    with Session(engine) as session:
+        rows = {row.key: row for row in api.list_prompts(session)["data"]}
+        assert rows["legacy_key"].usage_notes == ""
+
+        created_empty = api.create_prompt(
+            api.PromptCreate(title="无说明", content="正文"), session,
+        )["data"]
+        assert created_empty.usage_notes == ""
+
+        created_with_notes = api.create_prompt(
+            api.PromptCreate(title="带说明", content="正文", usage_notes="第一步：上传风格文档\n第二步：粘贴大纲"),
+            session,
+        )["data"]
+        assert created_with_notes.usage_notes == "第一步：上传风格文档\n第二步：粘贴大纲"
+
+        # Partial update omitting usage_notes preserves existing notes
+        kept = api.update_prompt(
+            created_with_notes.key, api.PromptUpdate(content="更新后的正文"), session,
+        )["data"]
+        assert kept.usage_notes == "第一步：上传风格文档\n第二步：粘贴大纲"
+
+        # Whitespace-only or None clears usage_notes
+        cleared = api.update_prompt(
+            created_with_notes.key, api.PromptUpdate(content="更新后的正文", usage_notes="   \n  "), session,
+        )["data"]
+        assert cleared.usage_notes == ""
+
+        updated = api.update_prompt(
+            created_with_notes.key, api.PromptUpdate(content="更新后的正文", usage_notes="用于生成首章脚本"), session,
+        )["data"]
+        assert updated.usage_notes == "用于生成首章脚本"
     engine.dispose()

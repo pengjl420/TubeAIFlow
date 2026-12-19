@@ -15,6 +15,7 @@ class PromptUpdate(BaseModel):
     content: str = Field(min_length=1)
     title: str | None = Field(default=None, min_length=1, max_length=80)
     category_id: str | None = None
+    usage_notes: str | None = None
 
 
 class PromptCreate(PromptUpdate):
@@ -95,6 +96,9 @@ def _apply_prompt_fields(prompt: StandardPrompt, payload: PromptUpdate, session:
         if payload.category_id is not None and session.get(StandardPromptCategory, payload.category_id) is None:
             raise HTTPException(status_code=409, detail="所选分类已不存在，请刷新页面后重试")
         prompt.category_id = payload.category_id
+    if "usage_notes" in payload.model_fields_set:
+        notes = payload.usage_notes or ""
+        prompt.usage_notes = notes if notes.strip() else ""
     prompt.content = payload.content
     prompt.updated_at = utc_now_iso()
 

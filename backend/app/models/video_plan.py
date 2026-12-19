@@ -27,6 +27,7 @@ class StandardPrompt(SQLModel, table=True):
     key: str = Field(primary_key=True)
     title: str
     content: str
+    usage_notes: str = Field(default="", sa_column_kwargs={"server_default": ""})
     updated_at: str = Field(default_factory=utc_now_iso)
     category_id: str | None = Field(default=None, foreign_key="standard_prompt_categories.id", index=True)
     position: int = Field(default=0, sa_column=Column(Integer, nullable=False, server_default="0"))

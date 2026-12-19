@@ -22,31 +22,39 @@ function jump() {
 
 <template>
   <nav class="list-pagination" aria-label="列表分页">
-    <span>共 {{ total }} 条</span>
-    <select v-model="pageSize" aria-label="每页显示条数">
-      <option :value="10">10 条/页</option>
-      <option :value="20">20 条/页</option>
-      <option :value="50">50 条/页</option>
-    </select>
-    <div class="page-controls">
-      <button type="button" aria-label="上一页" title="上一页" :disabled="page <= 1" @click="page--">
-        <ChevronLeft :size="16" aria-hidden="true" />
-      </button>
-      <span role="status">第 {{ page }} / {{ pages }} 页</span>
-      <button type="button" aria-label="下一页" title="下一页" :disabled="page >= pages" @click="page++">
-        <ChevronRight :size="16" aria-hidden="true" />
-      </button>
+    <div v-if="$slots.leading" class="list-pagination-leading">
+      <slot name="leading" />
     </div>
-    <form class="page-controls" @submit.prevent="jump">
-      <label :for="jumpId">跳至</label>
-      <input :id="jumpId" v-model="targetPage" type="text" inputmode="numeric" aria-label="跳转到指定页" :disabled="pages <= 1" />
-      <button type="submit" :disabled="pages <= 1">跳转</button>
-    </form>
+    <div class="list-pagination-controls">
+      <span>共 {{ total }} 条</span>
+      <select v-model="pageSize" aria-label="每页显示条数">
+        <option :value="10">10 条/页</option>
+        <option :value="20">20 条/页</option>
+        <option :value="50">50 条/页</option>
+      </select>
+      <div class="page-controls">
+        <button type="button" aria-label="上一页" title="上一页" :disabled="page <= 1" @click="page--">
+          <ChevronLeft :size="16" aria-hidden="true" />
+        </button>
+        <span role="status">第 {{ page }} / {{ pages }} 页</span>
+        <button type="button" aria-label="下一页" title="下一页" :disabled="page >= pages" @click="page++">
+          <ChevronRight :size="16" aria-hidden="true" />
+        </button>
+      </div>
+      <form class="page-controls" @submit.prevent="jump">
+        <label :for="jumpId">跳至</label>
+        <input :id="jumpId" v-model="targetPage" type="text" inputmode="numeric" aria-label="跳转到指定页" :disabled="pages <= 1" />
+        <button type="submit" :disabled="pages <= 1">跳转</button>
+      </form>
+    </div>
   </nav>
 </template>
 
 <style scoped>
-.list-pagination, .page-controls {
+.list-pagination,
+.list-pagination-leading,
+.list-pagination-controls,
+.page-controls {
   display: flex;
   align-items: center;
   gap: 8px;
@@ -54,12 +62,21 @@ function jump() {
 .list-pagination {
   flex-wrap: wrap;
   justify-content: flex-end;
+  gap: 8px 16px;
   border-top: 1px solid var(--line);
   padding-top: 8px;
   color: var(--ink-soft);
   font-size: 13px;
 }
-.list-pagination :is(button, input, select) {
+.list-pagination-leading {
+  margin-inline-end: auto;
+}
+.list-pagination-controls {
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  margin-inline-start: auto;
+}
+.list-pagination-controls :is(button, input, select) {
   min-height: 34px;
   border: 1px solid var(--line);
   border-radius: 8px;
@@ -67,10 +84,10 @@ function jump() {
   color: var(--ink);
   font: inherit;
 }
-.list-pagination select { padding-inline-start: 8px; }
-.list-pagination input { width: 56px; padding: 4px; text-align: center; }
-.list-pagination button { display: inline-grid; place-items: center; min-width: 34px; padding: 4px 8px; }
-.list-pagination button:hover:not(:disabled) { border-color: var(--primary); background-color: var(--primary-soft); }
-.list-pagination :disabled { opacity: .55; cursor: not-allowed; }
-.list-pagination :focus-visible { outline: 2px solid var(--primary); outline-offset: 1px; }
+.list-pagination-controls select { padding-inline-start: 8px; }
+.list-pagination-controls input { width: 56px; padding: 4px; text-align: center; }
+.list-pagination-controls button { display: inline-grid; place-items: center; min-width: 34px; padding: 4px 8px; }
+.list-pagination-controls button:hover:not(:disabled) { border-color: var(--primary); background-color: var(--primary-soft); }
+.list-pagination-controls :disabled { opacity: .55; cursor: not-allowed; }
+.list-pagination-controls :focus-visible { outline: 2px solid var(--primary); outline-offset: 1px; }
 </style>

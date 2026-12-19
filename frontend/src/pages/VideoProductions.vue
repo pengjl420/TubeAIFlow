@@ -115,7 +115,6 @@ const {
   selectedIds,
   selectedCount,
   selectableAllCount,
-  selectablePageCount,
   allPageSelected,
   somePageSelected,
   isSelected,
@@ -451,18 +450,6 @@ onUnmounted(() => { window.clearInterval(timer); detailRevision++ })
         </button>
       </div>
     </header>
-    <BatchActionBar
-      :selected-count="selectedCount"
-      :page-selectable-count="selectablePageCount"
-      :total-selectable-count="selectableAllCount"
-      :all-page-selected="allPageSelected"
-      :some-page-selected="somePageSelected"
-      :deleting="deleting"
-      @toggle-page="togglePage"
-      @select-all="selectAll"
-      @clear="clearSelection"
-      @delete="removeSelectedRecords"
-    />
     <div id="production-results" ref="listViewport" class="taf-list-scroll" role="tabpanel" :aria-labelledby="tabId(filter)" tabindex="0">
       <div v-if="error" class="prod-message prod-error" role="alert">{{ error }} <button class="prod-button" @click="refresh()">重试</button></div>
       <ListSkeleton v-else-if="loading && !records.length" label="正在加载视频制作记录…" />
@@ -519,6 +506,14 @@ onUnmounted(() => { window.clearInterval(timer); detailRevision++ })
     </div>
 
     <ListPagination v-if="filtered.length" v-model:page="page" v-model:page-size="pageSize" :pages="pages" :total="filtered.length" />
+    <BatchActionBar
+      :selected-count="selectedCount"
+      :total-selectable-count="selectableAllCount"
+      :deleting="deleting"
+      @select-all="selectAll"
+      @clear="clearSelection"
+      @delete="removeSelectedRecords"
+    />
 
     <dialog ref="drawer" class="taf-drawer prod-drawer" aria-labelledby="production-drawer-title"
       @close="afterClose" @cancel="saving && $event.preventDefault()"

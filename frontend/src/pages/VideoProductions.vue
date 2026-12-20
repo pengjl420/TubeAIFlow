@@ -49,8 +49,6 @@ const query = ref('')
 const stageFilter = ref<Stage | ''>('')
 const releaseDateFilter = ref('')
 const releaseCalendar = ref(new Date())
-const earliestFilterDate = computed(() => releaseDateFromToday(-2, releaseCalendar.value))
-const latestFilterDate = computed(() => releaseDateFromToday(7, releaseCalendar.value))
 type StatusFilter = keyof typeof filters
 const filter = ref<StatusFilter>('all')
 const tabId = (id: StatusFilter) => 'production-results-status-' + id
@@ -438,7 +436,7 @@ onUnmounted(() => { window.clearInterval(timer); detailRevision++ })
           <option value="">全部环节</option>
           <option v-for="stage in stages" :key="stage" :value="stage">{{ stageNames[stage] }}</option>
         </select>
-        <ReleaseDateFilter v-model="releaseDateFilter" :records="records" :min-date="earliestFilterDate" :max-date="latestFilterDate" />
+        <ReleaseDateFilter v-model="releaseDateFilter" :records="records" />
         <button v-if="hasFilters" type="button" class="taf-list-action" aria-label="清除筛选" title="清除筛选" @click="clearFilters">
           <X :size="15" aria-hidden="true" /><span>清除筛选</span>
         </button>

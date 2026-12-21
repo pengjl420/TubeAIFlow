@@ -1,5 +1,4 @@
 <script setup lang="ts">
-import PublishingDialog from '../components/common/PublishingDialog.vue'
 import { generationTime } from '../utils/voiceTime'
 import { loadEnglishSegmentMode, saveEnglishSegmentMode, type EnglishSegmentMode } from '../utils/voicePreferences'
 import { AudioLines as EmptyIcon } from 'lucide-vue-next'
@@ -44,7 +43,6 @@ import { activeProgress, cloudProgress, searchTranscripts } from '../api/voiceGe
 import { ApiError } from '../api/client'
 import { confirmAction, dismissToast, showToast, type ToastOptions } from '../services/feedback'
 
-const publishing = ref<{ channel?: string; voice?: string }>()
 
 const route = useRoute()
 const releaseDateDialog = ref<InstanceType<typeof ReleaseDateDialog>>()
@@ -1054,7 +1052,6 @@ onBeforeUnmount(() => {
               <a v-if="task.subtitle_url" class="voice-button compact" :href="voiceGenerationSubtitleUrl(task)"><Download :size="15" /> 下载 SRT</a>
               <span v-else-if="task.subtitle_status === 'pending' || task.subtitle_status === 'cloud_queued'" class="subtitle-status" role="status"><Loader2 class="spin" :size="15" /> 正在生成口播字幕…</span>
               <span v-else-if="task.subtitle_status !== 'failed'" class="subtitle-status">无口播字幕</span>
-              <button v-if="task.subtitle_url" class="voice-button compact" type="button" @click="publishing = { channel: task.channel_id || undefined, voice: task.id }">发布套件与封面</button>
             </div>
           </div>
 
@@ -1380,7 +1377,6 @@ onBeforeUnmount(() => {
       </form>
     </dialog>
   </section>
-  <PublishingDialog v-if="publishing" v-bind="publishing" @close="publishing = undefined" />
 </template>
 <style scoped>
 .plan-drawer-bottom {

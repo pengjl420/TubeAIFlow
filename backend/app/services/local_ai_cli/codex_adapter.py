@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 from app.config import get_settings
@@ -13,6 +15,23 @@ from app.services.local_ai_cli.base import (
     CliHealthStatus,
     CliRunRequest,
 )
+
+
+def _windows_codex_path() -> str | None:
+    app_data = Path.home() / "AppData"
+    for variable, folder, relative in (
+        ("LOCALAPPDATA", "Local", "Programs/OpenAI/Codex/bin/codex.exe"),
+        ("APPDATA", "Roaming", "npm/codex.cmd"),
+    ):
+        root = os.environ.get(variable)
+        roots = [app_data / folder]
+        if root and Path(root).is_absolute():
+            roots.insert(0, Path(root))
+        for directory in dict.fromkeys(roots):
+            candidate = directory / relative
+            if candidate.is_file():
+                return str(candidate)
+    return None
 
 
 class CodexCliAdapter:
@@ -24,6 +43,8 @@ class CodexCliAdapter:
         if candidate.is_file():
             return configured, str(candidate.resolve())
         resolved = shutil.which(configured)
+        if not resolved and configured == "codex" and sys.platform == "win32":
+            resolved = _windows_codex_path()
         return configured, resolved
 
     def detect(self) -> CliHealthStatus:
@@ -40,6 +61,8 @@ class CodexCliAdapter:
                 [resolved, "--version"],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=8,
                 check=False,
             )

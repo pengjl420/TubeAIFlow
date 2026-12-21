@@ -412,6 +412,106 @@ class ChannelsAndStage1CliTests(unittest.TestCase):
             self.assertEqual(cont.status_code, 200)
             self.assertEqual(cont.json()["data"]["status"], "queued")
 
+    def test_publish_and_thumbnail(self):
+        from queue import Queue
+
+        from app.services import publishing
+
+        with (
+            patch.object(publishing, "get_settings", lambda: self._fake_settings),
+            patch.object(publishing, "_queue", Queue()),
+        ):
+            self._exercise_publishing(publishing)
+
+    def _exercise_publishing(self, service):
+        import threading
+
+        bundle = (
+            Path(__file__).resolve().parents[3] / "docs/architecture/publishing/quiet-citadel.json"
+        )
+        prompts = json.loads(bundle.read_text())["channels"][0]["prompts"]
+        cid = self.client.post("/api/channels", json={"name": "Publish test"}).json()["data"]["id"]
+        self._created_channel_ids.append(cid)
+        for prompt in prompts:
+            response = self.client.post(
+                f"/api/channels/{cid}/prompts", json={**prompt, "is_enabled": True}
+            )
+            assert response.status_code == 201, response.text
+        url = "/api/publishing"
+        upload = {
+            "data": {"channel_id": cid},
+            "files": {"file": ("source.srt", SAMPLE_SRT.encode())},
+        }
+        assert self.client.post(url, **upload).status_code == 409
+        self.client.post(
+            f"/api/channels/{cid}/assets/style_bible", files={"file": ("bible.txt", b"warm light")}
+        )
+        content = prompts[0]["content"]
+        kit = json.JSONDecoder().raw_decode(content[content.index("{") :])[0]
+        kit["chapters"].append({"cue_order": 2, "start_ms": 3200, "title": "Second"})
+        script = self.workspace / "mock_cli"
+        script.write_text(f"""#!{sys.executable}
+import sys, json
+from pathlib import Path
+if '--version' in sys.argv: sys.exit(0)
+prompt = sys.stdin.read()
+if Path('inputs/source.srt').exists():
+    assert Path('inputs/style_bible.txt').read_text() == 'warm light'
+    Path('work/publish_kit.json').write_text({json.dumps(kit)!r} if 'Repair work/' in prompt else '{{}}')
+else:
+    from PIL import Image
+    assert json.loads(Path('inputs/thumbnail_concept.json').read_text())['typography']['text'] == 'OWN YOUR TIME'
+    Image.new('RGB',(1280,720)).save('work/thumbnail.png')
+""")
+        script.chmod(0o700)
+        self._fake_settings.codex_cli_path = str(script)
+        voice = self._create_completed_voice_task(self._create_voice_profile().id, channel_id=cid)
+        queued = self.client.post(url, data={"voice_id": voice.id, "channel_id": cid}).json()[
+            "data"
+        ]
+
+        def post(job, op, body=None):
+            return self.client.post(
+                f"{url}/{job['id']}/{op}",
+                params={"revision": job["revision"], "run_id": job["run_id"]},
+                json=body,
+            )
+
+        assert post(queued, "cancel").json()["data"]["status"] == "cancelled"
+        service.process(service._queue.get_nowait(), threading.Event())
+        first = self.client.post(url, **upload).json()["data"]
+        detail = url + "/" + first["id"]
+        service.process(service._queue.get_nowait(), threading.Event())
+        job = self.client.get(detail).json()["data"]
+        assert job["status"] == "completed", job
+        assert job["kit"] == kit
+        kit["chapters"][1]["start_ms"] = 3201
+        assert post(job, "edit", kit).status_code == 422
+        kit["chapters"][1]["start_ms"] = 3200
+        kit["thumbnail_concept"]["typography"]["text"] = "OWN YOUR TIME"
+        edited = post(job, "edit", kit).json()["data"]
+        assert post(job, "thumbnail").status_code == 409
+        image = post(edited, "thumbnail").json()["data"]
+        assert post(image, "thumbnail").status_code == 409
+        path = service._queue.get_nowait()
+        service.process(path, threading.Event())
+        done = self.client.get(detail).json()["data"]
+        assert done["status"] == "completed", done
+        assert self.client.get(detail + "/images/" + image["run_id"]).content.startswith(b"\x89PNG")
+        again = post(done, "thumbnail").json()["data"]
+        again["status"] = "running"
+        service.save(path, again)
+        service.recover()
+        assert service.load(path)["status"] == "uncertain"
+        assert post(again, "thumbnail").status_code == 409
+        assert post(again, "reconcile").status_code == 422
+        assert post(again, "acknowledge").status_code == 200
+        self.client.post(
+            f"/api/channels/{cid}/assets/style_bible", files={"file": ("bible.txt", b"changed")}
+        )
+        assert self.client.get(detail).json()["data"]["stale"]
+        assert post(again, "thumbnail").status_code == 409
+
     def test_stage1_validator_catches_errors(self) -> None:
         srt_path = self.workspace / "sample.srt"
         srt_path.write_text(SAMPLE_SRT, encoding="utf-8")

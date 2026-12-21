@@ -32,6 +32,7 @@ CHANNEL_PROMPT_ROLE_LABELS: dict[str, str] = {
 
 CHANNEL_OUTPUT_CONTRACTS: tuple[str, ...] = (
     "stage1_master_json",
+    "publish_kit_json",
     "markdown",
     "plain_text",
     "image",

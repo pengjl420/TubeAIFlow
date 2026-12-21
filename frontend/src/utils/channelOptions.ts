@@ -78,6 +78,7 @@ export const STORYBOARD_REPAIR_ROUND_OPTIONS: ReadonlyArray<SelectOption<number>
 
 export const OUTPUT_CONTRACT_LABELS: Record<ChannelOutputContract, string> = {
   stage1_master_json: 'Stage 1 分镜 JSON (stage1_master_json)',
+  publish_kit_json: '发布套件 JSON (publish_kit_json)',
   markdown: 'Markdown 文档 (markdown)',
   plain_text: '纯文本脚本 (plain_text)',
   image: '图片产物 (image)',
@@ -86,6 +87,7 @@ export const OUTPUT_CONTRACT_LABELS: Record<ChannelOutputContract, string> = {
 
 export const OUTPUT_CONTRACT_SHORT_LABELS: Record<ChannelOutputContract, string> = {
   stage1_master_json: 'Stage 1 JSON',
+  publish_kit_json: '发布套件 JSON',
   markdown: 'Markdown',
   plain_text: '纯文本',
   image: '图片',
@@ -115,7 +117,7 @@ export const PROMPT_ROLE_DEFAULTS: Record<
   script_batch_7_9: { output_contract: 'plain_text', required_inputs: [] },
   spoken_polish: { output_contract: 'plain_text', required_inputs: ['script_txt'] },
   storyboard_stage1: { output_contract: 'stage1_master_json', required_inputs: ['srt_file', 'xlsx_template'] },
-  publish_kit: { output_contract: 'markdown', required_inputs: ['style_bible', 'srt_file'] },
+  publish_kit: { output_contract: 'publish_kit_json', required_inputs: ['style_bible', 'srt_file'] },
   thumbnail_gen: { output_contract: 'image', required_inputs: ['thumbnail_concept'] },
   custom: { output_contract: 'custom', required_inputs: [] },
 }

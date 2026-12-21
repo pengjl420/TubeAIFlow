@@ -64,6 +64,10 @@ Cantonese CosyVoice narration also requires the local model at `models/Qwen3-ASR
 .\backend\.venv\Scripts\python.exe -m pip install -r backend\requirements-alignment.txt
 ```
 
+### Publishing kit and thumbnail
+
+Configure a local CLI and a UTF-8 style bible in Channels. Import the [example bundle](docs/architecture/publishing/quiet-citadel.json) without replacing existing prompts and enable both templates. Open the publishing panel from a completed voice task or upload a UTF-8 SRT (up to 10 MB) from Channels. Review and save edits to the JSON kit before confirming the thumbnail. The CLI needs image generation and file output support. Check uncertain runs before retrying to avoid duplicate charges. Archives live under `publishing/` in the workspace. Your CLI may send inputs to its model provider. YouTube upload remains manual.
+
 ### Storyboards, cloud generation, and MP4 output
 
 1. Prepare a workbook with the [Excel storyboard template](outputs/srt-storyboard-v1/TubeAiFolw_SRT分镜生产模板_v1.xlsx), then upload, preview, and import it in Storyboards.

@@ -14,6 +14,7 @@ export type ChannelPromptRole =
 
 export type ChannelOutputContract =
   | 'stage1_master_json'
+  | 'publish_kit_json'
   | 'markdown'
   | 'plain_text'
   | 'image'

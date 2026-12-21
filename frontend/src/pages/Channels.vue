@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import PublishingDialog from '../components/common/PublishingDialog.vue'
 import { computed, nextTick, onBeforeUnmount, reactive, ref, watch, onMounted } from 'vue'
 import { useRouter } from 'vue-router'
 import {
@@ -93,6 +94,8 @@ async function confirm(message: string) {
   })
 }
 
+const publishing = ref<{ channel?: string; voice?: string }>()
+
 const router = useRouter()
 const loading = ref(false)
 const saving = ref(false)
@@ -118,7 +121,7 @@ const channels = ref<ChannelItem[]>([])
 const voices = ref<VoiceProfile[]>([])
 const meta = ref<ChannelMeta>({
   prompt_roles: [],
-  output_contracts: ['stage1_master_json', 'markdown', 'plain_text', 'image', 'custom'],
+  output_contracts: ['stage1_master_json', 'publish_kit_json', 'markdown', 'plain_text', 'image', 'custom'],
   topic_statuses: ['planned', 'scripting', 'voiced', 'producing', 'published'],
   cli_providers: ['codex', 'antigravity', 'inherit_global'],
 })
@@ -303,12 +306,7 @@ const promptForm = reactive({
   output_contract: 'stage1_master_json' as ChannelOutputContract,
   is_enabled: true,
 })
-const selectedInputPreset = ref('')
 const customInputDraft = ref('')
-
-const availableInputPresets = computed(() =>
-  REQUIRED_INPUT_PRESETS.filter(opt => !promptForm.required_inputs.includes(opt.value)),
-)
 
 // Topic editor dialog state
 const editingTopicId = ref<string | null>(null)
@@ -652,13 +650,14 @@ function onPromptRoleChange() {
   }
 }
 
-function addRequiredInputFromPreset() {
-  const val = selectedInputPreset.value.trim()
+function addRequiredInputFromPreset(event: Event) {
+  const select = event.target as HTMLSelectElement
+  const val = select.value
+  select.value = ''
   if (!val) return
   if (!promptForm.required_inputs.includes(val)) {
     promptForm.required_inputs.push(val)
   }
-  selectedInputPreset.value = ''
 }
 
 function addCustomRequiredInput() {
@@ -686,7 +685,6 @@ function openCreatePrompt() {
   promptForm.content = ''
   applyPromptRoleDefaults('storyboard_stage1')
   promptForm.is_enabled = true
-  selectedInputPreset.value = ''
   customInputDraft.value = ''
   openDialog(promptDialog.value)
 }
@@ -700,7 +698,6 @@ function openEditPrompt(p: ChannelPromptItem) {
   promptForm.required_inputs = [...p.required_inputs]
   promptForm.output_contract = p.output_contract
   promptForm.is_enabled = p.is_enabled
-  selectedInputPreset.value = ''
   customInputDraft.value = ''
   openDialog(promptDialog.value)
 }
@@ -1003,6 +1000,7 @@ onMounted(() => {
           </div>
 
           <div class="detail-actions">
+            <button class="ch-btn secondary" type="button" @click="publishing = { channel: selectedChannel.id }">发布套件与封面</button>
             <button
               class="ch-btn secondary"
               type="button"
@@ -1843,16 +1841,23 @@ onMounted(() => {
               </span>
             </div>
             <p v-else class="muted chips-empty">未选择任何前置依赖，可从下方下拉添加。</p>
+            <small v-if="promptForm.role === 'thumbnail_gen'" class="muted">
+              封面创意来自发布套件中的封面设计方案。确认方案后，系统会自动传给生图 CLI，无需上传文件。
+            </small>
             <div class="chips-adder">
               <select
-                v-model="selectedInputPreset"
                 class="ch-select compact"
                 aria-label="选择预设依赖输入"
                 @change="addRequiredInputFromPreset"
               >
                 <option value="">+ 选择预设依赖输入…</option>
-                <option v-for="opt in availableInputPresets" :key="opt.value" :value="opt.value">
-                  {{ opt.label }}
+                <option
+                  v-for="opt in REQUIRED_INPUT_PRESETS"
+                  :key="opt.value"
+                  :value="opt.value"
+                  :disabled="promptForm.required_inputs.includes(opt.value)"
+                >
+                  {{ opt.label }}{{ promptForm.required_inputs.includes(opt.value) ? '（已选）' : '' }}
                 </option>
               </select>
               <div class="custom-chip-input">
@@ -2026,6 +2031,7 @@ onMounted(() => {
       @open-book="handleStage1OpenBook"
     />
   </section>
+  <PublishingDialog v-if="publishing" v-bind="publishing" @close="publishing = undefined" />
 </template>
 
 <style scoped>

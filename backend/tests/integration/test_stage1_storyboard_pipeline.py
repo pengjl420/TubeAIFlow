@@ -533,7 +533,7 @@ def test_storyboard_tasks_preview_auto_import_and_production_sync(tmp_path: Path
         resp_create = client.post(
             "/api/storyboard-tasks",
             files={"file": ("demo.json", valid_bytes, "application/json")},
-            data={"voice_task_id": voice_id, "auto_import": "true"},
+            data={"voice_task_id": voice_id, "auto_import": "true", "execution_mode": "immediate"},
         )
         assert resp_create.status_code == 201
         created = resp_create.json()["data"]

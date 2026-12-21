@@ -101,6 +101,16 @@ Web 版通过浏览器访问本地服务，优先支持 Windows 10 / 11。桌面
 .\backend\.venv\Scripts\python.exe -m pip install -r backend\requirements-alignment.txt
 ```
 
+### 发布套件与封面
+
+在「频道管理」上传 UTF-8 风格圣经并配置本地 CLI。可将 [The Quiet Citadel 示例频道包](docs/architecture/publishing/quiet-citadel.json) 导入已有频道，保持替换关闭，再分别启用发布套件（`publish_kit_json`）与封面（`image`）两条提示词。旧 Markdown 提示词需先改成[结构化输出](docs/architecture/publishing/README.md)。
+
+1. 从已完成的配音任务点击「发布套件与封面」，或在频道管理中点击同名按钮上传 UTF-8 SRT（最大 10 MB）。点击「生成发布套件」。该流程独立于分镜与 DeepSeek。
+2. 校对文案、章节和设计方案，修改后保存新版本。章节按字幕出现顺序从 1 计数，时间填写对应起点毫秒。可导出 JSON 或复制包含章节的完整简介。
+3. 「封面创意」是封面生成的预设依赖，下拉列表中标记为「已选」。确认方案后，系统自动将发布套件的 `thumbnail_concept` 传给支持生图并能写入文件的 CLI，无需另行上传。每次重绘都可能产生费用。核对封面文字后下载 PNG。遇到「待核对」先检查本地产物和 CLI 任务记录，确认没有未完成的提交后再重绘。
+
+记录和输入副本保存在工作目录的 `publishing/` 下。CLI 可能将输入发给所配置的模型服务。不会自动发布到 YouTube。
+
 ### 分镜、云端生成与成片
 
 1. 按[分镜导入规则](backend/app/services/shot_book_import.py)准备版本为 `tubeaifolw.storyboard.v1` 的 `.xlsx` 工作簿（最大 10 MB）。在「分镜管理」上传、预览并确认导入。

@@ -1,0 +1,150 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "title",
+    "tags",
+    "description",
+    "subscribe_cta",
+    "chapters",
+    "disclaimer",
+    "pinned_comment",
+    "thumbnail_concept"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "const": 1
+    },
+    "title": {
+      "type": "string",
+      "pattern": "\\S"
+    },
+    "tags": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "\\S"
+      },
+      "minItems": 1,
+      "maxItems": 10,
+      "uniqueItems": true
+    },
+    "description": {
+      "type": "string",
+      "pattern": "\\S"
+    },
+    "subscribe_cta": {
+      "type": "string",
+      "pattern": "\\S"
+    },
+    "chapters": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "cue_order",
+          "start_ms",
+          "title"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "cue_order": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "start_ms": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "title": {
+            "type": "string",
+            "pattern": "\\S"
+          }
+        }
+      },
+      "minItems": 1
+    },
+    "disclaimer": {
+      "type": "string",
+      "pattern": "\\S"
+    },
+    "pinned_comment": {
+      "type": "string",
+      "pattern": "\\S"
+    },
+    "thumbnail_concept": {
+      "type": "object",
+      "required": [
+        "core_visual_concept",
+        "main_subject",
+        "composition",
+        "lighting_and_color",
+        "typography",
+        "overall_visual_impact",
+        "avoid"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "core_visual_concept": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "main_subject": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "composition": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "lighting_and_color": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "typography": {
+          "type": "object",
+          "required": [
+            "text",
+            "font",
+            "color",
+            "placement"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "text": {
+              "type": "string",
+              "pattern": "^[A-Za-z]+(?:['’-][A-Za-z]+)*(?: [A-Za-z]+(?:['’-][A-Za-z]+)*){1,3}$"
+            },
+            "font": {
+              "const": "classic refined serif"
+            },
+            "color": {
+              "enum": [
+                "Warm Parchment Ivory",
+                "Soft Stone Cream"
+              ]
+            },
+            "placement": {
+              "type": "string",
+              "pattern": "\\S"
+            }
+          }
+        },
+        "overall_visual_impact": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "avoid": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "\\S"
+          },
+          "minItems": 1
+        }
+      }
+    }
+  }
+}

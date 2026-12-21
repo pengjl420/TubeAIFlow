@@ -141,7 +141,7 @@ def _execute_cli_once(
     adapter: LocalAICliAdapter,
     request: CliRunRequest,
     *,
-    log_path: Path,
+    log_path: Path | None,
     cancel_event: threading.Event | None = None,
     log_callback: Callable[[str], None] | None = None,
 ) -> CliRunResult:
@@ -181,6 +181,8 @@ def _execute_cli_once(
         if stream is None:
             return
         for line in stream:
+            if log_path is None:
+                continue  # Drain without recording potentially sensitive CLI output.
             bucket.append(line)
             with log_file_lock:
                 with log_path.open("a", encoding="utf-8") as fh:
@@ -224,7 +226,7 @@ def _execute_cli_once(
     stdout = "".join(stdout_chunks)
     stderr = "".join(stderr_chunks)
     last_message = ""
-    if spec.last_message_path and spec.last_message_path.is_file():
+    if log_path is not None and spec.last_message_path and spec.last_message_path.is_file():
         try:
             last_message = spec.last_message_path.read_text(encoding="utf-8", errors="replace").strip()
         except OSError:
@@ -240,6 +242,14 @@ def _execute_cli_once(
         cancelled=cancelled,
         duration_seconds=round(time.monotonic() - started, 2),
     )
+
+
+def run_artifact_cli(provider: str, directory: Path, prompt: str, cancel: threading.Event) -> CliRunResult:
+    request = CliRunRequest(
+        provider=provider, work_dir=directory, prompt_text=prompt,
+        timeout_seconds=get_settings().codex_cli_timeout_seconds or 900,
+    )
+    return _execute_cli_once(get_adapter(provider), request, log_path=None, cancel_event=cancel)
 
 
 def run_stage1_cli_session(

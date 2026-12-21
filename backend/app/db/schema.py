@@ -12,7 +12,7 @@ from sqlmodel import SQLModel
 from app.infrastructure.video_production_triggers import install_video_production_triggers
 from app.shared.time import utc_now_iso
 
-LATEST_SCHEMA_VERSION = 79
+LATEST_SCHEMA_VERSION = 80
 BASELINE_SCHEMA_VERSION = 43
 
 _COMPUTE_POWER_CONFLICT_TRIGGER = """
@@ -395,6 +395,33 @@ def _upgrade_60_onward(connection, version: int) -> None:
 
     elif version == 79:
         SQLModel.metadata.tables["storyboard_generation_tasks"].create(connection, checkfirst=True)
+
+    elif version == 80:
+        for table_name in ("channels", "channel_prompts", "channel_topics"):
+            SQLModel.metadata.tables[table_name].create(connection, checkfirst=True)
+        for table_name in ("voice_generation_tasks", "video_plans"):
+            if inspect(connection).has_table(table_name) and "channel_id" not in _columns(connection, table_name):
+                connection.exec_driver_sql(
+                    f"ALTER TABLE {table_name} ADD COLUMN channel_id VARCHAR REFERENCES channels (id) ON DELETE SET NULL"
+                )
+        if inspect(connection).has_table("storyboard_generation_tasks"):
+            cols = _columns(connection, "storyboard_generation_tasks")
+            for name, definition in (
+                ("channel_id", "VARCHAR REFERENCES channels (id) ON DELETE SET NULL"),
+                ("stage1_provider", "VARCHAR NOT NULL DEFAULT 'upload'"),
+                ("auto_continue_deepseek", "BOOLEAN NOT NULL DEFAULT 1"),
+                ("stage1_attempts", "INTEGER NOT NULL DEFAULT 0"),
+                ("stage1_session_id", "VARCHAR"),
+                ("stage1_summary_json", "VARCHAR"),
+            ):
+                if name not in cols:
+                    connection.exec_driver_sql(
+                        f"ALTER TABLE storyboard_generation_tasks ADD COLUMN {name} {definition}"
+                    )
+            connection.exec_driver_sql(
+                "CREATE INDEX IF NOT EXISTS ix_storyboard_tasks_channel_id "
+                "ON storyboard_generation_tasks (channel_id)"
+            )
 
 
 def bootstrap_or_upgrade(connection, *, target_version: int, validate_fn) -> None:

@@ -20,6 +20,7 @@ from app.infrastructure.logging_config import task_log_context
 from app.infrastructure.output_names import INVALID_FILENAME, WINDOWS_RESERVED_NAMES, new_record_id, without_video_extension
 from app.infrastructure.recycle_bin import move_existing_to_recycle_bin
 from app.models.narration import VoiceProfile
+from app.models.channel import Channel
 from app.models.cloud_voice_batch import CloudVoiceBatch
 from app.models.video_plan import VideoPlan, VideoTranscriptSegment, VoiceSegmentCount
 from app.models.video_production import VideoProduction, VideoProductionEvent
@@ -91,6 +92,7 @@ def enqueue(
         task = VoiceGenerationTask(
             id=new_record_id(session, VoiceGenerationTask),
             plan_id=plan.id if plan else None,
+            channel_id=plan.channel_id if plan else None,
             voice_profile_id=profile.id,
             voice_profile_name=profile.name,
             text=content,
@@ -205,6 +207,9 @@ def serialize_task(session: Session, task: VoiceGenerationTask) -> dict:
             data["cloud_state"] = batch.status if batch else None
             data["cloud_message"] = batch.error if batch else None
         plan = session.get(VideoPlan, task.plan_id) if task.plan_id else None
+        channel = session.get(Channel, task.channel_id) if task.channel_id else None
+        data["channel_id"] = task.channel_id
+        data["channel_name"] = channel.name if channel else None
         data["video_title"] = plan.title if plan else None
         data["display_name"] = task.display_name or data["video_title"] or task.output_filename
         profile = _plan_voice(plan) if plan else voice_profile_service.get_profile(session, task.voice_profile_id)
@@ -293,10 +298,12 @@ def task_summaries(session: Session) -> list[dict]:
         select(task, VideoPlan.title, VideoPlan.tts_engine, VideoPlan.language, VoiceProfile,
                VideoProduction.id, VideoProduction.release_date, CloudVoiceBatch.status, CloudVoiceBatch.error,
                counts.total, counts.done, task.cloud_config_json != "",
-               case((task.plan_id.is_(None), task.text), else_=""))
+               case((task.plan_id.is_(None), task.text), else_=""),
+               Channel.name)
         .options(defer(task.text, raiseload=True), defer(task.cloud_config_json, raiseload=True))
         .select_from(task)
         .outerjoin(VideoPlan, VideoPlan.id == task.plan_id)
+        .outerjoin(Channel, Channel.id == task.channel_id)
         .outerjoin(VoiceProfile, (task.plan_id.is_(None)) & (VoiceProfile.id == task.voice_profile_id))
         .outerjoin(VideoProduction, VideoProduction.voice_task_id == task.id)
         .outerjoin(CloudVoiceBatch, (CloudVoiceBatch.task_id == task.id) & CloudVoiceBatch.status.in_(cloud_voice.ACTIVE))
@@ -312,11 +319,13 @@ def task_summaries(session: Session) -> list[dict]:
             positions.setdefault(item.queue_sequence, running + queued + 1)
             queued += 1
     results = []
-    for item, title, tts, language, profile, linked, date, state, error, total, done, cloud, legacy in rows:
+    for item, title, tts, language, profile, linked, date, state, error, total, done, cloud, legacy, channel_name in rows:
         config = voice_profile_service.load_profile_config(profile) if profile else {}
         base = f"/api/tools/voice-generation/tasks/{item.id}"
         data = item.model_dump(exclude={"workspace", "cloud_config_json", "text", "output_path"})
         data.update(
+            channel_id=item.channel_id,
+            channel_name=channel_name,
             video_title=title, display_name=item.display_name or title or item.output_filename,
             release_date=date if linked else item.release_date, execution="cloud" if cloud else "local",
             cloud_state=state, cloud_message=error,
@@ -399,6 +408,10 @@ def generate_task_subtitles(
                 task.subtitle_status = "ready"
                 task.subtitle_error = None
                 session.commit()
+        if mode == "spoken":
+            from app.services import storyboard_task_service
+
+            storyboard_task_service.maybe_enqueue_stage1_for_voice(task_id)
         return {"filename": filename, "content": content}
 
 
@@ -609,11 +622,13 @@ def process_next_subtitle() -> bool:
             return False
         task_id = task.id
         error = None
+        triggered_stage1 = False
         with task_log_context(task_id):
             try:
                 path = spoken_subtitle_path(task)
                 if not path or not path.is_file():
                     generate_task_subtitles(session, task, "spoken")
+                    triggered_stage1 = True
             except forced_subtitles.AlignmentBusy:
                 return False
             except Exception as exc:
@@ -627,6 +642,10 @@ def process_next_subtitle() -> bool:
                     current.subtitle_error = error
                     current.updated_at = utc_now_iso()
                     session.commit()
+            if not error and not triggered_stage1:
+                from app.services import storyboard_task_service
+
+                storyboard_task_service.maybe_enqueue_stage1_for_voice(task_id)
         return True
 
 

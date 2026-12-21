@@ -108,6 +108,22 @@ def _batch_stage(batch: ShotMediaBatch, started_at: str | None) -> dict:
 
 
 def _storyboard_stage(task: StoryboardGenerationTask) -> dict:
+    if task.status == "stage1_queued":
+        return _stage("queued", source="auto", detail="storyboard_stage1_queued")
+    if task.status in ("stage1_running", "stage1_validating"):
+        return _stage(
+            "running",
+            source="auto",
+            started_at=task.started_at,
+            detail=f"storyboard_{task.status}",
+        )
+    if task.status == "stage1_ready":
+        return _stage(
+            "waiting",
+            source="auto",
+            started_at=task.started_at,
+            detail="storyboard_stage1_ready",
+        )
     if task.status == "queued":
         return _stage("queued", source="auto", detail="storyboard_queued")
     if task.status == "running":
@@ -179,7 +195,15 @@ def project_production(
     elif storyboard_task and not record.book_id and storyboard_task.status != "succeeded":
         manual_excel_status = (manual.get("excel") or {}).get("status")
         has_manual_excel = bool(manual_excel_status and manual_excel_status != "waiting")
-        if storyboard_task.status in {"queued", "running", "needs_review"} or not has_manual_excel:
+        if storyboard_task.status in {
+            "stage1_queued",
+            "stage1_running",
+            "stage1_validating",
+            "stage1_ready",
+            "queued",
+            "running",
+            "needs_review",
+        } or not has_manual_excel:
             stages["excel"] = _storyboard_stage(storyboard_task)
     if batch:
         stages["batch"] = _batch_stage(batch, batch_start)

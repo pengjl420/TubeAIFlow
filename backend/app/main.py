@@ -10,6 +10,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from sqlmodel import Session
 
 from app.api import (
+    channels,
     cloud_gpu,
     cloud_tts,
     compute,
@@ -69,6 +70,7 @@ async def lifespan(_app: FastAPI):
         workers.append(shot_media_delivery.start_worker())
         workers.append(youtube_download.start_worker())
         workers.append(storyboard_task_service.start_worker())
+        workers.append(storyboard_task_service.start_stage1_worker())
         logger.info("Startup ms: database=%.1f recovery=%.1f workers=%.1f",
                     (database_ready-start)*1000, (recovered-database_ready)*1000, (perf_counter()-recovered)*1000)
         yield
@@ -226,6 +228,7 @@ app.include_router(shot_books.router, prefix="/api")
 app.include_router(shot_connections.router, prefix="/api")
 app.include_router(shot_images.router, prefix="/api")
 app.include_router(shot_media_batches.router, prefix="/api")
+app.include_router(channels.router, prefix="/api")
 app.include_router(storyboard_tasks.router, prefix="/api")
 app.include_router(standard_prompts.router, prefix="/api")
 app.include_router(youtube_downloads.router, prefix="/api")

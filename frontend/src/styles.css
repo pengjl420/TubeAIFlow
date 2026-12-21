@@ -480,6 +480,16 @@ a:focus-visible {
   transform: translateX(22px) scale(0.98);
 }
 
+.app-dialog-shell {
+  background: transparent;
+  border: 0;
+  color: inherit;
+  overflow: visible;
+  padding: 0;
+}
+
+.app-dialog-shell::backdrop { background: transparent; }
+
 .app-dialog-backdrop {
   align-items: center;
   backdrop-filter: blur(7px);

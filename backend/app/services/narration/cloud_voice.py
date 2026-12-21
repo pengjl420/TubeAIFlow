@@ -244,7 +244,16 @@ def _schedule(session: Session, task: VoiceGenerationTask) -> None:
             current.status, current.finished_at, current.error_message = "completed", utc_now_iso(), None
         current.subtitle_status, current.subtitle_error = subtitle
     current.updated_at = utc_now_iso()
+    ready_task_id = (
+        current.id
+        if not batch and current.status == "completed" and current.subtitle_status == "ready"
+        else None
+    )
     session.commit()
+    if ready_task_id:
+        from app.services import storyboard_task_service
+
+        storyboard_task_service.maybe_enqueue_stage1_for_voice(ready_task_id)
 
 
 def _upload(http, path: Path, filename: str) -> str:

@@ -173,6 +173,10 @@ function stageText(row: Production, stage: Stage) {
   if (item.status === 'waiting' && stage !== row.active_stage) return '待开始'
   if (stage === 'upload' && row.published_at) return '已发布'
   if (item.detail === 'imported') return '已导入'
+  if (stage === 'excel' && item.detail === 'storyboard_stage1_queued') return 'Stage 1 排队中'
+  if (stage === 'excel' && item.detail === 'storyboard_stage1_running') return 'Stage 1 策划中'
+  if (stage === 'excel' && item.detail === 'storyboard_stage1_validating') return 'Stage 1 校验中'
+  if (stage === 'excel' && item.detail === 'storyboard_stage1_ready') return 'Stage 1 待确认'
   if (stage === 'excel' && item.detail === 'storyboard_queued') return 'AI 分镜排队中'
   if (stage === 'excel' && item.detail === 'storyboard_running') {
     const p = row.storyboard_progress

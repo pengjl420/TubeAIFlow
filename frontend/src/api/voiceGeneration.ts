@@ -5,6 +5,8 @@ export type VoiceGenerationStatus = 'queued' | 'running' | 'paused' | 'completed
 export interface VoiceGenerationTask {
   id: string
   plan_id?: string | null
+  channel_id?: string | null
+  channel_name?: string | null
   video_title?: string | null
   display_name: string
   release_date?: string | null

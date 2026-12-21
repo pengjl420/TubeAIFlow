@@ -1,3 +1,4 @@
+from app.models.channel import Channel, ChannelPrompt, ChannelTopic
 from app.models.cloud_gpu import CloudGPUInstance
 from app.models.cloud_tts import CloudTTSTest
 from app.models.cloud_voice_batch import CloudVoiceBatch
@@ -15,6 +16,9 @@ from app.models.youtube_download import YouTubeDownloadTask
 __all__ = [
     "BOOK_TABLES",
     "BookAssetImage",
+    "Channel",
+    "ChannelPrompt",
+    "ChannelTopic",
     "CloudTTSTest",
     "CloudVoiceBatch",
     "CloudGPUInstance",

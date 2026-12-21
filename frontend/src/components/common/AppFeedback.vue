@@ -1,43 +1,28 @@
 <script setup lang="ts">
-import { nextTick, onBeforeUnmount, ref, watch } from 'vue'
+import { onBeforeUnmount, ref, watch } from 'vue'
 
 import { dismissToast, feedbackState, resolveConfirm } from '../../services/feedback'
 
 const confirmButton = ref<HTMLButtonElement | null>(null)
-const dialogCard = ref<HTMLElement | null>(null)
-let previousFocus: HTMLElement | null = null
-
-function handleKeydown(event: KeyboardEvent) {
-  if (event.key === 'Escape' && feedbackState.confirm) resolveConfirm(false)
-  if (event.key !== 'Tab' || !feedbackState.confirm || !dialogCard.value) return
-  const focusable = Array.from(dialogCard.value.querySelectorAll<HTMLElement>('button:not(:disabled), a[href], input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])'))
-  if (!focusable.length) return
-  const first = focusable[0]
-  const last = focusable[focusable.length - 1]
-  if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last.focus() }
-  else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus() }
-}
+const dialog = ref<HTMLDialogElement | null>(null)
 
 watch(
   () => feedbackState.confirm,
-  async (request) => {
+  (request) => {
+    document.body.classList.toggle('has-app-dialog', !!request)
     if (request) {
-      previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null
-      document.body.classList.add('has-app-dialog')
-      await nextTick()
+      // Join the browser top layer above any open modal drawer.
+      dialog.value?.showModal()
       confirmButton.value?.focus()
     } else {
-      document.body.classList.remove('has-app-dialog')
-      previousFocus?.focus()
-      previousFocus = null
+      dialog.value?.close()
     }
   },
+  { flush: 'post' },
 )
 
-window.addEventListener('keydown', handleKeydown)
-
 onBeforeUnmount(() => {
-  window.removeEventListener('keydown', handleKeydown)
+  dialog.value?.close()
   document.body.classList.remove('has-app-dialog')
 })
 </script>
@@ -68,16 +53,18 @@ onBeforeUnmount(() => {
       </TransitionGroup>
     </div>
 
-    <Transition name="app-dialog">
+    <dialog
+      ref="dialog"
+      class="app-dialog-shell"
+      role="alertdialog"
+      aria-labelledby="app-dialog-title"
+      aria-describedby="app-dialog-description"
+      @cancel.prevent="resolveConfirm(false)"
+    >
       <div v-if="feedbackState.confirm" class="app-dialog-backdrop" @mousedown.self="resolveConfirm(false)">
         <section
-          ref="dialogCard"
           class="app-dialog-card"
           :class="`is-${feedbackState.confirm.tone}`"
-          role="alertdialog"
-          aria-modal="true"
-          aria-labelledby="app-dialog-title"
-          aria-describedby="app-dialog-description"
         >
           <button class="app-dialog-close" type="button" aria-label="关闭弹窗" @click="resolveConfirm(false)">×</button>
           <div class="app-dialog-heading">
@@ -111,6 +98,6 @@ onBeforeUnmount(() => {
           </div>
         </section>
       </div>
-    </Transition>
+    </dialog>
   </Teleport>
 </template>

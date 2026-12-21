@@ -191,7 +191,7 @@ def run_stage2_and_stage3(
         opts.timeout_seconds if opts.timeout_seconds is not None else settings.deepseek_timeout_seconds
     )
     base_max_tokens = int(opts.max_tokens if opts.max_tokens is not None else settings.deepseek_max_tokens)
-    pro_max_tokens = base_max_tokens if opts.max_tokens is not None else max(base_max_tokens, 32768)
+    pro_max_tokens = max(base_max_tokens, 32768)
     flash_max_tokens = base_max_tokens
     api_client = client or DeepSeekClient(
         api_key=opts.api_key or settings.deepseek_api_key,

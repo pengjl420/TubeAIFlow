@@ -24,6 +24,7 @@ const router = createRouter({
     { path: '/voice-generation', component: VoiceGeneration, meta: { title: '配音生成' } },
     { path: '/shot-books', component: () => import('./pages/ShotBooks.vue'), meta: { title: '分镜管理' } },
     { path: '/shot-books/import', redirect: to => ({ path: '/shot-books', query: { ...to.query, import: '1' } }) },
+    { path: '/channels', component: () => import('./pages/Channels.vue'), meta: { title: '频道管理' } },
     { path: '/youtube-downloads', component: () => import('./pages/YouTubeDownloads.vue'), meta: { title: 'YouTube 下载' } },
     { path: '/standard-prompts', component: () => import('./pages/StandardPrompts.vue'), meta: { title: '标准提示词' } },
     { path: '/voices', component: VoiceProfiles, meta: { title: '音色中心' } },

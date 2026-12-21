@@ -48,6 +48,12 @@ export interface SystemSettings {
   deepseek_max_tokens: number
   deepseek_retry_count: number
   storyboard_llm_cache_enabled: boolean
+  local_ai_cli_provider: 'codex' | 'antigravity'
+  codex_cli_path: string
+  codex_cli_model: string
+  codex_cli_timeout_seconds: number
+  antigravity_cli_path: string
+  antigravity_cli_args_template: string
   image_generation_candidates_per_scene: number
   image_generation_negative_prompt: string
   image_generation_provider_id: 'image.seedream_5_flash'

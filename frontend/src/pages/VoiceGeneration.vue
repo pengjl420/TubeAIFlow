@@ -37,6 +37,7 @@ import {
   type VoiceGenerationTask,
 } from '../api/voiceGeneration'
 import { getDefaultShotConnection } from '../api/shotBooks'
+import { listChannels, type ChannelItem } from '../api/channels'
 import { createPlanAndGenerateAudio, previewTranscript, type TranscriptPreview } from '../api/videoPlans'
 import { activeProgress, cloudProgress, searchTranscripts } from '../api/voiceGeneration'
 import { ApiError } from '../api/client'
@@ -75,6 +76,11 @@ const releaseCalendar = ref(new Date())
 const voices = ref<VoiceProfile[]>([])
 const tasks = ref<VoiceGenerationTask[]>([])
 const voiceProfileId = ref('')
+const channels = ref<ChannelItem[]>([])
+const channelId = ref('')
+const matchingChannelsForVoice = computed(() =>
+  channels.value.filter(ch => ch.voice_profile_id && ch.voice_profile_id === voiceProfileId.value),
+)
 const selectedVoice = computed(() => voices.value.find(voice => voice.id === voiceProfileId.value))
 const cloudCompatibleVoices = computed(() => voices.value.filter(voice => voice.tts_engine === 'qwen3_tts' && voice.language === 'en-US'))
 const executionKey = 'tube.voice.execution'
@@ -417,7 +423,12 @@ async function loadVoices() {
   if (voiceLoading.value) return
   voiceLoading.value = true
   try {
-    voices.value = await listVoices()
+    const [voiceRows, channelRows] = await Promise.all([
+      listVoices(),
+      listChannels().catch(() => [] as ChannelItem[]),
+    ])
+    voices.value = voiceRows
+    channels.value = channelRows
     if (!voices.value.some(voice => voice.id === voiceProfileId.value)) {
       voiceProfileId.value = voices.value[0]?.id ?? ''
     }
@@ -428,6 +439,16 @@ async function loadVoices() {
     voiceLoading.value = false
   }
 }
+
+watch(voiceProfileId, (vpId) => {
+  if (!vpId) return
+  const bound = channels.value.filter(ch => ch.voice_profile_id === vpId)
+  if (bound.length === 1) {
+    channelId.value = bound[0].id
+  } else if (channelId.value && !channels.value.some(ch => ch.id === channelId.value)) {
+    channelId.value = ''
+  }
+})
 
 async function refreshTasks(manual = false, poll = false) {
   if (manual) loading.value = true
@@ -635,6 +656,7 @@ async function submitTask() {
       release_date: newReleaseDate.value,
       title: title.value,
       voice_profile_id: voiceProfileId.value,
+      channel_id: channelId.value || null,
       original_transcript: text.value,
       english_mode: englishMode.value,
       output_filename: normalizedFilename.value,
@@ -1162,6 +1184,22 @@ onBeforeUnmount(() => {
                   <span>{{ voiceError }}</span><button class="voice-button compact" type="button" @click="loadVoices">重试</button>
                 </div>
                 <small v-else-if="!voiceLoading && !voices.length">请先在音色中心创建音色。</small>
+              </div>
+
+              <div v-if="channels.length" class="plan-field">
+                <div class="field-heading">
+                  <label for="voice-channel">所属频道（可选）</label>
+                  <RouterLink to="/channels" class="text-action-link">频道管理</RouterLink>
+                </div>
+                <select id="voice-channel" v-model="channelId">
+                  <option value="">不关联频道</option>
+                  <option v-for="ch in channels" :key="ch.id" :value="ch.id">
+                    {{ ch.name }}{{ ch.voice_profile_id === voiceProfileId ? '（当前音色绑定）' : '' }}{{ ch.auto_trigger_stage1 ? ' · 自动Stage1' : '' }}
+                  </option>
+                </select>
+                <small v-if="matchingChannelsForVoice.length > 1 && !channelId">
+                  当前音色被 {{ matchingChannelsForVoice.length }} 个频道共用，如需配音后自动生成分镜请明确选择所属频道。
+                </small>
               </div>
 
               <div class="plan-field">

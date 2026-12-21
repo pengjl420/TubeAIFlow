@@ -37,6 +37,7 @@ class ProductionAppContractTests(unittest.TestCase):
             ("POST", "/api/compute/connections/{connection_id}/power-schedules"),
             ("GET", "/api/settings"),
             ("GET", "/api/settings/hardware/status"),
+            ("GET", "/api/channels"),
             ("GET", "/api/storyboard-tasks"),
         }
         self.assertTrue(required.issubset(routes), required - routes)
@@ -59,6 +60,7 @@ class ProductionAppContractTests(unittest.TestCase):
             "/api/voices",
             "/api/compute/connections",
             "/api/settings",
+            "/api/channels",
             "/api/storyboard-tasks",
         )
         unexpected = {

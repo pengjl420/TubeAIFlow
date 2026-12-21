@@ -18,6 +18,7 @@ export interface VideoPlanInput {
   english_mode?: "auto" | "lines"
   original_transcript: string
   voice_profile_id: string
+  channel_id?: string | null
   output_filename: string
   cloud_port?: number
   track_production?: boolean

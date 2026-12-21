@@ -5,6 +5,7 @@ import { AlertTriangle, AudioLines, CheckCircle2, ChevronDown, ChevronRight, Cop
 
 import { usePolling } from '../../composables/usePolling'
 import { rememberApiAddress } from '../../api/client'
+import { getLocalCliStatus, type LocalCliStatus } from '../../api/storyboardTasks'
 import {
   clearSecretSetting,
   getCleanupStatus,
@@ -43,6 +44,19 @@ const savedSnapshot = ref('')
 const lastSavedAt = ref<Date | null>(null)
 const cleanupStatus = ref<CleanupStatus | null>(null)
 const cleanupStatusError = ref('')
+const cliStatus = ref<LocalCliStatus | null>(null)
+const checkingCli = ref(false)
+
+async function refreshCliStatus() {
+  checkingCli.value = true
+  try {
+    cliStatus.value = await getLocalCliStatus()
+  } catch {
+    cliStatus.value = null
+  } finally {
+    checkingCli.value = false
+  }
+}
 async function refreshCleanupStatus() {
   try {
     cleanupStatus.value = await getCleanupStatus()
@@ -86,6 +100,9 @@ const validationErrors = computed(() => {
   if (value.deepseek_base_url.trim() && !/^https?:\/\//i.test(value.deepseek_base_url.trim())) issues.push('DeepSeek API 地址必须以 http:// 或 https:// 开头')
   if (!value.deepseek_pro_model.trim()) issues.push('DeepSeek Pro 模型名不能为空')
   if (!value.deepseek_flash_model.trim()) issues.push('DeepSeek Flash 模型名不能为空')
+  if (!Number.isFinite(value.deepseek_timeout_seconds) || value.deepseek_timeout_seconds <= 0 || value.deepseek_timeout_seconds > 600) issues.push('DeepSeek 请求超时必须在 1–600 秒之间')
+  if (!Number.isInteger(value.deepseek_max_tokens) || value.deepseek_max_tokens < 1 || value.deepseek_max_tokens > 65536) issues.push('DeepSeek 最大输出 Token 必须为 1–65536 的整数')
+  if (!Number.isInteger(value.deepseek_retry_count) || value.deepseek_retry_count < 0 || value.deepseek_retry_count > 10) issues.push('DeepSeek 失败重试次数必须为 0–10 的整数')
   return issues
 })
 
@@ -291,7 +308,22 @@ usePolling(refreshCleanupStatus, 15000, { immediate: false })
           <label><span>API 地址</span><input v-model="settings.deepseek_base_url" placeholder="https://api.deepseek.com" spellcheck="false" /></label>
           <label><span>Pro 模型（黄金前 3 分钟 / 质检修复）</span><input v-model="settings.deepseek_pro_model" placeholder="deepseek-v4-pro" spellcheck="false" /></label>
           <label><span>Flash 模型（常规分镜批次）</span><input v-model="settings.deepseek_flash_model" placeholder="deepseek-flash" spellcheck="false" /></label>
-        </div><small>使用 DeepSeek 官方 OpenAI 兼容接口。密钥加密保存于本机凭据库，不会写入日志或导出文件。</small></article>
+          <label><span>单次读取超时（秒）</span><input v-model.number="settings.deepseek_timeout_seconds" type="number" min="30" max="600" /></label>
+          <label><span>基础最大输出 Token（Pro 最低 32768）</span><input v-model.number="settings.deepseek_max_tokens" type="number" min="1024" max="65536" step="1024" /></label>
+          <label><span>失败重试次数</span><input v-model.number="settings.deepseek_retry_count" type="number" min="0" max="10" /></label>
+        </div><small>使用 DeepSeek 官方 OpenAI 兼容接口（流式接收）。密钥加密保存于本机凭据库，不会写入日志或导出文件。</small></article>
+        <article class="setting-card"><h3>本地 AI CLI（Stage 1 策划）</h3><div class="form-list">
+          <label><span>默认本地 CLI</span><select v-model="settings.local_ai_cli_provider"><option value="codex">Codex CLI（推荐）</option><option value="antigravity">Antigravity CLI（预留）</option></select></label>
+          <label><span>Codex CLI 路径</span><input v-model="settings.codex_cli_path" placeholder="codex" spellcheck="false" /></label>
+          <label><span>Codex 模型（留空用本机默认）</span><input v-model="settings.codex_cli_model" placeholder="留空使用默认模型" spellcheck="false" /></label>
+          <label><span>单轮执行超时（秒）</span><input v-model.number="settings.codex_cli_timeout_seconds" type="number" min="60" max="3600" /></label>
+          <label><span>Antigravity CLI 路径（预留）</span><input v-model="settings.antigravity_cli_path" placeholder="agy" spellcheck="false" /></label>
+          <label><span>Antigravity 参数模板（预留）</span><input v-model="settings.antigravity_cli_args_template" placeholder="留空暂不启用" spellcheck="false" /></label>
+          <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+            <button type="button" class="secondary-button" :disabled="checkingCli" @click="refreshCliStatus">{{ checkingCli ? '检测中...' : '检测 CLI 状态' }}</button>
+            <small v-if="cliStatus?.providers?.codex">Codex：{{ cliStatus.providers.codex.available ? `已就绪 (${cliStatus.providers.codex.version})` : cliStatus.providers.codex.message }}</small>
+          </div>
+        </div><small>复用本机已登录的 Codex CLI 非交互式执行 Stage 1 分镜策划，运行在独立沙箱目录内。</small></article>
 
       </div>
 

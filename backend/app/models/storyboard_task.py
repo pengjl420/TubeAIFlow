@@ -4,7 +4,15 @@ from sqlmodel import Field, SQLModel
 from app.shared.time import utc_now_iso
 
 
-STORYBOARD_TASK_ACTIVE_STATUSES = ("queued", "running")
+STORYBOARD_TASK_STAGE1_STATUSES = ("stage1_queued", "stage1_running", "stage1_validating")
+STORYBOARD_TASK_PAUSED_STATUSES = ("stage1_ready",)
+STORYBOARD_TASK_ACTIVE_STATUSES = (
+    "stage1_queued",
+    "stage1_running",
+    "stage1_validating",
+    "queued",
+    "running",
+)
 STORYBOARD_TASK_TERMINAL_STATUSES = ("succeeded", "needs_review", "failed", "cancelled")
 
 
@@ -14,13 +22,19 @@ class StoryboardGenerationTask(SQLModel, table=True):
         Index("ix_storyboard_tasks_status_created", "status", "created_at"),
         Index("ix_storyboard_tasks_voice_task", "voice_task_id"),
         Index("ix_storyboard_tasks_book_id", "book_id"),
+        Index("ix_storyboard_tasks_channel_id", "channel_id"),
     )
 
     id: str = Field(primary_key=True)
-    # "upload" (UI upload) | "local_ai" (future local AI pipeline) | "api" (external automation)
+    # "upload" (UI upload) | "local_ai" (local AI file) | "cli_auto" | "cli_manual" | "api"
     source_type: str = Field(default="upload")
     source_filename: str
     project_title: str = ""
+    channel_id: str | None = Field(
+        default=None,
+        foreign_key="channels.id",
+        ondelete="SET NULL",
+    )
     voice_task_id: str | None = Field(
         default=None,
         foreign_key="voice_generation_tasks.id",
@@ -32,6 +46,11 @@ class StoryboardGenerationTask(SQLModel, table=True):
         ondelete="SET NULL",
     )
     workspace: str = ""
+    stage1_provider: str = "upload"
+    auto_continue_deepseek: bool = True
+    stage1_attempts: int = 0
+    stage1_session_id: str | None = None
+    stage1_summary_json: str | None = None
     stage1_path: str = ""
     srt_path: str | None = None
     output_xlsx_path: str | None = None

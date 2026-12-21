@@ -39,6 +39,7 @@ class VideoPlan(SQLModel, table=True):
     id: str = Field(primary_key=True)
     title: str
     original_transcript: str
+    channel_id: str | None = Field(default=None, foreign_key="channels.id", ondelete="SET NULL")
     voice_profile_id: str = Field(index=True)
     voice_profile_name: str
     reference_audio_path: str

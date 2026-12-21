@@ -15,6 +15,7 @@ class VoiceGenerationTask(SQLModel, table=True):
 
     id: str = Field(primary_key=True)
     plan_id: str | None = Field(default=None, foreign_key="video_plans.id")
+    channel_id: str | None = Field(default=None, foreign_key="channels.id", ondelete="SET NULL")
     voice_profile_id: str
     voice_profile_name: str
     text: str

@@ -8,6 +8,7 @@ from sqlmodel import Session, select
 
 from app.database import get_session
 from app.infrastructure.output_names import new_record_id, safe_file_stem, without_video_extension
+from app.models.channel import Channel
 from app.models.video_plan import VideoPlan, VideoTranscriptSegment
 from app.models.voice_generation import VoiceGenerationTask
 from app.services.narration import voice_generation_queue as queue, voice_profile_service
@@ -32,6 +33,7 @@ class ExecutionRequest(BaseModel):
 class VideoPlanRequest(TranscriptRequest, ExecutionRequest):
     title: str = Field(min_length=1, max_length=200)
     voice_profile_id: str = Field(min_length=1)
+    channel_id: str | None = None
     output_filename: str = Field(default="", max_length=200)
 
 
@@ -47,6 +49,9 @@ def _prepare_plan(payload: VideoPlanRequest, session: Session) -> VideoPlan:
     profile = voice_profile_service.get_profile(session, payload.voice_profile_id.strip())
     if not title or not profile:
         raise HTTPException(status_code=400, detail="请填写视频标题、逐字稿并选择有效音色")
+    clean_channel_id = (payload.channel_id or "").strip() or None
+    if clean_channel_id is not None and session.get(Channel, clean_channel_id) is None:
+        raise HTTPException(status_code=400, detail="所选频道不存在，请刷新后重试")
     try:
         texts, enforce_limits = plan_transcript(payload.original_transcript, payload.english_mode)
         requested = payload.output_filename.strip()
@@ -60,6 +65,7 @@ def _prepare_plan(payload: VideoPlanRequest, session: Session) -> VideoPlan:
         id=new_record_id(session, VideoPlan),
         title=title,
         original_transcript=payload.original_transcript,
+        channel_id=clean_channel_id,
         voice_profile_id=profile.id,
         voice_profile_name=profile.name,
         reference_audio_path=profile.reference_audio_path,

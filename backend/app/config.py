@@ -123,6 +123,12 @@ class Settings(BaseModel):
     deepseek_max_tokens: int = Field(default=16384, ge=1, le=65536)
     deepseek_retry_count: int = Field(default=2, ge=0, le=10)
     storyboard_llm_cache_enabled: bool = True
+    local_ai_cli_provider: Literal["codex", "antigravity"] = "codex"
+    codex_cli_path: str = "codex"
+    codex_cli_model: str = ""
+    codex_cli_timeout_seconds: int = Field(default=900, ge=60, le=3600)
+    antigravity_cli_path: str = "agy"
+    antigravity_cli_args_template: str = ""
     image_generation_candidates_per_scene: int = Field(default=2, ge=1, le=4)
     image_generation_negative_prompt: str = (
         "text, watermark, logo, caption, signature, deformed anatomy, extra fingers, "
@@ -243,6 +249,26 @@ class Settings(BaseModel):
         if dtype not in {"bfloat16", "float16", "float32"}:
             raise ValueError("Unsupported MOSS-TTS dtype")
         return dtype
+
+    @model_validator(mode="before")
+    @classmethod
+    def migrate_legacy_deepseek_defaults(cls, value):
+        if not isinstance(value, dict):
+            return value
+        data = dict(value)
+        try:
+            legacy_timeout = float(data.get("deepseek_timeout_seconds")) == 60.0
+        except (TypeError, ValueError):
+            legacy_timeout = False
+        if (
+            legacy_timeout
+            and data.get("deepseek_max_tokens") == 8192
+            and data.get("deepseek_retry_count") == 1
+        ):
+            data["deepseek_timeout_seconds"] = 240.0
+            data["deepseek_max_tokens"] = 16384
+            data["deepseek_retry_count"] = 2
+        return data
 
     @model_validator(mode="before")
     @classmethod

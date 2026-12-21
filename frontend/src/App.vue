@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 import { useRoute } from 'vue-router'
-import { AudioLines, Clapperboard, Download, FileText, ListChecks, Mic2, Settings2 } from 'lucide-vue-next'
+import { AudioLines, Clapperboard, Download, FileText, ListChecks, Mic2, Settings2, Tv } from 'lucide-vue-next'
 import AppFeedback from './components/common/AppFeedback.vue'
 
 const route = useRoute()
@@ -14,6 +14,7 @@ const navigation = [
     { to: '/shot-books', label: '分镜管理', icon: Clapperboard },
   ] },
   { label: '资源与系统', items: [
+    { to: '/channels', label: '频道管理', icon: Tv },
     { to: '/standard-prompts', label: '标准提示词', icon: FileText },
     { to: '/voices', label: '音色中心', icon: AudioLines },
     { to: '/youtube-downloads', label: '视频下载', icon: Download },

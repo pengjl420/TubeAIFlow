@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { ArrowDownToLine, ChevronLeft, ChevronRight, Clapperboard, Images, ListChecks, ListOrdered, MoreHorizontal, Plus, Upload, Workflow, X } from 'lucide-vue-next'
+import { ArrowDownToLine, ChevronLeft, ChevronRight, Clapperboard, Images, ListChecks, ListOrdered, MoreHorizontal, Plus, Sparkles, Upload, Workflow, X } from 'lucide-vue-next'
 import { listReader } from '../api/listCache'
 import BatchActionBar from '../components/common/BatchActionBar.vue'
 import ListSkeleton from '../components/common/ListSkeleton.vue'
@@ -14,6 +14,7 @@ import { formatDuration } from '../utils/time'
 import { onBeforeRouteLeave, onBeforeRouteUpdate, useRoute, useRouter } from 'vue-router'
 import ShotBookLibrary from '../components/common/ShotBookLibrary.vue'
 import ShotBookImportDrawer from '../components/common/ShotBookImportDrawer.vue'
+import Stage1ImportDrawer from '../components/common/Stage1ImportDrawer.vue'
 import ShotBatchCreateDrawer, { type BatchCreatePayload } from '../components/common/ShotBatchCreateDrawer.vue'
 import ShotBatchQueueDialog from '../components/common/ShotBatchQueueDialog.vue'
 import ShotCloudTest from '../components/common/ShotCloudTest.vue'
@@ -27,6 +28,7 @@ import {
   type BookDetails, type ProductionAssociation, type Reference, type ShotBook,
   type ShotDetails, type ShotFields,
 } from '../api/shotBooks'
+import { cleanupStoryboardTasks, listStoryboardTasks, type StoryboardTask } from '../api/storyboardTasks'
 
 const sources = { generate_image: '生成图片', source_asset: '外部素材', reuse_shot: '复用镜头' }
 const fields: { key: keyof ShotFields; label: string; rows: number; empty?: string }[] = [
@@ -177,6 +179,105 @@ const canRename = computed(() => {
   return !!book.value && !!title && title !== book.value.book.project_title
 })
 const importOpen = ref(false)
+const stage1Open = ref(false)
+const activeStoryboardTaskId = ref('')
+const initialStoryboardVoiceTaskId = ref('')
+const storyboardTasks = ref<StoryboardTask[]>([])
+const cleaningStoryboardTasks = ref(false)
+const visibleStoryboardTasks = computed(() =>
+  storyboardTasks.value.filter(task => task.status !== 'succeeded' || !task.book_id),
+)
+const cleanableStoryboardTaskCount = computed(() =>
+  storyboardTasks.value.filter(task => task.status === 'succeeded' || task.status === 'cancelled').length,
+)
+function openStage1Create(voiceId = '') {
+  activeStoryboardTaskId.value = ''
+  initialStoryboardVoiceTaskId.value = voiceId
+  stage1Open.value = true
+}
+function openStoryboardTask(taskId: string) {
+  activeStoryboardTaskId.value = taskId
+  initialStoryboardVoiceTaskId.value = ''
+  stage1Open.value = true
+}
+function openStoryboardBook(id: string) {
+  stage1Open.value = false
+  activeStoryboardTaskId.value = ''
+  initialStoryboardVoiceTaskId.value = ''
+  void router.push({ query: { book: id } })
+}
+function closeStage1Drawer() {
+  stage1Open.value = false
+  activeStoryboardTaskId.value = ''
+  initialStoryboardVoiceTaskId.value = ''
+  if (route.query.ai_generate || route.query.voice_task_id || route.query.storyboard_task) {
+    const nextQuery = { ...route.query }
+    delete nextQuery.ai_generate
+    delete nextQuery.voice_task_id
+    delete nextQuery.storyboard_task
+    void router.replace({ query: nextQuery })
+  }
+}
+async function cleanFinishedStoryboardTasks() {
+  if (cleaningStoryboardTasks.value || !cleanableStoryboardTaskCount.value) return
+  const confirmed = await confirmAction({
+    title: `清理 ${cleanableStoryboardTaskCount.value} 条已完成/已取消的 AI 分镜临时记录？`,
+    description: '将删除临时生成目录以释放磁盘空间；已导入到「分镜管理」的分镜文档不会被删除。',
+    confirmText: '确认清理',
+    tone: 'warning',
+  })
+  if (!confirmed) return
+  cleaningStoryboardTasks.value = true
+  try {
+    const res = await cleanupStoryboardTasks()
+    const deletedSet = new Set(res.deleted_ids)
+    storyboardTasks.value = storyboardTasks.value.filter(item => !deletedSet.has(item.id))
+    showToast({ title: `已清理 ${res.deleted_count} 条临时任务记录`, tone: 'success' })
+  } catch (err) {
+    showToast({ title: '清理失败', description: err instanceof Error ? err.message : String(err), tone: 'danger' })
+  } finally {
+    cleaningStoryboardTasks.value = false
+  }
+}
+function handleStoryboardTaskUpdated(updated: StoryboardTask) {
+  const exists = storyboardTasks.value.some(item => item.id === updated.id)
+  storyboardTasks.value = exists
+    ? storyboardTasks.value.map(item => (item.id === updated.id ? updated : item))
+    : [updated, ...storyboardTasks.value]
+  if (updated.status === 'succeeded' && updated.book_id && !books.value.some(b => b.id === updated.book_id)) {
+    void refreshLibraryStatus()
+  }
+}
+function handleStoryboardTaskDeleted(deletedId: string) {
+  storyboardTasks.value = storyboardTasks.value.filter(item => item.id !== deletedId)
+}
+async function refreshStoryboardTasks() {
+  if (bookId.value || disposed) return
+  try {
+    const previousActive = new Set(
+      storyboardTasks.value.filter(t => t.status === 'queued' || t.status === 'running').map(t => t.id),
+    )
+    const rows = await listStoryboardTasks(20)
+    if (disposed || bookId.value) return
+    storyboardTasks.value = rows
+    const newlyImported = rows.some(
+      t => previousActive.has(t.id) && t.status === 'succeeded' && t.book_id && !books.value.some(b => b.id === t.book_id),
+    )
+    if (newlyImported) void refreshLibraryStatus()
+  } catch {
+    // Keep previous task list on transient polling errors.
+  }
+}
+function storyboardTaskBadge(task: StoryboardTask) {
+  if (task.status === 'queued') return task.waiting_for_off_peak ? '等待空闲时段' : '排队中'
+  if (task.status === 'running') {
+    return task.total_batches ? `生成中 ${task.completed_batches}/${task.total_batches}` : '生成中'
+  }
+  if (task.status === 'needs_review') return task.error_count > 0 ? `QA 异常 (${task.error_count})` : '待确认导入'
+  if (task.status === 'cancelled') return '已取消'
+  if (task.status === 'failed') return '生成失败'
+  return '已完成'
+}
 const pageHeading = ref<HTMLElement>()
 const shotViewport = ref<HTMLElement>()
 const bookId = computed(() => typeof route.query.book === 'string' ? route.query.book : '')
@@ -432,6 +533,18 @@ const shotIssues = computed(() => book.value?.issues.filter(issue => issue.objec
 
 watch([query, source, issueFilter], () => { page.value = 1 }, { flush: 'sync' })
 watch(() => route.query.import, value => { importOpen.value = value === '1' && !bookId.value }, { immediate: true })
+watch(
+  () => [route.query.ai_generate, route.query.voice_task_id, route.query.storyboard_task, bookId.value] as const,
+  ([aiGenerate, voiceId, taskId, currentBookId]) => {
+    if (currentBookId) return
+    if (typeof taskId === 'string' && taskId.trim()) {
+      openStoryboardTask(taskId.trim())
+    } else if (aiGenerate === '1') {
+      openStage1Create(typeof voiceId === 'string' ? voiceId.trim() : '')
+    }
+  },
+  { immediate: true },
+)
 watch(pages, count => { page.value = Math.min(page.value, count) })
 watch([page, selected], async () => {
   await nextTick()
@@ -510,6 +623,7 @@ watch(bookId, (id, previous, onCleanup) => {
     releaseCalendar.value = new Date()
     if (!loading.value && !document.hidden) {
       await refreshLibraryStatus(true)
+      await refreshStoryboardTasks()
       if (cleanupCount.value) void checkCleanup()
     }
     if (!stopped) timer = window.setTimeout(() => void pollList(), 3000)
@@ -542,6 +656,7 @@ function closeImport() {
 function openImportedBook(imported: ShotBook) {
   if (!books.value.some(item => item.id === imported.id)) books.value = [imported, ...books.value]
   importOpen.value = false
+  stage1Open.value = false
   void router.push({ query: { book: imported.id }, replace: route.query.import === '1' })
 }
 
@@ -560,6 +675,7 @@ async function refresh() {
     })
     if (result) books.value = result
     initialized.value = true
+    if (!disposed && !bookId.value) void refreshStoryboardTasks()
     if (!disposed && bookId.value) await openBook(bookId.value)
   } catch (reason) {
     error.value = (reason as Error).message
@@ -991,6 +1107,10 @@ async function removeSelectedBooks() {
           aria-haspopup="dialog" @click="queueDialogOpen = true">
           <ListOrdered :size="16" aria-hidden="true" /><span>调整位次</span>
         </button>
+        <button type="button" class="taf-list-action" aria-label="AI 生成分镜" title="上传 stage1_master.json 并通过 DeepSeek 生成分镜"
+          aria-haspopup="dialog" @click="openStage1Create()">
+          <Sparkles :size="16" aria-hidden="true" /><span>AI 生成分镜</span>
+        </button>
         <button type="button" class="taf-list-action primary" aria-label="导入分镜" title="导入分镜"
           aria-haspopup="dialog" @click="importOpen = true">
           <Plus :size="16" aria-hidden="true" /><span>导入分镜</span>
@@ -1046,6 +1166,35 @@ async function removeSelectedBooks() {
       <p v-if="error" role="alert" class="shot-error">{{ error }}</p>
       <button v-if="error && !book && !loading" @click="refresh">重新读取</button>
       <p v-if="!bookId && !initialized && books.length && loading" role="status">正在核对上次保存的分镜记录…</p>
+      <section v-if="!bookId && (visibleStoryboardTasks.length || cleanableStoryboardTaskCount > 0)" class="storyboard-queue-bar" aria-label="AI 分镜生成任务">
+        <div class="storyboard-queue-head">
+          <strong>
+            <Sparkles :size="15" aria-hidden="true" />
+            AI 分镜生成任务{{ visibleStoryboardTasks.length ? `（${visibleStoryboardTasks.length}）` : '' }}
+          </strong>
+          <div class="storyboard-queue-actions">
+            <small v-if="visibleStoryboardTasks.length">点击任务查看实时进度、QA 异常或强制导入</small>
+            <button
+              v-if="cleanableStoryboardTaskCount > 0"
+              type="button"
+              class="sq-clean-btn"
+              :disabled="cleaningStoryboardTasks"
+              @click="cleanFinishedStoryboardTasks"
+            >
+              {{ cleaningStoryboardTasks ? '清理中…' : `清理已完成临时缓存（${cleanableStoryboardTaskCount}）` }}
+            </button>
+          </div>
+        </div>
+        <ul v-if="visibleStoryboardTasks.length" class="storyboard-queue-list">
+          <li v-for="task in visibleStoryboardTasks" :key="task.id">
+            <button type="button" class="storyboard-queue-item" @click="openStoryboardTask(task.id)">
+              <span class="sq-title">{{ task.project_title || task.source_filename }}</span>
+              <span v-if="task.voice_title" class="sq-meta">配音：{{ task.voice_title }}</span>
+              <span class="sq-badge" :data-status="task.status">{{ storyboardTaskBadge(task) }}</span>
+            </button>
+          </li>
+        </ul>
+      </section>
       <ShotBookLibrary v-if="!bookId" @import-book="importOpen = true" @reset-filters="clearBookFilters"
         @toggle-item="toggleBookSelection" @toggle-page="toggleBookPage"
         :books="pagedBooks" :has-books="books.length > 0" :loading="loading && !books.length" :has-error="!!error"
@@ -1064,6 +1213,17 @@ async function removeSelectedBooks() {
       @delete="removeSelectedBooks"
     />
     <ShotBookImportDrawer v-if="importOpen && !bookId" @close="closeImport" @imported="openImportedBook" />
+    <Stage1ImportDrawer
+      v-if="stage1Open && !bookId"
+      :key="activeStoryboardTaskId || `new-${initialStoryboardVoiceTaskId}`"
+      :task-id="activeStoryboardTaskId || undefined"
+      :initial-voice-task-id="initialStoryboardVoiceTaskId || undefined"
+      @close="closeStage1Drawer"
+      @imported="openImportedBook"
+      @open-book="openStoryboardBook"
+      @task-updated="handleStoryboardTaskUpdated"
+      @task-deleted="handleStoryboardTaskDeleted"
+    />
     <ShotBatchQueueDialog v-if="queueDialogOpen && !bookId" :release-calendar="releaseCalendar"
       @close="queueDialogOpen = false" @saved="queuePositionSaved" @refresh="refreshLibraryStatus" />
     <dialog v-if="book" :key="book.book.id" ref="resolutionDialog" class="rename-dialog" aria-labelledby="resolution-title" @cancel="savingResolution && $event.preventDefault()">
@@ -1676,5 +1836,115 @@ progress.complete { accent-color: #218162; }
 @container (max-width: 420px) {
   .asset-filters { grid-template-columns: minmax(0, 1fr); }
   .batch-progress { grid-template-columns: minmax(0, 1fr); }
+}
+.storyboard-queue-bar {
+  margin-bottom: 14px;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface);
+  display: grid;
+  gap: 8px;
+}
+.storyboard-queue-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.storyboard-queue-head strong {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+}
+.storyboard-queue-head small {
+  font-size: 12px;
+  color: var(--ink-soft);
+}
+.storyboard-queue-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.sq-clean-btn {
+  padding: 3px 9px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface-soft);
+  color: var(--ink-soft);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+.sq-clean-btn:hover:not(:disabled) {
+  border-color: var(--primary);
+  color: var(--primary);
+}
+.sq-clean-btn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+.storyboard-queue-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.storyboard-queue-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface-soft);
+  color: var(--ink);
+  font: inherit;
+  font-size: 12.5px;
+  cursor: pointer;
+}
+.storyboard-queue-item:hover {
+  border-color: var(--primary);
+  background: var(--primary-soft);
+}
+.sq-title {
+  font-weight: 600;
+  max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sq-meta {
+  color: var(--ink-soft);
+  font-size: 12px;
+  max-width: 160px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sq-badge {
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 600;
+  background: var(--primary-soft);
+  color: var(--primary);
+}
+.sq-badge[data-status='needs_review'] {
+  background: #fff2db;
+  color: #89500a;
+}
+.sq-badge[data-status='failed'] {
+  background: #ffe8ec;
+  color: #a42335;
+}
+.sq-badge[data-status='cancelled'] {
+  background: #f1f5f9;
+  color: #475569;
 }
 </style>

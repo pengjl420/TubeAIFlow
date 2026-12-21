@@ -41,6 +41,10 @@ def prepare() -> None:
         executable = runtime / ("python.exe" if WINDOWS else "bin/python3.12")
         backend = staging / "backend"
         shutil.copytree(ROOT / "backend/app", backend / "app", ignore=ignore)
+        template_xlsx = ROOT / "backend/TubeAiFolw_SRT_Generate_Template_v1.xlsx"
+        if not template_xlsx.is_file():
+            raise RuntimeError(f"Missing required storyboard template: {template_xlsx}")
+        shutil.copy2(template_xlsx, backend / template_xlsx.name)
         subprocess.run([
             "uv", "pip", "install", "--python", str(executable), "--target", str(site),
             "--only-binary", ":all:", "--link-mode", "copy", "-r", str(ROOT / "backend/requirements-core.txt"),

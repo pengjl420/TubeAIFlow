@@ -12,7 +12,7 @@ from sqlmodel import SQLModel
 from app.infrastructure.video_production_triggers import install_video_production_triggers
 from app.shared.time import utc_now_iso
 
-LATEST_SCHEMA_VERSION = 78
+LATEST_SCHEMA_VERSION = 79
 BASELINE_SCHEMA_VERSION = 43
 
 _COMPUTE_POWER_CONFLICT_TRIGGER = """
@@ -33,6 +33,7 @@ _LIST_SOURCES = {
     "video_productions": ("voice", "books", "productions"),
     "shot_books": ("books", "productions"),
     "shot_media_batches": ("books", "productions"),
+    "storyboard_generation_tasks": ("books", "productions"),
     "video_plans": ("voice",),
     "video_transcript_segments": ("voice",),
     "voice_profiles": ("voice",),
@@ -391,6 +392,9 @@ def _upgrade_60_onward(connection, version: int) -> None:
             connection.exec_driver_sql(
                 "ALTER TABLE standard_prompts ADD COLUMN usage_notes VARCHAR NOT NULL DEFAULT ''"
             )
+
+    elif version == 79:
+        SQLModel.metadata.tables["storyboard_generation_tasks"].create(connection, checkfirst=True)
 
 
 def bootstrap_or_upgrade(connection, *, target_version: int, validate_fn) -> None:

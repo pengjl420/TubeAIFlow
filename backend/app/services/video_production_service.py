@@ -15,6 +15,7 @@ from app.database import begin_immediate
 from app.infrastructure.output_names import new_record_id
 from app.models.shot_book import ShotBook
 from app.models.shot_image import ShotImageJob, ShotMediaBatch
+from app.models.storyboard_task import StoryboardGenerationTask
 from app.models.video_production import VideoProduction, VideoProductionEvent
 from app.models.voice_generation import VoiceGenerationTask
 from app.services.youtube_download import parse_video_id
@@ -106,7 +107,63 @@ def _batch_stage(batch: ShotMediaBatch, started_at: str | None) -> dict:
     )
 
 
-def project_production(record, voice, book, batch, batch_start: str | None = None) -> dict:
+def _storyboard_stage(task: StoryboardGenerationTask) -> dict:
+    if task.status == "queued":
+        return _stage("queued", source="auto", detail="storyboard_queued")
+    if task.status == "running":
+        return _stage(
+            "running",
+            source="auto",
+            started_at=task.started_at,
+            detail="storyboard_running",
+        )
+    if task.status == "needs_review":
+        return _stage(
+            "failed",
+            source="auto",
+            started_at=task.started_at,
+            finished_at=task.finished_at,
+            detail="storyboard_needs_review",
+            error=task.error_message or (
+                f"AI 分镜有 {task.error_count} 个 QA 错误，待人工确认导入"
+                if task.error_count > 0
+                else "AI 分镜已生成，待人工确认导入"
+            ),
+        )
+    if task.status == "cancelled":
+        return _stage(
+            "cancelled",
+            source="auto",
+            started_at=task.started_at,
+            finished_at=task.finished_at,
+            detail="storyboard_cancelled",
+        )
+    if task.status == "succeeded":
+        return _stage(
+            "waiting",
+            source="auto",
+            started_at=task.started_at,
+            finished_at=task.finished_at,
+            detail="storyboard_succeeded",
+        )
+    return _stage(
+        "failed",
+        source="auto",
+        started_at=task.started_at,
+        finished_at=task.finished_at,
+        detail="storyboard_failed",
+        error=task.error_message or "AI 分镜生成失败",
+    )
+
+
+def project_production(
+    record,
+    voice,
+    book,
+    batch,
+    batch_start: str | None = None,
+    storyboard_task: StoryboardGenerationTask | None = None,
+) -> dict:
     manual = json.loads(record.manual_json)
     stages = {key: {**_stage(), **manual.get(key, {})} for key in STAGES}
     if voice:
@@ -115,10 +172,15 @@ def project_production(record, voice, book, batch, batch_start: str | None = Non
         stages["excel"] = _stage(
             "completed",
             source="auto",
-            started_at=stages["excel"]["started_at"],
+            started_at=stages["excel"]["started_at"] or (storyboard_task.started_at if storyboard_task else None),
             finished_at=book.created_at,
             detail="imported",
         )
+    elif storyboard_task and not record.book_id and storyboard_task.status != "succeeded":
+        manual_excel_status = (manual.get("excel") or {}).get("status")
+        has_manual_excel = bool(manual_excel_status and manual_excel_status != "waiting")
+        if storyboard_task.status in {"queued", "running", "needs_review"} or not has_manual_excel:
+            stages["excel"] = _storyboard_stage(storyboard_task)
     if batch:
         stages["batch"] = _batch_stage(batch, batch_start)
     for key, source, source_id in (
@@ -162,6 +224,18 @@ def project_production(record, voice, book, batch, batch_start: str | None = Non
         "voice_available": voice is not None,
         "book_available": book is not None,
         "batch_available": batch is not None,
+        "storyboard_task_id": storyboard_task.id if storyboard_task else None,
+        "storyboard_progress": (
+            {
+                "completed": storyboard_task.completed_batches,
+                "total": storyboard_task.total_batches,
+                "error_count": storyboard_task.error_count,
+                "warning_count": storyboard_task.warning_count,
+                "status": storyboard_task.status,
+            }
+            if storyboard_task
+            else None
+        ),
     }
 
 
@@ -201,11 +275,31 @@ def _batch_start(session: Session, batch: ShotMediaBatch) -> str | None:
     return _timestamp(start or 0)
 
 
+def _latest_storyboard_tasks(session: Session, voice_task_ids: set[str]) -> dict[str, StoryboardGenerationTask]:
+    if not voice_task_ids:
+        return {}
+    rows = session.exec(
+        select(StoryboardGenerationTask)
+        .where(StoryboardGenerationTask.voice_task_id.in_(voice_task_ids))
+        .order_by(StoryboardGenerationTask.created_at.desc(), StoryboardGenerationTask.id.desc())
+    ).all()
+    latest: dict[str, StoryboardGenerationTask] = {}
+    for item in rows:
+        if item.voice_task_id and item.voice_task_id not in latest:
+            latest[item.voice_task_id] = item
+    return latest
+
+
 def get_production_entry(session: Session, production_id: str) -> dict:
     row = session.exec(_production_query().where(VideoProduction.id == production_id)).one()
     record, _, _, batch = row
     progress = None
     batch_start = _batch_start(session, batch) if batch else None
+    storyboard_task = (
+        _latest_storyboard_tasks(session, {record.voice_task_id}).get(record.voice_task_id)
+        if record.voice_task_id
+        else None
+    )
     if batch:
         items = json.loads(batch.items_json)
         jobs = dict(
@@ -223,7 +317,11 @@ def get_production_entry(session: Session, production_id: str) -> dict:
         .where(VideoProductionEvent.production_id == record.id)
         .order_by(VideoProductionEvent.id.desc())
     ).all()
-    return {**project_production(*row, batch_start), "batch_progress": progress, "events": events}
+    return {
+        **project_production(*row, batch_start, storyboard_task=storyboard_task),
+        "batch_progress": progress,
+        "events": events,
+    }
 
 
 def get_production_or_raise(session: Session, production_id: str) -> VideoProduction:
@@ -336,7 +434,16 @@ def list_productions(session: Session) -> list[dict]:
                 .group_by(ShotImageJob.batch_id)
             ).all()
         )
-    return [project_production(*row, _timestamp(starts.get(row[0].batch_id, 0))) for row in rows]
+    voice_ids = {row[0].voice_task_id for row in rows if row[0].voice_task_id}
+    storyboard_tasks = _latest_storyboard_tasks(session, voice_ids)
+    return [
+        project_production(
+            *row,
+            _timestamp(starts.get(row[0].batch_id, 0)),
+            storyboard_task=storyboard_tasks.get(row[0].voice_task_id) if row[0].voice_task_id else None,
+        )
+        for row in rows
+    ]
 
 
 def create_production(session: Session, payload: ProductionInput) -> dict:

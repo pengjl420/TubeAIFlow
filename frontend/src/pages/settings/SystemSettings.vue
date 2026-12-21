@@ -6,6 +6,7 @@ import { AlertTriangle, AudioLines, CheckCircle2, ChevronDown, ChevronRight, Cop
 import { usePolling } from '../../composables/usePolling'
 import { rememberApiAddress } from '../../api/client'
 import {
+  clearSecretSetting,
   getCleanupStatus,
   type CleanupStatus,
   getFfmpegStatus,
@@ -82,6 +83,9 @@ const validationErrors = computed(() => {
   if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(value.cleanup_daily_time)) issues.push('请选择有效的每日清理时间')
   if (!value.app_host.trim()) issues.push('监听地址不能为空')
   if (!Number.isInteger(value.app_port) || value.app_port < 1 || value.app_port > 65535) issues.push('端口必须为 1–65535 的整数')
+  if (value.deepseek_base_url.trim() && !/^https?:\/\//i.test(value.deepseek_base_url.trim())) issues.push('DeepSeek API 地址必须以 http:// 或 https:// 开头')
+  if (!value.deepseek_pro_model.trim()) issues.push('DeepSeek Pro 模型名不能为空')
+  if (!value.deepseek_flash_model.trim()) issues.push('DeepSeek Flash 模型名不能为空')
   return issues
 })
 
@@ -142,6 +146,30 @@ async function chooseWorkspace() {
   if (selected) settings.value.workspace_dir = selected
 }
 
+async function clearDeepSeekApiKey() {
+  if (!settings.value || saving.value) return
+  const confirmed = await confirmAction({
+    title: '清除 DeepSeek API Key？',
+    description: '清除后需要重新填写 API Key 才能调用 DeepSeek 接口生成分镜提示词。',
+    confirmText: '确认清除',
+    tone: 'warning',
+  })
+  if (!confirmed) return
+  saving.value = true
+  try {
+    const saved = await clearSecretSetting('deepseek_api_key')
+    settings.value = { ...settings.value, deepseek_api_key: '', deepseek_api_key_configured: saved.deepseek_api_key_configured }
+    if (savedSnapshot.value) {
+      const parsed = JSON.parse(savedSnapshot.value) as SystemSettings
+      parsed.deepseek_api_key = ''
+      parsed.deepseek_api_key_configured = saved.deepseek_api_key_configured
+      savedSnapshot.value = JSON.stringify(parsed)
+    }
+    message.value = 'DeepSeek API Key 已清除'
+  } catch (err) { error.value = err instanceof Error ? err.message : '清除失败' }
+  finally { saving.value = false }
+}
+
 async function reloadSettings() {
   if (dirty.value) {
     const confirmed = await confirmAction({
@@ -168,9 +196,12 @@ async function downloadFfmpeg() {
 }
 
 function exportDiagnostics() {
+  const safeSettings = settings.value
+    ? { ...settings.value, deepseek_api_key: '', seedream_api_key: '' }
+    : null
   const report = JSON.stringify({
     generated_at: new Date().toISOString(),
-    settings: settings.value,
+    settings: safeSettings,
     ffmpeg: ffmpegStatus.value,
     hardware: hardwareStatus.value,
   }, null, 2)
@@ -255,6 +286,12 @@ usePolling(refreshCleanupStatus, 15000, { immediate: false })
           <label><span>同时删除过期的已完成配音任务和音频</span><input v-model="settings.cleanup_completed_voice_tasks" type="checkbox" /></label>
         </div><details class="setting-help"><summary>查看清理范围与保留规则 <ChevronDown /></summary><div><p>永久删除超过保留天数的引擎轮转日志、已完成配音任务的日志；勾选音频清理后，也会删除对应任务记录与生成文件，不进入回收站。任务按完成时间、日志按最后修改时间计算。</p><p>保留运行中、排队、暂停、失败任务，以及视频项目、音色、模型和当前运行日志。应用运行时每天执行，错过时间会在下次启动后补执行。</p></div></details></article>
         <article class="setting-card"><h3>本地服务</h3><div class="form-list"><label><span>监听地址</span><select v-model="settings.app_host"><option value="127.0.0.1">127.0.0.1（仅本机）</option><option value="localhost">localhost（仅本机）</option></select></label><label><span>端口</span><input v-model.number="settings.app_port" type="number" /></label></div><small>Engine 固定为仅本机访问，避免项目文件和 BYOK 操作暴露到局域网。</small></article>
+        <article class="setting-card"><h3>DeepSeek 分镜接口</h3><div class="form-list">
+          <label><span>API Key</span><div class="input-action"><input v-model="settings.deepseek_api_key" type="password" autocomplete="off" spellcheck="false" :placeholder="settings.deepseek_api_key_configured ? '已安全保存（留空则保持不变）' : 'sk-...'" /><button v-if="settings.deepseek_api_key_configured" type="button" :disabled="saving" @click="clearDeepSeekApiKey">清除</button></div></label>
+          <label><span>API 地址</span><input v-model="settings.deepseek_base_url" placeholder="https://api.deepseek.com" spellcheck="false" /></label>
+          <label><span>Pro 模型（黄金前 3 分钟 / 质检修复）</span><input v-model="settings.deepseek_pro_model" placeholder="deepseek-v4-pro" spellcheck="false" /></label>
+          <label><span>Flash 模型（常规分镜批次）</span><input v-model="settings.deepseek_flash_model" placeholder="deepseek-flash" spellcheck="false" /></label>
+        </div><small>使用 DeepSeek 官方 OpenAI 兼容接口。密钥加密保存于本机凭据库，不会写入日志或导出文件。</small></article>
 
       </div>
 

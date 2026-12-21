@@ -15,6 +15,9 @@ from app.infrastructure.platform_support import MAC, foreign_path
 
 
 BASE_DIR = Path(__file__).resolve().parents[1]
+DEFAULT_STORYBOARD_TEMPLATE_PATH = BASE_DIR / "TubeAiFolw_SRT_Generate_Template_v1.xlsx"
+DEFAULT_DEEPSEEK_PRO_MODEL = "deepseek-v4-pro"
+DEFAULT_DEEPSEEK_FLASH_MODEL = "deepseek-flash"
 # Desktop installs keep the engine read-only and store user files outside the bundle.
 DATA_ROOT = Path(os.environ.get("TUBE_DATA_ROOT") or BASE_DIR.parent).expanduser().resolve()
 PROJECT_MODELS_DIR = DATA_ROOT / "models"
@@ -114,9 +117,11 @@ class Settings(BaseModel):
     deepseek_api_key: str = ""
     deepseek_base_url: str = "https://api.deepseek.com"
     deepseek_model: str = "deepseek-v4-flash"
-    deepseek_timeout_seconds: float = Field(default=60.0, gt=0, le=600)
-    deepseek_max_tokens: int = Field(default=8192, ge=1, le=65536)
-    deepseek_retry_count: int = Field(default=1, ge=0, le=10)
+    deepseek_pro_model: str = DEFAULT_DEEPSEEK_PRO_MODEL
+    deepseek_flash_model: str = DEFAULT_DEEPSEEK_FLASH_MODEL
+    deepseek_timeout_seconds: float = Field(default=240.0, gt=0, le=600)
+    deepseek_max_tokens: int = Field(default=16384, ge=1, le=65536)
+    deepseek_retry_count: int = Field(default=2, ge=0, le=10)
     storyboard_llm_cache_enabled: bool = True
     image_generation_candidates_per_scene: int = Field(default=2, ge=1, le=4)
     image_generation_negative_prompt: str = (
@@ -186,6 +191,32 @@ class Settings(BaseModel):
     @classmethod
     def empty_path_is_none(cls, value):
         return None if value is None or str(value).strip() == "" else value
+
+    @field_validator("deepseek_base_url", mode="before")
+    @classmethod
+    def validate_deepseek_base_url(cls, value):
+        url = str(value or "").strip().rstrip("/")
+        if not url:
+            return "https://api.deepseek.com"
+        if not url.startswith(("https://", "http://")):
+            raise ValueError("DeepSeek API 地址必须以 https:// 或 http:// 开头")
+        return url
+
+    @field_validator("deepseek_pro_model", mode="before")
+    @classmethod
+    def validate_deepseek_pro_model(cls, value):
+        model = str(value or "").strip()
+        if not model or model == "DeepSeek-V4-Pro-0813":
+            return DEFAULT_DEEPSEEK_PRO_MODEL
+        return model
+
+    @field_validator("deepseek_flash_model", mode="before")
+    @classmethod
+    def validate_deepseek_flash_model(cls, value):
+        model = str(value or "").strip()
+        if not model or model in {"DeepSeek-V4.1-Flash-1214", "deepseek-v4-flash"}:
+            return DEFAULT_DEEPSEEK_FLASH_MODEL
+        return model
 
     @field_validator("deepseek_model", mode="before")
     @classmethod

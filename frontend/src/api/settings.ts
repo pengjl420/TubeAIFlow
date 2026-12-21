@@ -42,6 +42,8 @@ export interface SystemSettings {
   deepseek_api_key_configured: boolean
   deepseek_base_url: string
   deepseek_model: string
+  deepseek_pro_model: string
+  deepseek_flash_model: string
   deepseek_timeout_seconds: number
   deepseek_max_tokens: number
   deepseek_retry_count: number
@@ -118,6 +120,10 @@ export async function saveSystemSettings(settings: SystemSettings): Promise<Syst
     throw new Error('当前后端不支持自动清理，清理设置未保存。请重启 TubeAiFolw 后重新设置。')
   }
   return result
+}
+
+export async function clearSecretSetting(field: 'deepseek_api_key' | 'seedream_api_key'): Promise<SystemSettings> {
+  return unwrap<SystemSettings>(await apiClient.post('/settings/clear-secret', { field }))
 }
 
 

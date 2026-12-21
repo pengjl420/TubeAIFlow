@@ -19,6 +19,7 @@ from app.api import (
     shot_images,
     shot_media_batches,
     standard_prompts,
+    storyboard_tasks,
     video_plans,
     video_productions,
     voices,
@@ -29,7 +30,7 @@ from app.database import create_db_and_tables, engine, mark_shutdown
 from app.infrastructure import process_runner
 from app.integrations.ssh_tunnel import tunnels
 from app.providers.bootstrap import bootstrap_providers
-from app.services import compute_power_scheduler, compute_service, shot_image_queue, shot_media_delivery
+from app.services import compute_power_scheduler, compute_service, shot_image_queue, shot_media_delivery, storyboard_task_service
 from app.services import youtube_download
 from app.shared.errors import AppError
 from app.shared.local_access import LOCAL_ORIGINS, STARTUP_ID, authenticated, is_local_request
@@ -55,6 +56,7 @@ async def lifespan(_app: FastAPI):
         voice_profile_service.migrate_profile_directories(session)
         voice_profile_service.migrate_profile_language_engines(session)
         youtube_download.recover_tasks(session)
+        storyboard_task_service.recover_tasks(session)
     recovered = perf_counter()
     workers = []
     try:
@@ -66,6 +68,7 @@ async def lifespan(_app: FastAPI):
         workers.append(shot_image_queue.start_worker())
         workers.append(shot_media_delivery.start_worker())
         workers.append(youtube_download.start_worker())
+        workers.append(storyboard_task_service.start_worker())
         logger.info("Startup ms: database=%.1f recovery=%.1f workers=%.1f",
                     (database_ready-start)*1000, (recovered-database_ready)*1000, (perf_counter()-recovered)*1000)
         yield
@@ -79,6 +82,7 @@ async def _stop_workers(workers) -> bool:
     for stop, _ in workers:
         stop.set()
     voice_generation_queue.wake_worker()
+    storyboard_task_service.request_stop()
     await asyncio.gather(
         asyncio.to_thread(youtube_download.stop_worker),
         asyncio.to_thread(process_runner.cancel_local_workers),
@@ -222,5 +226,6 @@ app.include_router(shot_books.router, prefix="/api")
 app.include_router(shot_connections.router, prefix="/api")
 app.include_router(shot_images.router, prefix="/api")
 app.include_router(shot_media_batches.router, prefix="/api")
+app.include_router(storyboard_tasks.router, prefix="/api")
 app.include_router(standard_prompts.router, prefix="/api")
 app.include_router(youtube_downloads.router, prefix="/api")

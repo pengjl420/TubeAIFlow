@@ -27,6 +27,14 @@ export interface Production extends ProductionLinks {
   voice_duration: number | null
   book_available: boolean
   batch_available: boolean
+  storyboard_task_id?: string | null
+  storyboard_progress?: {
+    completed: number
+    total: number
+    error_count: number
+    warning_count: number
+    status: string
+  } | null
   active_stage: Stage
   status: ProductionStatus
   waiting_since: string | null

@@ -37,6 +37,7 @@ class ProductionAppContractTests(unittest.TestCase):
             ("POST", "/api/compute/connections/{connection_id}/power-schedules"),
             ("GET", "/api/settings"),
             ("GET", "/api/settings/hardware/status"),
+            ("GET", "/api/storyboard-tasks"),
         }
         self.assertTrue(required.issubset(routes), required - routes)
         self.assertNotIn(("POST", "/api/tools/voice-generation/tasks"), routes)
@@ -58,6 +59,7 @@ class ProductionAppContractTests(unittest.TestCase):
             "/api/voices",
             "/api/compute/connections",
             "/api/settings",
+            "/api/storyboard-tasks",
         )
         unexpected = {
             path for path in paths

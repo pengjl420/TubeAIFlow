@@ -173,6 +173,14 @@ function stageText(row: Production, stage: Stage) {
   if (item.status === 'waiting' && stage !== row.active_stage) return '待开始'
   if (stage === 'upload' && row.published_at) return '已发布'
   if (item.detail === 'imported') return '已导入'
+  if (stage === 'excel' && item.detail === 'storyboard_queued') return 'AI 分镜排队中'
+  if (stage === 'excel' && item.detail === 'storyboard_running') {
+    const p = row.storyboard_progress
+    return p && p.total ? `AI 分镜 ${p.completed}/${p.total} 批` : 'AI 分镜生成中'
+  }
+  if (stage === 'excel' && item.detail === 'storyboard_needs_review') return '待确认导入'
+  if (stage === 'excel' && item.detail === 'storyboard_failed') return 'AI 分镜失败'
+  if (stage === 'excel' && item.detail === 'storyboard_cancelled') return '已取消'
   if (stage === 'batch' && item.status !== 'paused' && item.detail && item.source === 'auto') return label(item.detail)
   if (item.status === 'running' && stage === 'voice') return '配音中'
   if (item.status === 'running' && stage === 'edit') return '剪辑中'
@@ -202,6 +210,14 @@ const voiceLink = (row: Production) => ({ path: '/voice-generation', query: { ta
 const bookLink = (row: Production, batch = false) => ({
   path: '/shot-books', query: { book: row.book_id, ...(batch ? { batch: row.batch_id } : {}) },
 })
+const storyboardTaskLink = (row: Production) => ({
+  path: '/shot-books', query: { storyboard_task: row.storyboard_task_id },
+})
+const aiGenerateLink = (row: Production) => ({
+  path: '/shot-books',
+  query: { ai_generate: '1', ...(row.voice_task_id ? { voice_task_id: row.voice_task_id } : {}) },
+})
+const importExcelLink = { path: '/shot-books', query: { import: '1' } }
 
 const deleting = ref(false)
 async function removeRecord(row: Production) {
@@ -557,6 +573,10 @@ onUnmounted(() => { window.clearInterval(timer); detailRevision++ })
                 <header><strong>{{ stageNames[stage] }}</strong><span class="taf-status" :data-status="tone(detail.stages[stage].status)">{{ stageText(detail, stage) }}</span></header>
                 <p v-if="detail.stages[stage].error" class="stage-error">{{ detail.stages[stage].error }}</p>
                 <p v-if="stage !== 'upload' || detail.active_stage !== 'upload' || detail.youtube_url">{{ stageHint(detail, stage) }}</p>
+                <template v-if="stage === 'excel' && !detail.book_available && detail.storyboard_progress?.total && detail.stages.excel.status === 'running'">
+                  <small>AI 分镜进度 · {{ detail.storyboard_progress.completed }} / {{ detail.storyboard_progress.total }} 批</small>
+                  <progress :value="detail.storyboard_progress.completed" :max="detail.storyboard_progress.total" aria-label="AI 分镜生成进度" />
+                </template>
                 <template v-if="stage === 'batch' && detail.batch_progress?.total">
                   <small>图片 {{ detail.batch_progress.images }} / {{ detail.batch_progress.total }} · 视频 {{ detail.batch_progress.videos }} / {{ detail.batch_progress.total }}</small>
                   <progress :value="detail.stages.batch.detail === 'images' ? detail.batch_progress.images : detail.batch_progress.videos" :max="detail.batch_progress.total" aria-label="当前批次镜头进度" />
@@ -564,6 +584,11 @@ onUnmounted(() => { window.clearInterval(timer); detailRevision++ })
                 <div class="prod-jumps">
                   <RouterLink v-if="stage === 'voice' && detail.voice_available" :to="voiceLink(detail)">打开配音任务 <ArrowUpRight :size="13" /></RouterLink>
                   <RouterLink v-if="stage === 'excel' && detail.book_available" :to="bookLink(detail)">打开分镜文档 <ArrowUpRight :size="13" /></RouterLink>
+                  <RouterLink v-else-if="stage === 'excel' && detail.storyboard_task_id" :to="storyboardTaskLink(detail)">查看 AI 分镜任务 <ArrowUpRight :size="13" /></RouterLink>
+                  <template v-else-if="stage === 'excel' && !detail.published_at">
+                    <RouterLink :to="aiGenerateLink(detail)">AI 生成分镜 <ArrowUpRight :size="13" /></RouterLink>
+                    <RouterLink :to="importExcelLink">导入 Excel <ArrowUpRight :size="13" /></RouterLink>
+                  </template>
                   <RouterLink v-if="stage === 'batch' && detail.batch_available" :to="bookLink(detail, true)">打开批次 <ArrowUpRight :size="13" /></RouterLink>
                   <a v-if="stage === 'upload' && detail.youtube_url" :href="detail.youtube_url" target="_blank" rel="noopener noreferrer">打开视频 <ArrowUpRight :size="13" /></a>
                   <small>{{ detail.stages[stage].source === 'auto' ? '自动同步' : '手动' }}</small>

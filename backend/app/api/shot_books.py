@@ -116,27 +116,27 @@ def list_voice_tasks(session: Session = Depends(get_session)):
     ]}
 
 
-@router.post("/import")
-def import_book(
-    file: UploadFile,
-    session: Session = Depends(get_session),
-    project_title: Annotated[str | None, Form()] = None,
-    voice_task_id: Annotated[str | None, Form()] = None,
-):
-    if project_title is not None:
-        project_title = project_title.strip()
-        if not project_title:
-            raise HTTPException(422, "文档名称不能为空")
-    book, tables, data = _read(file)
+def _import_parsed_workbook(
+    session: Session,
+    book: ShotBook,
+    tables: dict,
+    data: bytes,
+    *,
+    project_title: str | None = None,
+    voice_task_id: str | None = None,
+) -> ShotBook:
     digest = book.id
     if voice_task_id:
         begin_immediate(session)
     existing = _imported_book(session, digest)
     if existing:
-        return {"success": True, "data": existing}
+        existing_id = existing.id
+        session.rollback()
+        return _require(session, existing_id)
     if voice_task_id:
         voice = session.exec(_voice_tasks().where(VoiceGenerationTask.id == voice_task_id)).first()
         if voice is None:
+            session.rollback()
             raise HTTPException(422, "所选配音任务已不存在，请重新选择。")
         book.voice_task_id = voice.id
         book.project_title = voice.title
@@ -150,7 +150,9 @@ def import_book(
             break
         existing = _imported_book(session, digest)
         if existing:
-            return {"success": True, "data": existing}
+            existing_id = existing.id
+            session.rollback()
+            return _require(session, existing_id)
     for model, rows in tables.items():
         if rows:
             session.execute(model.__table__.insert(), [{**row, "book_id": book.id} for row in rows])
@@ -164,7 +166,56 @@ def import_book(
         session.rollback()
         raise HTTPException(500, "无法归档原始工作簿，请检查工作目录。") from exc
     session.commit()
-    return {"success": True, "data": _require(session, book.id)}
+    return _require(session, book.id)
+
+
+def import_workbook_bytes(
+    session: Session,
+    data: bytes,
+    filename: str,
+    *,
+    project_title: str | None = None,
+    voice_task_id: str | None = None,
+) -> ShotBook:
+    if project_title is not None:
+        project_title = project_title.strip()
+        if not project_title:
+            raise HTTPException(422, "文档名称不能为空")
+    try:
+        book, tables = parse_shot_book(data, filename)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    return _import_parsed_workbook(
+        session,
+        book,
+        tables,
+        data,
+        project_title=project_title,
+        voice_task_id=voice_task_id,
+    )
+
+
+@router.post("/import")
+def import_book(
+    file: UploadFile,
+    session: Session = Depends(get_session),
+    project_title: Annotated[str | None, Form()] = None,
+    voice_task_id: Annotated[str | None, Form()] = None,
+):
+    if project_title is not None:
+        project_title = project_title.strip()
+        if not project_title:
+            raise HTTPException(422, "文档名称不能为空")
+    book, tables, data = _read(file)
+    imported = _import_parsed_workbook(
+        session,
+        book,
+        tables,
+        data,
+        project_title=project_title,
+        voice_task_id=voice_task_id,
+    )
+    return {"success": True, "data": imported}
 
 
 @router.get("")

@@ -1000,3 +1000,149 @@ def test_duplicate_import_transaction_safety_and_production_excel_stage_mapping(
             if profile_row:
                 session.delete(profile_row)
             session.commit()
+
+
+def test_continuity_fields_layered_prompts_and_static_camera_gates(tmp_path: Path):
+    from app.services.local_ai_cli.stage1_validator import validate_stage1_file
+    from app.services.storyboard_generator.models import AuthoredShot
+    from app.services.storyboard_generator.prompts import build_batch_user_prompt, build_system_prompt
+    from app.services.storyboard_generator.qa import validate_episode, validate_shot
+
+    sample = _sample_stage1_dict()
+    sample["mini_sequences"][0].update(
+        {
+            "location_anchor": "Tel Dan Area A basalt gate plaza trench",
+            "time_and_weather": "Mid-morning dry Mediterranean sun, 45-degree directional light",
+            "color_anchor": "Sun-bleached limestone, dark basalt, khaki shade canvas",
+            "visual_progression": "MACRO fragment -> MS excavation grid",
+            "era_mode": "MODERN_FIELD_EXCAVATION",
+        }
+    )
+    sample["shots"][0].update(
+        {
+            "cut_transition": "ESTABLISH",
+            "scene_layers": {
+                "foreground": "Taut excavation grid cord and wooden metric scale",
+                "midground": "Archaeologist brushing basalt inscription grooves",
+                "background": "Canvas shade canopy and crew sifting soil buckets",
+            },
+            "secondary_motion": "Dry morning breeze fluttering the canvas canopy edge and lifting fine dust",
+        }
+    )
+    sample["shots"][1].update(
+        {
+            "cut_transition": "ACTION_CONTINUATION",
+            "camera_behavior": "TRIPOD",
+        }
+    )
+
+    stage1_path = tmp_path / "stage1_rich.json"
+    stage1_path.write_text(json.dumps(sample, ensure_ascii=False), encoding="utf-8")
+    master = load_stage1_master(stage1_path)
+    batches = plan_batches(master, batch_size=15, routing_mode="hybrid")
+
+    sys_prompt = build_system_prompt(master)
+    assert "THREE-LAYER SCENE RICHNESS" in sys_prompt
+    assert "LAYERED PHYSICAL MOTION" in sys_prompt
+    assert "75–125 words" in sys_prompt
+
+    b0_prompt = build_batch_user_prompt(master, batches[0], prev_tail=None, next_shot=batches[1].shots[0])
+    assert "Tel Dan Area A basalt gate plaza trench" in b0_prompt
+    assert "Taut excavation grid cord and wooden metric scale" in b0_prompt
+    assert "next_shot_preview" in b0_prompt
+    assert "ACTION_CONTINUATION" in b0_prompt
+
+    # Concurrent fallback: prev_tail with AuthoredShot=None still passes Stage 1 continuity skeleton
+    b1_prompt = build_batch_user_prompt(master, batches[1], prev_tail=[(batches[0].shots[0], None)])
+    assert "previous_batch_tail_for_continuity" in b1_prompt
+    assert "S000001" in b1_prompt
+
+    # Expanded image_prompt (~115 words) passes QA cleanly
+    rich_img = (
+        "Wide documentary frame across the shaded Tel Dan basalt gate trench under crisp mid-morning "
+        "Mediterranean sunlight. In the immediate foreground, a taut white excavation grid cord and a "
+        "weathered wooden metric scale anchor the lower corner beside stacked pottery trays. At midground, "
+        "a field archaeologist in a dusty khaki shirt kneels beside an exposed dark basalt wall seam, "
+        "guiding a wooden measuring rod along carved grooves while a canvas tool roll rests nearby. "
+        "Across the background, two crew members sift ochre earth through a standing wooden screen beneath "
+        "a taut khaki canvas shade canopy with dry terraced hills rising under a pale blue sky."
+    )
+    rich_mot = (
+        "Static tripod frame: the archaeologist slides the wooden measuring rod steadily along the "
+        "weathered basalt seam while chalk dust lifts from the grooves into the angled morning beam. "
+        "Overhead, the khaki canvas shade cloth ripples in a dry breeze as distant crew members shake "
+        "a wooden soil screen in steady rhythm through the cut."
+    )
+    authored_ok = AuthoredShot(
+        shot_id="S000002",
+        visual_description="【发掘】中景，考古队员测量玄武岩刻痕；前景网格线与标尺，背景筛土队员；上午侧光延续。",
+        image_prompt=rich_img,
+        negative_prompt="modern text, blurred background",
+        motion_prompt=rich_mot,
+        review_note="情境重构。",
+    )
+    assert validate_shot(master.shots[1], authored_ok, master) == []
+
+    # Episode QA warns when >25% of >=10 shots use repetitive stop-ending clichés
+    shots_20 = []
+    cues_20 = []
+    authored_20: dict[str, AuthoredShot] = {}
+    for i in range(1, 21):
+        sid = f"S{i:06d}"
+        cid = f"C{i:06d}"
+        cues_20.append({"cue_id": cid, "cue_order": i, "start_ms": (i - 1) * 6000, "end_ms": i * 6000, "text_original": f"Cue {i}"})
+        shots_20.append(
+            {
+                "shot_id": sid,
+                "shot_order": i,
+                "sequence": 1,
+                "chapter": 1,
+                "start_ms": (i - 1) * 6000,
+                "end_ms": i * 6000,
+                "duration_ms": 6000,
+                "cue_ids": [cid],
+                "visual_source": "generate_image",
+                "reuse_shot_id": "",
+                "priority": "HERO_HOOK" if (i - 1) * 6000 < 180000 else "STANDARD",
+                "shot_size": "MS" if i % 2 else "WS",
+                "motion_archetype": "HUMAN_ACTION",
+                "camera_behavior": "LATERAL_TRACK",
+                "ref_assets": [],
+                "hard_anchors": [],
+                "review_note": "[HERO_HOOK] note" if (i - 1) * 6000 < 180000 else "note",
+            }
+        )
+        authored_20[sid] = AuthoredShot(
+            shot_id=sid,
+            visual_description=f"【测试】镜头 {i}。",
+            image_prompt=_valid_image_prompt(f"shot-{i}"),
+            motion_prompt=(
+                f"Field worker adjusts the surveying tripod on line {i} while fine dust drifts across "
+                "the limestone blocks in morning sunlight; the lateral track follows smoothly across the "
+                "trench edge and then settles."
+            ),
+            review_note="[HERO_HOOK] note" if (i - 1) * 6000 < 180000 else "note",
+        )
+
+    all_moving_path = tmp_path / "all_moving.json"
+    all_moving_path.write_text(
+        json.dumps(
+            {
+                "project": {"project_title": "Moving Test"},
+                "episode_visual_bible": {"theme": "Test"},
+                "assets": [],
+                "mini_sequences": [{"chapter": 1, "title": "Seq 1", "first": 1, "last": 20, "start_ms": 0, "end_ms": 120000}],
+                "cues": cues_20,
+                "shots": shots_20,
+            }
+        ),
+        encoding="utf-8",
+    )
+    report = validate_stage1_file(all_moving_path)
+    assert report["passed"] is False
+    assert any("STATIC_CAMERA_RATIO_TOO_LOW" in err for err in report["errors"])
+    assert any("CONSECUTIVE_MOVING_CAMERA" in w for w in report["warnings"])
+
+    master_20 = load_stage1_master(all_moving_path)
+    ep_issues = validate_episode(master_20, authored_20)
+    assert any(i.code == "REPETITIVE_MOTION_STOP_ENDING" for i in ep_issues)

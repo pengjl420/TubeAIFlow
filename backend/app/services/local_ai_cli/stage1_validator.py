@@ -19,6 +19,7 @@ HERO_WINDOW_MS = 180_000
 MIN_SHOT_MS = 5_000
 MAX_SHOT_MS = 10_000
 VALID_SHOT_SIZES = {"MACRO", "CU", "MS", "WS", "AERIAL", "OTS", "LOW_ANGLE"}
+STATIC_CAMERA_BEHAVIORS = {"TRIPOD", "LOCKED", "STATIC", "FIXED", "LOCKED_OFF", "LOCKED-OFF"}
 _SRT_TIME_RE = re.compile(
     r"(\d{1,2}):(\d{2}):(\d{2})[,.](\d{3})\s*-->\s*(\d{1,2}):(\d{2}):(\d{2})[,.](\d{3})"
 )
@@ -158,6 +159,10 @@ def validate_stage1_file(stage1_path: Path, srt_path: Path | None = None) -> dic
     reuse_total = 0
     hero_count = 0
     prev_end_ms: int | None = None
+    camera_behavior_count = 0
+    static_camera_count = 0
+    recent_moving_cams: list[str] = []
+    consecutive_same_moving_cam = 0
 
     for idx, shot in enumerate(shots):
         if not isinstance(shot, dict):
@@ -202,6 +207,17 @@ def validate_stage1_file(stage1_path: Path, srt_path: Path | None = None) -> dic
         if shot_size and shot_size not in VALID_SHOT_SIZES:
             warnings.append(f"NON_STANDARD_SHOT_SIZE[{sid}]: {shot_size}")
 
+        cam_behavior = str(shot.get("camera_behavior") or "").strip().upper()
+        if cam_behavior:
+            camera_behavior_count += 1
+            if cam_behavior in STATIC_CAMERA_BEHAVIORS:
+                static_camera_count += 1
+                recent_moving_cams.clear()
+            else:
+                recent_moving_cams.append(cam_behavior)
+                if len(recent_moving_cams) >= 3 and len(set(recent_moving_cams[-3:])) == 1:
+                    consecutive_same_moving_cam += 1
+
         if visual_source == "reuse_shot":
             reuse_total += 1
             target_id = _norm_shot_id(shot.get("reuse_shot_id") or "")
@@ -245,6 +261,22 @@ def validate_stage1_file(stage1_path: Path, srt_path: Path | None = None) -> dic
         elif reuse_ratio > 0.25:
             warnings.append(f"IMAGE_REUSE_RATIO_HIGH: reuse 占比 {reuse_ratio:.1%} 超过 25% 建议值")
 
+    static_camera_ratio: float | None = None
+    if len(shots) >= 20 and camera_behavior_count >= 20:
+        static_camera_ratio = round(static_camera_count / camera_behavior_count, 4)
+        if static_camera_ratio < 0.30:
+            errors.append(
+                f"STATIC_CAMERA_RATIO_TOO_LOW: 固定机位（TRIPOD/LOCKED）占比 {static_camera_ratio:.1%} 低于 30% 硬下限（目标 >= 50%）"
+            )
+        elif static_camera_ratio < 0.45:
+            warnings.append(
+                f"STATIC_CAMERA_RATIO_LOW: 固定机位（TRIPOD/LOCKED）占比 {static_camera_ratio:.1%} 低于建议值 45%（目标 >= 50%）"
+            )
+        if consecutive_same_moving_cam > 0:
+            warnings.append(
+                f"CONSECUTIVE_MOVING_CAMERA: 存在 {consecutive_same_moving_cam} 处连续 3 镜使用相同动态运镜"
+            )
+
     if srt_cues and prev_end_ms is not None:
         srt_end_ms = srt_cues[-1]["end_ms"]
         if abs(prev_end_ms - srt_end_ms) > 1500:
@@ -263,6 +295,7 @@ def validate_stage1_file(stage1_path: Path, srt_path: Path | None = None) -> dic
             "assets_count": len(assets),
             "hero_shots_count": hero_count,
             "reuse_shots_count": reuse_total,
+            "static_camera_ratio": static_camera_ratio,
             "timeline_end_ms": prev_end_ms or 0,
         },
     }

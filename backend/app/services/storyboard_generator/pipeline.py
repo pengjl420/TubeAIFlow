@@ -238,7 +238,8 @@ def run_stage2_and_stage3(
         model_name = pro_model if batch.tier == "pro" else flash_model
         with authored_lock:
             prev_tail = _previous_tail_for_batch(master, batch, authored_by_id)
-        user_prompt = build_batch_user_prompt(master, batch, prev_tail=prev_tail)
+        next_shot = _next_shot_for_batch(master, batch)
+        user_prompt = build_batch_user_prompt(master, batch, prev_tail=prev_tail, next_shot=next_shot)
 
         if on_progress:
             on_progress(
@@ -462,15 +463,21 @@ def _previous_tail_for_batch(
     master: Stage1Master,
     batch: BatchPlan,
     authored_by_id: dict[str, AuthoredShot],
-) -> list[tuple[Any, AuthoredShot]]:
+) -> list[tuple[Any, AuthoredShot | None]]:
     first_order = batch.shots[0].shot_order
     prev_shots = [s for s in master.shots if s.shot_order < first_order][-2:]
-    result: list[tuple[Any, AuthoredShot]] = []
-    for skeleton in prev_shots:
-        authored = authored_by_id.get(skeleton.shot_id)
-        if authored:
-            result.append((skeleton, authored))
-    return result
+    return [(skeleton, authored_by_id.get(skeleton.shot_id)) for skeleton in prev_shots]
+
+
+def _next_shot_for_batch(
+    master: Stage1Master,
+    batch: BatchPlan,
+) -> Any | None:
+    last_order = batch.shots[-1].shot_order
+    for skeleton in master.shots:
+        if skeleton.shot_order > last_order:
+            return skeleton
+    return None
 
 
 def _save_batch_checkpoint(

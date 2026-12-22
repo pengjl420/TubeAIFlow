@@ -48,10 +48,10 @@ EXCEPT the following machine-execution overrides take strict precedence:
      `{{ "cue_id": "C000001", "cue_order": 1, "source_label": "1", "start_ms": 0, "end_ms": 3420, "text_original": "..." }}`
    - `assets`: array of reference assets (every item MUST have non-empty strings):
      `{{ "asset_id": "A000001", "entity_id": "E000001", "asset_type": "environment", "display_name": "...", "variant_key": "default", "reference_mode": "generate", "reference_prompt": "...", "source_note": "..." }}`
-   - `mini_sequences`: array of sequence blocks:
-     `{{ "chapter": 1, "title": "...", "first": 1, "last": 8, "start_ms": 0, "end_ms": 62000 }}`
+   - `mini_sequences`: array of sequence blocks (include continuity anchors when supported by the channel prompt):
+     `{{ "chapter": 1, "title": "...", "first": 1, "last": 8, "start_ms": 0, "end_ms": 62000, "location_anchor": "...", "time_and_weather": "...", "color_anchor": "...", "visual_progression": "...", "era_mode": "..." }}`
    - `shots`: array of chronological shots covering 100% of cues exactly once, with `5000 <= duration_ms <= 10000`:
-     `{{ "shot_id": "S000001", "shot_order": 1, "sequence": 1, "chapter": 1, "start_ms": 0, "end_ms": 6200, "duration_ms": 6200, "cue_ids": ["C000001", "C000002"], "visual_source": "generate_image", "reuse_shot_id": "", "motion_archetype": "ENVIRONMENTAL_MOTION", "shot_size": "WS", "priority": "HERO_HOOK", "ref_assets": ["A000001"], "hard_anchors": [] }}`
+     `{{ "shot_id": "S000001", "shot_order": 1, "sequence": 1, "chapter": 1, "start_ms": 0, "end_ms": 6200, "duration_ms": 6200, "cue_ids": ["C000001", "C000002"], "visual_source": "generate_image", "reuse_shot_id": "", "category": "...", "subject": "...", "motion_archetype": "ENVIRONMENTAL_MOTION", "camera_behavior": "TRIPOD", "shot_size": "WS", "cut_transition": "ESTABLISH", "scene_layers": {{ "foreground": "...", "midground": "...", "background": "..." }}, "secondary_motion": "...", "priority": "HERO_HOOK", "ref_assets": ["A000001"], "hard_anchors": [], "review_note": "[HERO_HOOK] ..." }}`
    - `audit`: summary audit object.
 
 4. **MANDATORY SELF-VALIDATION BEFORE EXITING:**

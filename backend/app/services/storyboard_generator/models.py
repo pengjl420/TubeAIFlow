@@ -169,6 +169,29 @@ class MiniSequenceSpec:
     last: int
     start_ms: int
     end_ms: int
+    location_anchor: str = ""
+    time_and_weather: str = ""
+    color_anchor: str = ""
+    visual_progression: str = ""
+    era_mode: str = ""
+
+    def to_prompt_dict(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "sequence": self.index,
+            "chapter": self.chapter,
+            "title": self.title,
+        }
+        if self.location_anchor:
+            payload["location_anchor"] = self.location_anchor
+        if self.time_and_weather:
+            payload["time_and_weather"] = self.time_and_weather
+        if self.color_anchor:
+            payload["color_anchor"] = self.color_anchor
+        if self.visual_progression:
+            payload["visual_progression"] = self.visual_progression
+        if self.era_mode:
+            payload["era_mode"] = self.era_mode
+        return payload
 
 
 @dataclass(slots=True)
@@ -195,6 +218,9 @@ class ShotSkeleton:
     subject: str = ""
     hard_anchor_flag: bool = False
     cognitive_reset: str = ""
+    cut_transition: str = ""
+    scene_layers: dict[str, str] = field(default_factory=dict)
+    secondary_motion: str = ""
 
     @property
     def is_hero_hook(self) -> bool:
@@ -204,6 +230,7 @@ class ShotSkeleton:
         payload: dict[str, Any] = {
             "shot_id": self.shot_id,
             "shot_order": self.shot_order,
+            "sequence": self.sequence,
             "duration_ms": self.duration_ms,
             "visual_source": self.visual_source,
             "priority": "HERO_HOOK" if self.is_hero_hook else "STANDARD",
@@ -216,6 +243,12 @@ class ShotSkeleton:
             payload["subject"] = self.subject
         if self.category:
             payload["category"] = self.category
+        if self.cut_transition:
+            payload["cut_transition"] = self.cut_transition
+        if self.scene_layers:
+            payload["scene_layers"] = self.scene_layers
+        if self.secondary_motion:
+            payload["secondary_motion"] = self.secondary_motion
         if self.reuse_shot_id:
             payload["reuse_shot_id"] = self.reuse_shot_id
         if self.ref_assets:
@@ -389,6 +422,21 @@ class BatchPlan:
                     result.append(by_id[asset_id])
         return result
 
+    def sequence_specs(self, master: Stage1Master) -> list[dict[str, Any]]:
+        by_index = {seq.index: seq for seq in master.mini_sequences}
+        seen: set[int] = set()
+        result: list[dict[str, Any]] = []
+        for shot in self.shots:
+            if shot.sequence in seen:
+                continue
+            seen.add(shot.sequence)
+            seq = by_index.get(shot.sequence)
+            if seq is not None:
+                result.append(seq.to_prompt_dict())
+            else:
+                result.append({"sequence": shot.sequence, "chapter": shot.chapter, "title": f"Sequence {shot.sequence}"})
+        return result
+
 
 def load_stage1_master(path: str | Path) -> Stage1Master:
     source_path = Path(path).expanduser().resolve()
@@ -481,6 +529,11 @@ def load_stage1_master(path: str | Path) -> Stage1Master:
                 last=_require_int(item.get("last") or 1, f"mini_sequences[{idx}].last"),
                 start_ms=_require_int(item.get("start_ms") or 0, f"mini_sequences[{idx}].start_ms"),
                 end_ms=_require_int(item.get("end_ms") or 0, f"mini_sequences[{idx}].end_ms"),
+                location_anchor=str(item.get("location_anchor") or "").strip(),
+                time_and_weather=str(item.get("time_and_weather") or "").strip(),
+                color_anchor=str(item.get("color_anchor") or "").strip(),
+                visual_progression=str(item.get("visual_progression") or "").strip(),
+                era_mode=str(item.get("era_mode") or "").strip(),
             )
         )
 
@@ -526,6 +579,14 @@ def load_stage1_master(path: str | Path) -> Stage1Master:
             hard_anchors = []
         hard_anchor_flag = bool(item.get("hard_anchor")) if not hard_anchors else True
 
+        raw_layers = item.get("scene_layers")
+        scene_layers: dict[str, str] = {}
+        if isinstance(raw_layers, dict):
+            for layer_key in ("foreground", "midground", "background"):
+                layer_val = str(raw_layers.get(layer_key) or "").strip()
+                if layer_val:
+                    scene_layers[layer_key] = layer_val
+
         shots.append(
             ShotSkeleton(
                 shot_id=shot_id,
@@ -542,7 +603,7 @@ def load_stage1_master(path: str | Path) -> Stage1Master:
                 shot_size=str(item.get("shot_size") or "MS").strip(),
                 category=str(item.get("category") or "").strip(),
                 motion_archetype=str(item.get("motion_archetype") or "HUMAN_ACTION").strip(),
-                camera_behavior=str(item.get("camera_behavior") or "PAN").strip(),
+                camera_behavior=str(item.get("camera_behavior") or "TRIPOD").strip(),
                 ref_assets=ref_assets,
                 hard_anchors=hard_anchors,
                 srt_text=srt_text,
@@ -550,6 +611,9 @@ def load_stage1_master(path: str | Path) -> Stage1Master:
                 subject=str(item.get("subject") or "").strip(),
                 hard_anchor_flag=hard_anchor_flag,
                 cognitive_reset=str(item.get("cognitive_reset") or "").strip(),
+                cut_transition=str(item.get("cut_transition") or "").strip(),
+                scene_layers=scene_layers,
+                secondary_motion=str(item.get("secondary_motion") or "").strip(),
             )
         )
 

@@ -13,10 +13,10 @@ from app.services.storyboard_generator.models import (
 )
 
 
-IMAGE_WORDS_HARD_MIN = 50
-IMAGE_WORDS_HARD_MAX = 105
+IMAGE_WORDS_HARD_MIN = 55
+IMAGE_WORDS_HARD_MAX = 145
 MOTION_WORDS_HARD_MIN = 30
-MOTION_WORDS_HARD_MAX = 70
+MOTION_WORDS_HARD_MAX = 85
 
 BANNED_MOTION_OPENERS = (
     "begin with ",
@@ -24,7 +24,15 @@ BANNED_MOTION_OPENERS = (
     "slowly push toward ",
     "slowly push in on ",
     "keep the camera locked on ",
-    "the camera slowly pushes ",
+    "the camera slowly ",
+    "a slow pan ",
+    "a gentle lateral ",
+)
+
+SETTLE_ENDING_PATTERN = re.compile(
+    r"\b(?:then\s+settles?|eases?\s+to\s+a\s+stop|comes?\s+to\s+(?:a\s+)?(?:rest|stop)|"
+    r"settling\s+into\s+stillness|holds?\s+the\s+frame\s+still)\b",
+    flags=re.IGNORECASE,
 )
 
 BANNED_STYLE_SUFFIXES = (
@@ -116,7 +124,7 @@ def validate_shot(
                         "error",
                         sid,
                         "IMAGE_PROMPT_WORD_COUNT",
-                        f"{sid} image_prompt 词数为 {img_words}，超出硬门禁 {IMAGE_WORDS_HARD_MIN}–{IMAGE_WORDS_HARD_MAX}（目标 55–95）",
+                        f"{sid} image_prompt 词数为 {img_words}，超出硬门禁 {IMAGE_WORDS_HARD_MIN}–{IMAGE_WORDS_HARD_MAX}（目标 75–125）",
                     )
                 )
             lower_img = authored.image_prompt.lower()
@@ -151,7 +159,7 @@ def validate_shot(
                     "error",
                     sid,
                     "MOTION_PROMPT_WORD_COUNT",
-                    f"{sid} motion_prompt 词数为 {mot_words}，超出硬门禁 {MOTION_WORDS_HARD_MIN}–{MOTION_WORDS_HARD_MAX}（目标 35–60）",
+                    f"{sid} motion_prompt 词数为 {mot_words}，超出硬门禁 {MOTION_WORDS_HARD_MIN}–{MOTION_WORDS_HARD_MAX}（目标 40–65）",
                 )
             )
         lower_mot = authored.motion_prompt.strip().lower()
@@ -271,6 +279,8 @@ def validate_episode(
     reuse_counts: Counter[str] = Counter()
     reuse_durations: Counter[str] = Counter()
     reuse_total = 0
+    settle_ending_count = 0
+    motion_authored_count = 0
 
     for skeleton in master.shots:
         authored = authored_by_id.get(skeleton.shot_id)
@@ -313,6 +323,9 @@ def validate_episode(
                 reuse_durations[skeleton.reuse_shot_id] += skeleton.duration_ms
 
         if authored and authored.motion_prompt.strip():
+            motion_authored_count += 1
+            if SETTLE_ENDING_PATTERN.search(authored.motion_prompt[-120:]):
+                settle_ending_count += 1
             norm_mot = _norm_text(authored.motion_prompt)
             if norm_mot in motion_prompt_seen:
                 issues.append(
@@ -361,6 +374,16 @@ def validate_episode(
                             f"超过 15% 的镜头共享相同 8 词 {label}（{count}/{total_gen_shots}）：\"{ngram}\"",
                         )
                     )
+
+    if motion_authored_count >= 10 and settle_ending_count / motion_authored_count > 0.25:
+        issues.append(
+            QAIssue(
+                "warning",
+                "PROJECT",
+                "REPETITIVE_MOTION_STOP_ENDING",
+                f"超过 25% 的镜头以停顿/刹停套话收尾（{settle_ending_count}/{motion_authored_count}），建议保留自然动接动节奏",
+            )
+        )
 
     return issues
 

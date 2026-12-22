@@ -4,7 +4,7 @@ from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, Resp
 from sqlmodel import Session
 from starlette.concurrency import run_in_threadpool
 
-from app.database import get_session
+from app.database import engine, get_session
 from app.services import publishing as service
 
 router = APIRouter(prefix="/publishing", tags=["publishing"])
@@ -62,25 +62,34 @@ async def action(
     revision: int,
     run_id: str,
     request: Request,
-    session: Annotated[Session, Depends(get_session)],
 ):
     body = await request.body()
     if len(body) > 2 * 1024**2:
         raise HTTPException(413, "套件超过 2 MB")
-    return await run_in_threadpool(
-        result, service.action, session, task_id, operation, revision, run_id, body
-    )
+
+    def _run_action():
+        with Session(engine) as session:
+            return result(service.action, session, task_id, operation, revision, run_id, body)
+
+    return await run_in_threadpool(_run_action)
 
 
 @router.get("/{task_id}/images/{image_id}")
 def image(task_id: str, image_id: str, download: bool = False):
-    path = service.directory(task_id)
-    entry = next((row for row in service.load(path)["images"] if row["id"] == image_id), None)
-    file = path / (image_id + ".png")
-    if not entry or file.resolve() != file or not file.is_file():
-        raise HTTPException(404, "封面不存在")
-    data = file.read_bytes()
+    try:
+        path = service.directory(task_id)
+        entry = next((row for row in service.load(path)["images"] if row["id"] == image_id), None)
+        file = path / (image_id + ".png")
+        if not entry or not service.is_safe_path(file, path) or not file.is_file():
+            raise HTTPException(404, "封面不存在")
+        data = file.read_bytes()
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from None
+    except OSError:
+        raise HTTPException(409, "无法读取或保存发布文件，请检查工作目录") from None
     if service.digest(data) != entry["sha256"]:
         raise HTTPException(409, "封面文件已变化")
-    headers = {"Content-Disposition": 'attachment; filename="thumbnail.png"'} if download else {}
+    headers = {"X-Content-Type-Options": "nosniff"}
+    if download:
+        headers["Content-Disposition"] = 'attachment; filename="thumbnail.png"'
     return Response(data, media_type="image/png", headers=headers)

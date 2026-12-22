@@ -3,7 +3,12 @@
 from __future__ import annotations
 
 import json
+import os
 from typing import Any
+
+
+def _python_cmd() -> str:
+    return "python" if os.name == "nt" else "python3"
 
 
 def compile_stage1_prompt(
@@ -57,7 +62,7 @@ EXCEPT the following machine-execution overrides take strict precedence:
 4. **MANDATORY SELF-VALIDATION BEFORE EXITING:**
    After writing `{output_rel_path}`, you MUST run:
    ```bash
-   python3 {validator_rel_path} {output_rel_path} {srt_rel_path}
+   {_python_cmd()} {validator_rel_path} {output_rel_path} {srt_rel_path}
    ```
    If validation reports any errors (`"passed": false`), fix `{output_rel_path}` and re-run the validator until `"passed": true` (exit code 0), then finish concisely.
 """
@@ -77,6 +82,6 @@ def compile_stage1_repair_prompt(
         "TubeAiFolw backend validation of `./work/stage1_master.json` FAILED.\n\n"
         "Please fix ALL errors below in-place inside `./work/stage1_master.json` (do NOT run Stage 2/3):\n"
         f"```json\n{json.dumps({'errors': errors, 'warnings': warnings[:10]}, ensure_ascii=False, indent=2)}\n```\n\n"
-        f"After fixing, run `python3 {validator_rel_path} {output_rel_path} {srt_rel_path}` "
+        f"After fixing, run `{_python_cmd()} {validator_rel_path} {output_rel_path} {srt_rel_path}` "
         "and confirm `passed: true` (exit code 0) before exiting.\n"
     )

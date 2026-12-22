@@ -12,7 +12,9 @@ watch(
     document.body.classList.toggle('has-app-dialog', !!request)
     if (request) {
       // Join the browser top layer above any open modal drawer.
-      dialog.value?.showModal()
+      if (dialog.value && !dialog.value.open) {
+        dialog.value.showModal()
+      }
       confirmButton.value?.focus()
     } else {
       dialog.value?.close()

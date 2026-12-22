@@ -397,11 +397,16 @@ def import_storyboard_task_book(
 def download_storyboard_task_output(task_id: str, session: Session = Depends(get_session)):
     task = service.get_task_or_404(session, task_id)
     xlsx_path = service.task_xlsx_path(task)
-    if not xlsx_path.is_file():
+    workspace = get_settings().workspace_dir.expanduser().resolve()
+    try:
+        resolved = ensure_inside_workspace(xlsx_path, workspace)
+    except ValueError as exc:
+        raise HTTPException(400, f"产物路径超出工作目录范围：{exc}") from exc
+    if not resolved.is_file():
         raise HTTPException(404, "尚未生成该任务的 .xlsx 产物")
     return FileResponse(
-        path=xlsx_path,
-        filename=xlsx_path.name,
+        path=resolved,
+        filename=resolved.name,
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         headers={"X-Content-Type-Options": "nosniff"},
     )

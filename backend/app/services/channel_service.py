@@ -256,31 +256,55 @@ def serialize_topic(topic: ChannelTopic) -> dict[str, Any]:
     }
 
 
-def serialize_channel(session: Session, channel: Channel) -> dict[str, Any]:
+def serialize_channel(
+    session: Session,
+    channel: Channel,
+    *,
+    voice_names: dict[str, str] | None = None,
+    shared_voice_counts: dict[str, int] | None = None,
+    prompt_counts: dict[str, int] | None = None,
+    ready_channel_ids: set[str] | None = None,
+    topic_counts: dict[str, int] | None = None,
+) -> dict[str, Any]:
     voice_name = ""
     shared_voice_count = 0
     if channel.voice_profile_id:
-        profile = session.get(VoiceProfile, channel.voice_profile_id)
-        if profile is not None:
-            voice_name = profile.name
-        shared_voice_count = int(
-            session.exec(
-                select(func.count(Channel.id)).where(Channel.voice_profile_id == channel.voice_profile_id)
-            ).one()
+        if voice_names is not None:
+            voice_name = voice_names.get(channel.voice_profile_id, "")
+        else:
+            profile = session.get(VoiceProfile, channel.voice_profile_id)
+            if profile is not None:
+                voice_name = profile.name
+        if shared_voice_counts is not None:
+            shared_voice_count = shared_voice_counts.get(channel.voice_profile_id, 0)
+        else:
+            shared_voice_count = int(
+                session.exec(
+                    select(func.count(Channel.id)).where(Channel.voice_profile_id == channel.voice_profile_id)
+                ).one()
+            )
+
+    if prompt_counts is not None and ready_channel_ids is not None:
+        prompts_count = prompt_counts.get(channel.id, 0)
+        storyboard_prompt_ready = channel.id in ready_channel_ids
+    else:
+        prompts = session.exec(
+            select(ChannelPrompt)
+            .where(ChannelPrompt.channel_id == channel.id)
+            .order_by(ChannelPrompt.position, ChannelPrompt.id)
+        ).all()
+        prompts_count = len(prompts)
+        storyboard_prompt_ready = any(
+            p.role == "storyboard_stage1" and p.is_enabled and bool(p.content.strip())
+            for p in prompts
         )
 
-    prompts = session.exec(
-        select(ChannelPrompt)
-        .where(ChannelPrompt.channel_id == channel.id)
-        .order_by(ChannelPrompt.position, ChannelPrompt.id)
-    ).all()
-    topics_count = int(
-        session.exec(select(func.count(ChannelTopic.id)).where(ChannelTopic.channel_id == channel.id)).one()
-    )
-    storyboard_prompt_ready = any(
-        p.role == "storyboard_stage1" and p.is_enabled and bool(p.content.strip())
-        for p in prompts
-    )
+    if topic_counts is not None:
+        topics_count = topic_counts.get(channel.id, 0)
+    else:
+        topics_count = int(
+            session.exec(select(func.count(ChannelTopic.id)).where(ChannelTopic.channel_id == channel.id)).one()
+        )
 
     style_bible_file = channel_asset_path(channel, "style_bible")
     template_file = channel_asset_path(channel, "template_xlsx")
@@ -308,7 +332,7 @@ def serialize_channel(session: Session, channel: Channel) -> dict[str, Any]:
         "auto_continue_deepseek": bool(channel.auto_continue_deepseek),
         "storyboard_defaults": parse_storyboard_defaults(channel.storyboard_defaults_json),
         "storyboard_prompt_ready": storyboard_prompt_ready,
-        "prompts_count": len(prompts),
+        "prompts_count": prompts_count,
         "topics_count": topics_count,
         "created_at": channel.created_at,
         "updated_at": channel.updated_at,
@@ -317,7 +341,65 @@ def serialize_channel(session: Session, channel: Channel) -> dict[str, Any]:
 
 def list_channels(session: Session) -> list[dict[str, Any]]:
     rows = session.exec(select(Channel).order_by(Channel.created_at, Channel.id)).all()
-    return [serialize_channel(session, row) for row in rows]
+    if not rows:
+        return []
+    channel_ids = [row.id for row in rows]
+    voice_ids = {row.voice_profile_id for row in rows if row.voice_profile_id}
+
+    voice_names: dict[str, str] = {}
+    if voice_ids:
+        for vid, vname in session.exec(
+            select(VoiceProfile.id, VoiceProfile.name).where(VoiceProfile.id.in_(voice_ids))
+        ).all():
+            voice_names[str(vid)] = str(vname)
+
+    shared_voice_counts: dict[str, int] = {}
+    for row in rows:
+        if row.voice_profile_id:
+            shared_voice_counts[row.voice_profile_id] = shared_voice_counts.get(row.voice_profile_id, 0) + 1
+
+    prompt_counts: dict[str, int] = {
+        str(cid): int(cnt)
+        for cid, cnt in session.exec(
+            select(ChannelPrompt.channel_id, func.count(ChannelPrompt.id))
+            .where(ChannelPrompt.channel_id.in_(channel_ids))
+            .group_by(ChannelPrompt.channel_id)
+        ).all()
+    }
+    ready_channel_ids: set[str] = {
+        str(cid)
+        for cid in session.exec(
+            select(ChannelPrompt.channel_id)
+            .where(
+                ChannelPrompt.channel_id.in_(channel_ids),
+                ChannelPrompt.role == "storyboard_stage1",
+                ChannelPrompt.is_enabled == True,  # noqa: E712
+                func.length(func.trim(ChannelPrompt.content)) > 0,
+            )
+            .distinct()
+        ).all()
+    }
+    topic_counts: dict[str, int] = {
+        str(cid): int(cnt)
+        for cid, cnt in session.exec(
+            select(ChannelTopic.channel_id, func.count(ChannelTopic.id))
+            .where(ChannelTopic.channel_id.in_(channel_ids))
+            .group_by(ChannelTopic.channel_id)
+        ).all()
+    }
+
+    return [
+        serialize_channel(
+            session,
+            row,
+            voice_names=voice_names,
+            shared_voice_counts=shared_voice_counts,
+            prompt_counts=prompt_counts,
+            ready_channel_ids=ready_channel_ids,
+            topic_counts=topic_counts,
+        )
+        for row in rows
+    ]
 
 
 def create_channel(
@@ -393,7 +475,10 @@ def update_channel(
         channel.name = clean_name
 
     if "code" in updates and updates["code"] is not None:
-        clean_code = slugify_channel_code(str(updates["code"]))
+        raw_code = str(updates["code"]).strip()
+        if not re.search(r"[a-zA-Z0-9]", raw_code):
+            raise HTTPException(400, "频道代号需包含字母或数字")
+        clean_code = slugify_channel_code(raw_code)
         conflict = session.exec(
             select(Channel).where(Channel.code == clean_code, Channel.id != channel.id)
         ).first()
@@ -461,28 +546,37 @@ def save_channel_asset(
     safe_stem = safe_file_stem(Path(raw_name).stem, kind)
     safe_filename = f"{safe_stem}{suffix}"
 
-    begin_immediate(session)
-    channel = get_channel_or_404(session, channel_id)
-    target_dir = channel_dir(channel.id) / ASSET_SUBDIRS[kind]
+    # Perform large disk write outside SQLite BEGIN IMMEDIATE write lock.
+    existing_channel = get_channel_or_404(session, channel_id)
+    target_dir = channel_dir(existing_channel.id) / ASSET_SUBDIRS[kind]
     target_dir.mkdir(parents=True, exist_ok=True)
-
-    # Remove previous file if filename changed
-    previous = channel_asset_path(channel, kind)
     target_path = ensure_inside_workspace(target_dir / safe_filename, get_settings().workspace_dir)
+    had_same_target = target_path.is_file()
     write_bytes_atomic(target_path, data)
+    session.rollback()
+
+    begin_immediate(session)
+    try:
+        channel = get_channel_or_404(session, channel_id)
+        previous = channel_asset_path(channel, kind)
+        if kind == "style_bible":
+            channel.style_bible_filename = safe_filename
+        elif kind == "template_xlsx":
+            channel.template_xlsx_filename = safe_filename
+        elif kind == "topic_file":
+            channel.topic_file_filename = safe_filename
+        channel.updated_at = utc_now_iso()
+        session.add(channel)
+        session.commit()
+        session.refresh(channel)
+    except Exception:
+        session.rollback()
+        if not had_same_target:
+            target_path.unlink(missing_ok=True)
+        raise
+
     if previous is not None and previous != target_path and previous.is_file():
         previous.unlink(missing_ok=True)
-
-    if kind == "style_bible":
-        channel.style_bible_filename = safe_filename
-    elif kind == "template_xlsx":
-        channel.template_xlsx_filename = safe_filename
-    elif kind == "topic_file":
-        channel.topic_file_filename = safe_filename
-    channel.updated_at = utc_now_iso()
-    session.add(channel)
-    session.commit()
-    session.refresh(channel)
     return channel
 
 
@@ -492,8 +586,6 @@ def delete_channel_asset(session: Session, channel_id: str, kind: str) -> Channe
     begin_immediate(session)
     channel = get_channel_or_404(session, channel_id)
     existing = channel_asset_path(channel, kind)
-    if existing is not None and existing.is_file():
-        existing.unlink(missing_ok=True)
     if kind == "style_bible":
         channel.style_bible_filename = ""
     elif kind == "template_xlsx":
@@ -504,6 +596,8 @@ def delete_channel_asset(session: Session, channel_id: str, kind: str) -> Channe
     session.add(channel)
     session.commit()
     session.refresh(channel)
+    if existing is not None and existing.is_file():
+        existing.unlink(missing_ok=True)
     return channel
 
 
@@ -744,7 +838,10 @@ def update_channel_topic(
             raise HTTPException(400, f"不支持的选题状态：{status}")
         topic.status = status
     if "voice_task_id" in updates:
-        topic.voice_task_id = (str(updates["voice_task_id"]).strip() or None) if updates["voice_task_id"] else None
+        clean_vt_id = (str(updates["voice_task_id"]).strip() or None) if updates["voice_task_id"] else None
+        if clean_vt_id is not None and session.get(VoiceGenerationTask, clean_vt_id) is None:
+            raise HTTPException(400, "所选配音任务不存在")
+        topic.voice_task_id = clean_vt_id
     topic.updated_at = utc_now_iso()
     session.add(topic)
     session.commit()

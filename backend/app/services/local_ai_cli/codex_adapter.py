@@ -96,7 +96,11 @@ class CodexCliAdapter:
         binary = resolved or configured
         settings = get_settings()
         model = (request.model or settings.codex_cli_model or "").strip()
-        last_message_path = request.work_dir / f"codex_last_message_attempt{request.attempt}.txt"
+        last_message_path = (
+            request.work_dir / f"codex_last_message_attempt{request.attempt}.txt"
+            if request.record_last_message
+            else None
+        )
 
         if request.session_id:
             argv = [
@@ -105,8 +109,6 @@ class CodexCliAdapter:
                 "resume",
                 request.session_id,
                 "--json",
-                "--output-last-message",
-                str(last_message_path),
             ]
         else:
             argv = [
@@ -118,9 +120,10 @@ class CodexCliAdapter:
                 "workspace-write",
                 "--skip-git-repo-check",
                 "--json",
-                "--output-last-message",
-                str(last_message_path),
             ]
+
+        if last_message_path is not None:
+            argv.extend(["--output-last-message", str(last_message_path)])
 
         if model:
             argv.extend(["--model", model])

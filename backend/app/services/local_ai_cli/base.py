@@ -43,6 +43,7 @@ class CliRunRequest:
     session_id: str | None = None
     model: str | None = None
     attempt: int = 1
+    record_last_message: bool = True
 
 
 @dataclass(slots=True)

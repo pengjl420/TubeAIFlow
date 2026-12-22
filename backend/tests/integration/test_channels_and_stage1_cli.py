@@ -116,6 +116,18 @@ def _valid_stage1_payload() -> dict:
     }
 
 
+def _write_executable_python_script(target: Path, body: str) -> Path:
+    if sys.platform == "win32":
+        py_file = target.with_suffix(".py")
+        py_file.write_text(body, encoding="utf-8")
+        cmd_file = target.with_suffix(".cmd")
+        cmd_file.write_text(f'@echo off\r\n"{sys.executable}" "{py_file}" %*\r\n', encoding="utf-8")
+        return cmd_file
+    target.write_text(f"#!{sys.executable}\n{body}", encoding="utf-8")
+    target.chmod(target.stat().st_mode | stat.S_IXUSR)
+    return target
+
+
 def _write_fake_codex_script(target: Path, *, fail_first_attempt: bool = False) -> Path:
     valid_json = json.dumps(_valid_stage1_payload(), ensure_ascii=False)
     invalid_payload = _valid_stage1_payload()
@@ -123,8 +135,7 @@ def _write_fake_codex_script(target: Path, *, fail_first_attempt: bool = False) 
     invalid_payload["shots"][0]["duration_ms"] = 12000
     invalid_json = json.dumps(invalid_payload, ensure_ascii=False)
 
-    script = f"""#!{sys.executable}
-import json, pathlib, sys
+    body = f"""import json, pathlib, sys
 
 args = sys.argv[1:]
 if "--version" in args:
@@ -146,9 +157,7 @@ else:
     print("wrote valid stage1_master.json")
 sys.exit(0)
 """
-    target.write_text(script, encoding="utf-8")
-    target.chmod(target.stat().st_mode | stat.S_IXUSR)
-    return target
+    return _write_executable_python_script(target, body)
 
 
 class ChannelsAndStage1CliTests(unittest.TestCase):
@@ -449,21 +458,21 @@ class ChannelsAndStage1CliTests(unittest.TestCase):
         content = prompts[0]["content"]
         kit = json.JSONDecoder().raw_decode(content[content.index("{") :])[0]
         kit["chapters"].append({"cue_order": 2, "start_ms": 3200, "title": "Second"})
-        script = self.workspace / "mock_cli"
-        script.write_text(f"""#!{sys.executable}
-import sys, json
+        script = _write_executable_python_script(
+            self.workspace / "mock_cli",
+            f"""import sys, json
 from pathlib import Path
 if '--version' in sys.argv: sys.exit(0)
 prompt = sys.stdin.read()
 if Path('inputs/source.srt').exists():
-    assert Path('inputs/style_bible.txt').read_text() == 'warm light'
-    Path('work/publish_kit.json').write_text({json.dumps(kit)!r} if 'Repair work/' in prompt else '{{}}')
+    assert Path('inputs/style_bible.txt').read_text(encoding='utf-8') == 'warm light'
+    Path('work/publish_kit.json').write_text({json.dumps(kit)!r} if 'Repair work/' in prompt else '{{}}', encoding='utf-8')
 else:
     from PIL import Image
-    assert json.loads(Path('inputs/thumbnail_concept.json').read_text())['typography']['text'] == 'OWN YOUR TIME'
+    assert json.loads(Path('inputs/thumbnail_concept.json').read_text(encoding='utf-8'))['typography']['text'] == 'OWN YOUR TIME'
     Image.new('RGB',(1280,720)).save('work/thumbnail.png')
-""")
-        script.chmod(0o700)
+""",
+        )
         self._fake_settings.codex_cli_path = str(script)
         voice = self._create_completed_voice_task(self._create_voice_profile().id, channel_id=cid)
         queued = self.client.post(url, data={"voice_id": voice.id, "channel_id": cid}).json()[

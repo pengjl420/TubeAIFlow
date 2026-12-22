@@ -6,6 +6,7 @@ import hashlib
 import json
 import logging
 import re
+import shutil
 import threading
 from pathlib import Path
 from queue import Empty, Queue
@@ -26,6 +27,8 @@ from app.shared.time import utc_now_iso
 _lock = threading.RLock()
 _queue: Queue[Path] = Queue()
 _active: dict[Path, threading.Event] = {}
+_source_digest_cache: dict[tuple[str, int, int, bool], str] = {}
+_record_cache: dict[tuple[str, int, int], dict] = {}
 logger = logging.getLogger(__name__)
 BUSY = {"queued", "running", "cancelling"}
 
@@ -34,20 +37,39 @@ def digest(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def is_safe_path(path: Path, base: Path) -> bool:
+    try:
+        resolved_base = base.resolve()
+        resolved_path = path.resolve()
+        if not resolved_path.is_relative_to(resolved_base):
+            return False
+        cur = path
+        while True:
+            if cur.is_symlink():
+                return False
+            if cur == base or cur.parent == cur:
+                break
+            cur = cur.parent
+        return True
+    except OSError:
+        return False
+
+
 def root() -> Path:
     return get_settings().workspace_dir.expanduser().resolve() / "publishing"
 
 
 def directory(task_id: str) -> Path:
-    path = root() / task_id
-    if not re.fullmatch("[0-9a-f]{32}", task_id) or path.resolve() != path or not path.is_dir():
+    base = root()
+    path = base / task_id
+    if not re.fullmatch("[0-9a-f]{32}", task_id) or not is_safe_path(path, base) or not path.is_dir():
         raise HTTPException(404, "发布记录不存在")
     return path
 
 
 def load(path: Path) -> dict:
     file = path / "task.json"
-    if file.resolve() != file or not file.is_file():
+    if not is_safe_path(file, path) or not file.is_file():
         raise HTTPException(404, "发布记录不存在")
     task = json.loads(file.read_bytes())
     if (
@@ -66,10 +88,22 @@ def save(path: Path, task: dict) -> dict:
 
 
 def records():
-    for file in root().glob("*/task.json"):
+    base = root()
+    if not base.is_dir():
+        return
+    for file in base.glob("*/task.json"):
         try:
-            if file.resolve() == file and re.fullmatch("[0-9a-f]{32}", file.parent.name):
-                yield file.parent, load(file.parent)
+            if not re.fullmatch("[0-9a-f]{32}", file.parent.name) or not is_safe_path(file, base):
+                continue
+            st = file.stat()
+            cache_key = (str(file), st.st_mtime_ns, st.st_size)
+            cached = _record_cache.get(cache_key)
+            if cached is None:
+                cached = load(file.parent)
+                if len(_record_cache) > 512:
+                    _record_cache.clear()
+                _record_cache[cache_key] = cached
+            yield file.parent, dict(cached)
         except (OSError, ValueError, TypeError, KeyError, HTTPException):
             logger.warning("跳过不可读的发布任务 %s", file.parent.name)
 
@@ -104,10 +138,44 @@ def sources(session, channel, voice_id):
     return style, srt.read_bytes(), title
 
 
+def _cached_file_digest(path: Path, *, utf8_sig: bool) -> str:
+    st = path.stat()
+    key = (str(path), st.st_mtime_ns, st.st_size, utf8_sig)
+    cached = _source_digest_cache.get(key)
+    if cached is not None:
+        return cached
+    if utf8_sig:
+        try:
+            data = path.read_text(encoding="utf-8-sig").encode()
+        except UnicodeError:
+            raise HTTPException(422, "频道风格圣经需要 UTF-8 编码") from None
+        if not data.strip():
+            raise HTTPException(409, "频道风格圣经为空")
+    else:
+        data = path.read_bytes()
+    val = digest(data)
+    if len(_source_digest_cache) > 256:
+        _source_digest_cache.clear()
+    _source_digest_cache[key] = val
+    return val
+
+
 def check_source(session, task):
     channel = channels.get_channel_or_404(session, task["channel_id"])
-    bible, srt, _ = sources(session, channel, task["voice_id"])
-    if digest(bible) != task["bible_hash"] or (srt is not None and digest(srt) != task["srt_hash"]):
+    bible = channels.channel_asset_path(channel, "style_bible")
+    if not bible:
+        raise HTTPException(409, "请先上传频道风格圣经")
+    bible_digest = _cached_file_digest(bible, utf8_sig=True)
+    srt_digest = None
+    if task["voice_id"]:
+        voice, _ = storyboard._voice_task_title(session, task["voice_id"])
+        srt = storyboard._resolve_srt_for_voice(voice)
+        if voice.status != "completed" or not srt:
+            raise HTTPException(409, "需要已完成配音任务的口播字幕")
+        if voice.channel_id and channel.id != voice.channel_id:
+            raise HTTPException(409, "频道与配音任务不匹配")
+        srt_digest = _cached_file_digest(srt, utf8_sig=False)
+    if bible_digest != task["bible_hash"] or (srt_digest is not None and srt_digest != task["srt_hash"]):
         raise HTTPException(409, "风格圣经或口播字幕已变化，请重新生成发布套件")
 
 
@@ -158,13 +226,18 @@ def create(session, channel_id, voice_id, data, filename):
         "quiet": "The Quiet Citadel — Practical Stoicism" in prompt,
         "created_at": utc_now_iso(),
     }
-    path = root() / task["id"]
-    if path.resolve() != path:
+    base = root()
+    path = base / task["id"]
+    if not is_safe_path(path, base):
         raise HTTPException(409, "发布目录不能为符号链接")
     path.mkdir(parents=True)
-    write_bytes_atomic(path / "source.srt", srt)
-    write_bytes_atomic(path / "style_bible.txt", bible)
-    return enqueue(path, task, channel, prompt, "publish_kit")
+    try:
+        write_bytes_atomic(path / "source.srt", srt)
+        write_bytes_atomic(path / "style_bible.txt", bible)
+        return enqueue(path, task, channel, prompt, "publish_kit")
+    except Exception:
+        shutil.rmtree(path, ignore_errors=True)
+        raise
 
 
 def commit(path, task, data):
@@ -292,10 +365,14 @@ def execute(path, task, cancel):
                 "CLI 执行超时" if result.timed_out else f"CLI 执行失败，退出码 {result.exit_code}"
             )
         try:
-            finish(path, task)
+            with _lock:
+                if cancel.is_set():
+                    return
+                finish(path, task)
+                save(path, task)
             return
         except ValueError as exc:
-            if image or attempt or run.resolve() != run or (run / "work").resolve() != run / "work":
+            if image or attempt or not is_safe_path(run, path) or not is_safe_path(run / "work", path):
                 raise
             prompt += f"\nRepair work/publish_kit.json. Validation failed: {exc}"
 

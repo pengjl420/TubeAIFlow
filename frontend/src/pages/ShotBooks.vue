@@ -597,7 +597,9 @@ watch(bookId, (id, previous, onCleanup) => {
     releaseCalendar.value = new Date()
     if (!loading.value && !document.hidden) {
       await refreshLibraryStatus(true)
-      await refreshStoryboardTasks()
+      if (!stage1Open.value && (pendingStoryboardTaskCount.value > 0 || storyboardTasks.value.length === 0)) {
+        await refreshStoryboardTasks()
+      }
       if (cleanupCount.value) void checkCleanup()
     }
     if (!stopped) timer = window.setTimeout(() => void pollList(), 3000)

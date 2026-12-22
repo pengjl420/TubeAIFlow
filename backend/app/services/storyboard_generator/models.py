@@ -318,10 +318,13 @@ class Stage1Master:
     shots: list[ShotSkeleton]
     cues: list[CueSpec]
     raw_audit: dict[str, Any] = field(default_factory=dict)
+    _assets_by_id_cache: dict[str, AssetSpec] | None = field(default=None, init=False, repr=False, compare=False)
 
     @property
     def assets_by_id(self) -> dict[str, AssetSpec]:
-        return {item.asset_id: item for item in self.assets}
+        if self._assets_by_id_cache is None:
+            self._assets_by_id_cache = {item.asset_id: item for item in self.assets}
+        return self._assets_by_id_cache
 
     @property
     def shots_by_id(self) -> dict[str, ShotSkeleton]:
@@ -476,7 +479,8 @@ def load_stage1_master(path: str | Path) -> Stage1Master:
     for idx, item in enumerate(cues_raw, start=1):
         if not isinstance(item, dict):
             raise ValueError(f"cues 第 {idx} 项必须是对象")
-        cue_id = format_cue_id(item.get("cue_id", idx))
+        raw_cue_id = item.get("cue_id")
+        cue_id = format_cue_id(idx if raw_cue_id is None else raw_cue_id)
         cue_order = _require_int(item.get("cue_order", idx), f"cues[{idx}].cue_order")
         source_label = str(item.get("source_label") if item.get("source_label") is not None else cue_order)
         start_ms = _require_int(item.get("start_ms"), f"cues[{idx}].start_ms")
@@ -520,9 +524,11 @@ def load_stage1_master(path: str | Path) -> Stage1Master:
     for idx, item in enumerate(sequences_raw, start=1):
         if not isinstance(item, dict):
             raise ValueError(f"mini_sequences 第 {idx} 项必须是对象")
+        raw_seq_index = item.get("sequence") if item.get("sequence") is not None else item.get("index")
+        seq_index = _require_int(raw_seq_index, f"mini_sequences[{idx}].index") if raw_seq_index is not None else idx
         mini_sequences.append(
             MiniSequenceSpec(
-                index=idx,
+                index=seq_index,
                 chapter=_require_int(item.get("chapter") or 1, f"mini_sequences[{idx}].chapter"),
                 title=str(item.get("title") or f"Sequence {idx}").strip(),
                 first=_require_int(item.get("first") or 1, f"mini_sequences[{idx}].first"),
@@ -544,7 +550,8 @@ def load_stage1_master(path: str | Path) -> Stage1Master:
     for idx, item in enumerate(shots_raw, start=1):
         if not isinstance(item, dict):
             raise ValueError(f"shots 第 {idx} 项必须是对象")
-        shot_id = format_shot_id(item.get("shot_id", idx))
+        raw_shot_id = item.get("shot_id")
+        shot_id = format_shot_id(idx if raw_shot_id is None else raw_shot_id)
         shot_order = _require_int(item.get("shot_order", idx), f"shots[{idx}].shot_order")
         start_ms = _require_int(item.get("start_ms"), f"shots[{idx}].start_ms")
         end_ms = _require_int(item.get("end_ms"), f"shots[{idx}].end_ms")
@@ -664,7 +671,7 @@ def validate_stage1_structure(master: Stage1Master) -> None:
     for cue in master.cues:
         if cue.cue_id in cues_by_id:
             raise ValueError(f"原始字幕 cue_id 重复：{cue.cue_id}")
-        if cue.end_ms <= cue.start_ms:
+        if cue.start_ms < 0 or cue.end_ms <= cue.start_ms:
             raise ValueError(f"{cue.cue_id} 的起止时间无效（start_ms={cue.start_ms}, end_ms={cue.end_ms}）")
         if cue.end_ms - cue.start_ms > MAX_STAGE1_DURATION_MS:
             raise ValueError(f"{cue.cue_id} 的时长超过 {MAX_STAGE1_DURATION_MS:,} ms")
@@ -674,7 +681,7 @@ def validate_stage1_structure(master: Stage1Master) -> None:
     for shot in master.shots:
         if shot.shot_id in shots_by_id:
             raise ValueError(f"镜头 shot_id 重复：{shot.shot_id}")
-        if shot.end_ms <= shot.start_ms:
+        if shot.start_ms < 0 or shot.end_ms <= shot.start_ms:
             raise ValueError(f"{shot.shot_id} 的起止时间无效（start_ms={shot.start_ms}, end_ms={shot.end_ms}）")
         if shot.end_ms - shot.start_ms > MAX_STAGE1_DURATION_MS:
             raise ValueError(f"{shot.shot_id} 的时长超过 {MAX_STAGE1_DURATION_MS:,} ms")

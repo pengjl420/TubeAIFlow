@@ -50,6 +50,20 @@ class DeepSeekAPIError(RuntimeError):
     """Raised when the DeepSeek API call fails after retries."""
 
 
+class DeepSeekCancelledError(DeepSeekAPIError):
+    """Raised when a DeepSeek request is cancelled while in flight or backing off."""
+
+
+def _wait_or_cancel(cancel_event: Any, seconds: float) -> None:
+    if cancel_event is None:
+        time.sleep(seconds)
+        return
+    if cancel_event.is_set():
+        raise DeepSeekCancelledError("用户已取消生成任务")
+    if cancel_event.wait(seconds):
+        raise DeepSeekCancelledError("用户已取消生成任务")
+
+
 class DeepSeekClient:
     """Thin client for the official DeepSeek OpenAI-compatible Chat Completions API."""
 
@@ -76,6 +90,23 @@ class DeepSeekClient:
         self._timeout = float(timeout_seconds)
         self._max_tokens = int(max_tokens)
         self._retry_count = max(0, int(retry_count))
+        self._http_timeout = httpx.Timeout(
+            connect=min(30.0, self._timeout),
+            read=self._timeout,
+            write=min(30.0, self._timeout),
+            pool=min(30.0, self._timeout),
+        )
+        self._client: httpx.Client | None = None
+
+    def _get_client(self) -> httpx.Client:
+        if self._client is None or self._client.is_closed:
+            self._client = httpx.Client(timeout=self._http_timeout)
+        return self._client
+
+    def close(self) -> None:
+        if self._client is not None and not self._client.is_closed:
+            self._client.close()
+        self._client = None
 
     def chat_json(
         self,
@@ -86,6 +117,7 @@ class DeepSeekClient:
         temperature: float = 0.7,
         max_tokens: int | None = None,
         stream: bool = True,
+        cancel_event: Any = None,
     ) -> DeepSeekResponse:
         headers = {
             "Authorization": f"Bearer {self._api_key}",
@@ -105,76 +137,71 @@ class DeepSeekClient:
             payload["stream"] = True
             payload["stream_options"] = {"include_usage": True}
 
-        timeout = httpx.Timeout(
-            connect=min(30.0, self._timeout),
-            read=self._timeout,
-            write=min(30.0, self._timeout),
-            pool=min(30.0, self._timeout),
-        )
-
         last_error: Exception | None = None
         current_max_tokens = max_tokens or self._max_tokens
+        client = self._get_client()
         for attempt in range(self._retry_count + 1):
+            if cancel_event is not None and cancel_event.is_set():
+                raise DeepSeekCancelledError("用户已取消生成任务")
             payload["max_tokens"] = current_max_tokens
             started = time.perf_counter()
+            retry_backoff: float | None = None
             try:
-                with httpx.Client(timeout=timeout) as client:
-                    if stream:
-                        with client.stream("POST", self._endpoint, headers=headers, json=payload) as response:
-                            if response.status_code in {429, 500, 502, 503, 504} and attempt < self._retry_count:
-                                backoff = min(2.0 ** (attempt + 1), 15.0)
-                                logger.warning(
-                                    "DeepSeek HTTP %s on model=%s (attempt %d/%d), retrying in %.1fs",
-                                    response.status_code,
-                                    model,
-                                    attempt + 1,
-                                    self._retry_count + 1,
-                                    backoff,
-                                )
-                                time.sleep(backoff)
-                                continue
-
-                            if response.status_code >= 400:
-                                response.read()
-                                detail = _safe_error_excerpt(response.text)
-                                raise DeepSeekAPIError(
-                                    f"DeepSeek 接口返回 HTTP {response.status_code}（model={model}）：{detail}"
-                                )
-
-                            content_type = (response.headers.get("content-type") or "").lower()
-                            if "text/event-stream" in content_type:
-                                content, reasoning, finish_reason, resolved_model, usage_raw = _read_sse_response(
-                                    response, model=model
-                                )
-                            else:
-                                response.read()
-                                content, reasoning, finish_reason, resolved_model, usage_raw = _read_json_response(
-                                    response.json(), model=model
-                                )
-                    else:
-                        response = client.post(self._endpoint, headers=headers, json=payload)
+                if stream:
+                    with client.stream("POST", self._endpoint, headers=headers, json=payload) as response:
                         if response.status_code in {429, 500, 502, 503, 504} and attempt < self._retry_count:
-                            backoff = min(2.0 ** (attempt + 1), 15.0)
+                            retry_backoff = min(2.0 ** (attempt + 1), 15.0)
                             logger.warning(
                                 "DeepSeek HTTP %s on model=%s (attempt %d/%d), retrying in %.1fs",
                                 response.status_code,
                                 model,
                                 attempt + 1,
                                 self._retry_count + 1,
-                                backoff,
+                                retry_backoff,
                             )
-                            time.sleep(backoff)
-                            continue
-
-                        if response.status_code >= 400:
+                        elif response.status_code >= 400:
+                            response.read()
                             detail = _safe_error_excerpt(response.text)
                             raise DeepSeekAPIError(
                                 f"DeepSeek 接口返回 HTTP {response.status_code}（model={model}）：{detail}"
                             )
-
+                        else:
+                            content_type = (response.headers.get("content-type") or "").lower()
+                            if "text/event-stream" in content_type:
+                                content, reasoning, finish_reason, resolved_model, usage_raw = _read_sse_response(
+                                    response, model=model, cancel_event=cancel_event
+                                )
+                            else:
+                                response.read()
+                                content, reasoning, finish_reason, resolved_model, usage_raw = _read_json_response(
+                                    response.json(), model=model
+                                )
+                else:
+                    response = client.post(self._endpoint, headers=headers, json=payload)
+                    if response.status_code in {429, 500, 502, 503, 504} and attempt < self._retry_count:
+                        retry_backoff = min(2.0 ** (attempt + 1), 15.0)
+                        logger.warning(
+                            "DeepSeek HTTP %s on model=%s (attempt %d/%d), retrying in %.1fs",
+                            response.status_code,
+                            model,
+                            attempt + 1,
+                            self._retry_count + 1,
+                            retry_backoff,
+                        )
+                    elif response.status_code >= 400:
+                        detail = _safe_error_excerpt(response.text)
+                        raise DeepSeekAPIError(
+                            f"DeepSeek 接口返回 HTTP {response.status_code}（model={model}）：{detail}"
+                        )
+                    else:
                         content, reasoning, finish_reason, resolved_model, usage_raw = _read_json_response(
                             response.json(), model=model
                         )
+
+                if retry_backoff is not None:
+                    _wait_or_cancel(cancel_event, retry_backoff)
+                    continue
+
                 elapsed_ms = int((time.perf_counter() - started) * 1000)
 
                 try:
@@ -193,11 +220,14 @@ class DeepSeekClient:
                         )
                         continue
                     excerpt = _safe_error_excerpt(content) if content else "<empty>"
-                    raise ValueError(
+                    detail_msg = (
                         f"{parse_exc}（finish_reason={finish_reason or 'unknown'}, "
                         f"max_tokens={current_max_tokens}, reasoning_chars={len(reasoning)}, "
                         f"content_chars={len(content)}, excerpt={excerpt}）"
-                    ) from parse_exc
+                    )
+                    if finish_reason == "length" and next_max_tokens <= current_max_tokens:
+                        raise DeepSeekAPIError(f"DeepSeek 输出达最大 token 上限仍被截断（model={model}）：{detail_msg}") from parse_exc
+                    raise ValueError(detail_msg) from parse_exc
 
                 usage = TokenUsage(
                     prompt_tokens=int(usage_raw.get("prompt_tokens") or 0),
@@ -212,6 +242,8 @@ class DeepSeekClient:
                     usage=usage,
                     elapsed_ms=elapsed_ms,
                 )
+            except DeepSeekCancelledError:
+                raise
             except (httpx.TimeoutException, httpx.TransportError, ValueError, DeepSeekAPIError) as exc:
                 last_error = exc
                 if attempt < self._retry_count and not isinstance(exc, DeepSeekAPIError):
@@ -222,7 +254,7 @@ class DeepSeekClient:
                         type(exc).__name__,
                         backoff,
                     )
-                    time.sleep(backoff)
+                    _wait_or_cancel(cancel_event, backoff)
                     continue
                 if isinstance(exc, DeepSeekAPIError):
                     raise
@@ -245,7 +277,9 @@ def _read_json_response(body: dict[str, Any], *, model: str) -> tuple[str, str, 
     return content, reasoning, finish_reason, resolved_model, usage_raw
 
 
-def _read_sse_response(response: httpx.Response, *, model: str) -> tuple[str, str, str, str, dict[str, Any]]:
+def _read_sse_response(
+    response: httpx.Response, *, model: str, cancel_event: Any = None
+) -> tuple[str, str, str, str, dict[str, Any]]:
     content_parts: list[str] = []
     reasoning_parts: list[str] = []
     finish_reason = ""
@@ -254,6 +288,8 @@ def _read_sse_response(response: httpx.Response, *, model: str) -> tuple[str, st
     saw_choice = False
 
     for raw_line in response.iter_lines():
+        if cancel_event is not None and cancel_event.is_set():
+            raise DeepSeekCancelledError("用户已取消生成任务")
         line = raw_line.strip()
         if not line or line.startswith(":"):
             continue

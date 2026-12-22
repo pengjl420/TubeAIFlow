@@ -108,20 +108,50 @@ def check_cli_status(provider: str | None = None, *, use_cache: bool = False) ->
     return result
 
 
+_MAX_CAPTURED_STREAM_CHARS = 2 * 1024 * 1024
+_BLOCKED_ENV_PREFIXES = ("TUBE_",)
+_BLOCKED_ENV_KEYS = frozenset({"DEEPSEEK_API_KEY"})
+
+
+def _build_subprocess_env(overrides: dict[str, str]) -> dict[str, str]:
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if not key.upper().startswith(_BLOCKED_ENV_PREFIXES)
+        and key.upper() not in _BLOCKED_ENV_KEYS
+    }
+    env.update(overrides)
+    return env
+
+
 def _terminate_process_tree(proc: subprocess.Popen[str]) -> None:
     if proc.poll() is not None:
         return
-    try:
-        if os.name == "nt":
-            proc.terminate()
-        else:
-            os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
-    except Exception:
+    if os.name == "nt":
+        try:
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                capture_output=True,
+                timeout=2.0,
+                check=False,
+            )
+        except Exception:
+            pass
+        if proc.poll() is not None:
+            return
         try:
             proc.terminate()
         except Exception:
             pass
-    deadline = time.monotonic() + 3.0
+    else:
+        try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+        except Exception:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+    deadline = time.monotonic() + 1.5
     while time.monotonic() < deadline and proc.poll() is None:
         time.sleep(0.1)
     if proc.poll() is None:
@@ -148,8 +178,7 @@ def _execute_cli_once(
     spec = adapter.build_command(request)
     started = time.monotonic()
 
-    env = os.environ.copy()
-    env.update(spec.env_overrides)
+    env = _build_subprocess_env(spec.env_overrides)
 
     popen_kwargs: dict[str, Any] = {
         "cwd": str(spec.cwd),
@@ -176,52 +205,90 @@ def _execute_cli_once(
     stdout_chunks: list[str] = []
     stderr_chunks: list[str] = []
     log_file_lock = threading.Lock()
+    log_fh = None
+    if log_path is not None:
+        try:
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            log_fh = log_path.open("a", encoding="utf-8")
+        except OSError:
+            log_fh = None
 
     def _drain(stream, bucket: list[str], label: str) -> None:
         if stream is None:
             return
-        for line in stream:
-            if log_path is None:
-                continue  # Drain without recording potentially sensitive CLI output.
-            bucket.append(line)
-            with log_file_lock:
-                with log_path.open("a", encoding="utf-8") as fh:
-                    fh.write(f"[{label}] {line}")
-                    fh.flush()
-            if log_callback is not None:
-                summarized = summarize_cli_stream_line(line)
-                if summarized:
-                    log_callback(summarized)
+        captured_chars = 0
+        try:
+            for line in stream:
+                if log_path is None:
+                    continue  # Drain without recording potentially sensitive CLI output.
+                if captured_chars < _MAX_CAPTURED_STREAM_CHARS:
+                    bucket.append(line)
+                    captured_chars += len(line)
+                if log_fh is not None:
+                    try:
+                        with log_file_lock:
+                            log_fh.write(f"[{label}] {line}")
+                            log_fh.flush()
+                    except Exception:
+                        pass
+                if log_callback is not None:
+                    try:
+                        summarized = summarize_cli_stream_line(line)
+                        if summarized:
+                            log_callback(summarized)
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+
+    def _write_stdin() -> None:
+        if proc.stdin is None:
+            return
+        try:
+            if spec.stdin_text:
+                proc.stdin.write(spec.stdin_text)
+        except (BrokenPipeError, OSError):
+            pass
+        finally:
+            try:
+                proc.stdin.close()
+            except (BrokenPipeError, OSError):
+                pass
 
     t_out = threading.Thread(target=_drain, args=(proc.stdout, stdout_chunks, "OUT"), daemon=True)
     t_err = threading.Thread(target=_drain, args=(proc.stderr, stderr_chunks, "ERR"), daemon=True)
+    t_in = threading.Thread(target=_write_stdin, daemon=True)
     t_out.start()
     t_err.start()
-
-    try:
-        if proc.stdin is not None:
-            proc.stdin.write(spec.stdin_text)
-            proc.stdin.close()
-    except BrokenPipeError:
-        pass
+    t_in.start()
 
     timed_out = False
     cancelled = False
     deadline = started + max(30, int(request.timeout_seconds))
 
-    while proc.poll() is None:
-        if cancel_event is not None and cancel_event.is_set():
-            cancelled = True
-            _terminate_process_tree(proc)
-            break
-        if time.monotonic() >= deadline:
-            timed_out = True
-            _terminate_process_tree(proc)
-            break
-        time.sleep(0.2)
+    try:
+        while proc.poll() is None:
+            if cancel_event is not None and cancel_event.is_set():
+                cancelled = True
+                _terminate_process_tree(proc)
+                break
+            if time.monotonic() >= deadline:
+                timed_out = True
+                _terminate_process_tree(proc)
+                break
+            time.sleep(0.2)
 
-    t_out.join(timeout=3.0)
-    t_err.join(timeout=3.0)
+        join_deadline = time.monotonic() + 2.0
+        for worker_thread in (t_out, t_err, t_in):
+            remaining = max(0.05, join_deadline - time.monotonic())
+            worker_thread.join(timeout=remaining)
+    finally:
+        if log_fh is not None:
+            try:
+                with log_file_lock:
+                    log_fh.close()
+            except OSError:
+                pass
 
     stdout = "".join(stdout_chunks)
     stderr = "".join(stderr_chunks)
@@ -246,8 +313,11 @@ def _execute_cli_once(
 
 def run_artifact_cli(provider: str, directory: Path, prompt: str, cancel: threading.Event) -> CliRunResult:
     request = CliRunRequest(
-        provider=provider, work_dir=directory, prompt_text=prompt,
+        provider=provider,
+        work_dir=directory,
+        prompt_text=prompt,
         timeout_seconds=get_settings().codex_cli_timeout_seconds or 900,
+        record_last_message=False,
     )
     return _execute_cli_once(get_adapter(provider), request, log_path=None, cancel_event=cancel)
 

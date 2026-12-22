@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import {
   AlertCircle,
   AlertTriangle,
@@ -88,17 +88,28 @@ const copied = ref(false)
 const nowTick = ref(Date.now())
 let clockTimer: number | null = null
 
-onMounted(() => {
-  clockTimer = window.setInterval(() => {
-    nowTick.value = Date.now()
-  }, 1000)
-})
-
-onBeforeUnmount(() => {
+function stopClockTimer() {
   if (clockTimer !== null) {
     window.clearInterval(clockTimer)
     clockTimer = null
   }
+}
+
+watch(isStage1Running, (running) => {
+  if (running) {
+    nowTick.value = Date.now()
+    if (clockTimer === null) {
+      clockTimer = window.setInterval(() => {
+        nowTick.value = Date.now()
+      }, 1000)
+    }
+  } else {
+    stopClockTimer()
+  }
+}, { immediate: true })
+
+onBeforeUnmount(() => {
+  stopClockTimer()
 })
 
 // Reset tab preference when switching to another task

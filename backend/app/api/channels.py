@@ -210,14 +210,19 @@ def download_channel_asset(
     if path is None or not path.is_file():
         raise HTTPException(404, "该频道尚未上传此资产文件")
     if preview and path.suffix.lower() in {".txt", ".md", ".json", ".csv"}:
-        text = path.read_text(encoding="utf-8", errors="replace")
+        size_bytes = path.stat().st_size
+        max_preview_bytes = 800_000
+        with path.open("rb") as fh:
+            raw_chunk = fh.read(max_preview_bytes + 1)
+        truncated_by_bytes = len(raw_chunk) > max_preview_bytes
+        text = raw_chunk[:max_preview_bytes].decode("utf-8", errors="replace")
         return {
             "success": True,
             "data": {
                 "filename": path.name,
-                "size_bytes": path.stat().st_size,
+                "size_bytes": size_bytes,
                 "content": text[:200_000],
-                "truncated": len(text) > 200_000,
+                "truncated": truncated_by_bytes or len(text) > 200_000,
             },
         }
     return FileResponse(

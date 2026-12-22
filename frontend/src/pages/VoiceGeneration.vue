@@ -446,7 +446,7 @@ watch(voiceProfileId, (vpId) => {
   const bound = channels.value.filter(ch => ch.voice_profile_id === vpId)
   if (bound.length === 1) {
     channelId.value = bound[0].id
-  } else if (channelId.value && !channels.value.some(ch => ch.id === channelId.value)) {
+  } else if (channelId.value && !bound.some(ch => ch.id === channelId.value)) {
     channelId.value = ''
   }
 })

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import shlex
 import shutil
 import subprocess
@@ -42,6 +43,8 @@ class AntigravityCliAdapter:
                 [resolved, "--version"],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=8,
                 check=False,
             )
@@ -84,12 +87,24 @@ class AntigravityCliAdapter:
             raise RuntimeError(
                 "Antigravity CLI 尚未配置非交互调用参数模板，请先在系统设置中配置或切换为 Codex CLI。"
             )
-        rendered = template.format(
-            work_dir=str(request.work_dir),
-            prompt_file=str(request.work_dir / "prompt_compiled.md"),
-            session_id=request.session_id or "",
-        )
-        argv = [binary, *shlex.split(rendered)]
+        try:
+            rendered = template.format(
+                work_dir=str(request.work_dir),
+                prompt_file=str(request.work_dir / "prompt_compiled.md"),
+                session_id=request.session_id or "",
+            )
+        except (KeyError, ValueError) as exc:
+            raise RuntimeError(
+                f"Antigravity CLI 参数模板格式错误（仅支持 {{work_dir}} / {{prompt_file}} / {{session_id}}）：{exc}"
+            ) from exc
+        if os.name == "nt":
+            parts = [
+                part[1:-1] if len(part) >= 2 and part[0] == part[-1] and part[0] in ("'", '"') else part
+                for part in shlex.split(rendered, posix=False)
+            ]
+        else:
+            parts = shlex.split(rendered)
+        argv = [binary, *parts]
         return CliCommandSpec(
             argv=argv,
             cwd=request.work_dir,

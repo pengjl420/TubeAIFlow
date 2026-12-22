@@ -94,7 +94,7 @@ def validate_stage1_file(stage1_path: Path, srt_path: Path | None = None) -> dic
         }
 
     try:
-        raw = json.loads(stage1_path.read_text(encoding="utf-8"))
+        raw = json.loads(stage1_path.read_text(encoding="utf-8-sig"))
     except Exception as exc:
         return {
             "passed": False,
@@ -151,6 +151,8 @@ def validate_stage1_file(stage1_path: Path, srt_path: Path | None = None) -> dic
             errors.append(f"INVALID_CUE[{idx}]: 必须是对象")
             continue
         cid = _norm_cue_id(cue.get("cue_id") or cue.get("cue_order") or (idx + 1))
+        if cid in declared_cue_ids:
+            errors.append(f"DUPLICATE_CUE_ID: {cid}")
         declared_cue_ids.add(cid)
 
     seen_shot_ids: dict[str, dict[str, Any]] = {}
@@ -234,7 +236,7 @@ def validate_stage1_file(stage1_path: Path, srt_path: Path | None = None) -> dic
             if isinstance(ref_assets, list):
                 for aid in ref_assets:
                     aid_str = str(aid).strip()
-                    if aid_str and asset_ids and aid_str not in asset_ids:
+                    if aid_str and aid_str not in asset_ids:
                         errors.append(f"UNKNOWN_ASSET_REF[{sid}]: 引用了未定义的资产 {aid_str}")
 
         shot_cues = shot.get("cue_ids") or shot.get("cues") or []
@@ -250,6 +252,11 @@ def validate_stage1_file(stage1_path: Path, srt_path: Path | None = None) -> dic
         if missing:
             errors.append(
                 f"UNCOVERED_CUES: 有 {len(missing)} 条字幕未被任何镜头覆盖（示例：{', '.join(missing[:5])}）"
+            )
+        extra = sorted(covered_set - declared_cue_ids)
+        if extra:
+            errors.append(
+                f"UNKNOWN_CUE_MAPPING: 镜头引用了未声明的字幕 cue_id（示例：{', '.join(extra[:5])}）"
             )
         if len(covered_cue_ids) != len(covered_set):
             errors.append("DUPLICATE_CUE_MAPPING: 存在被多个镜头重复映射的字幕 cue_id")

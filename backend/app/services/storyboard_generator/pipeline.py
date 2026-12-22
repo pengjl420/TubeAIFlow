@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import logging
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -15,7 +16,11 @@ from app.config import (
     get_settings,
 )
 from app.infrastructure.atomic_files import write_text_atomic
-from app.services.storyboard_generator.deepseek_client import DeepSeekClient, TokenUsage
+from app.services.storyboard_generator.deepseek_client import (
+    DeepSeekCancelledError,
+    DeepSeekClient,
+    TokenUsage,
+)
 from app.services.storyboard_generator.excel_assembler import assemble_storyboard_workbook
 from app.services.storyboard_generator.models import (
     AuthoredShot,
@@ -193,6 +198,7 @@ def run_stage2_and_stage3(
     base_max_tokens = int(opts.max_tokens if opts.max_tokens is not None else settings.deepseek_max_tokens)
     pro_max_tokens = max(base_max_tokens, 32768)
     flash_max_tokens = base_max_tokens
+    owns_client = client is None
     api_client = client or DeepSeekClient(
         api_key=opts.api_key or settings.deepseek_api_key,
         base_url=opts.base_url or settings.deepseek_base_url,
@@ -200,6 +206,31 @@ def run_stage2_and_stage3(
         max_tokens=base_max_tokens,
         retry_count=opts.retry_count if opts.retry_count is not None else settings.deepseek_retry_count,
     )
+    batch_stop = threading.Event()
+
+    class _StopSignal:
+        def is_set(self) -> bool:
+            return batch_stop.is_set() or (cancel_event is not None and cancel_event.is_set())
+
+        def wait(self, timeout: float) -> bool:
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline:
+                if self.is_set():
+                    return True
+                step = min(0.2, max(0.0, deadline - time.monotonic()))
+                if batch_stop.wait(step):
+                    return True
+            return self.is_set()
+
+    stop_signal = _StopSignal()
+
+    def _call_chat_json(**kwargs: Any):
+        try:
+            if isinstance(api_client, DeepSeekClient):
+                return api_client.chat_json(cancel_event=stop_signal, **kwargs)
+            return api_client.chat_json(**kwargs)
+        except DeepSeekCancelledError as exc:
+            raise GenerationCancelledError("用户已取消生成任务") from exc
 
     authored_by_id: dict[str, AuthoredShot] = {}
     authored_lock = threading.Lock()
@@ -233,7 +264,7 @@ def run_stage2_and_stage3(
         pending_batches.append(batch)
 
     def _run_one_batch(batch: BatchPlan) -> tuple[BatchPlan, dict[str, AuthoredShot], BatchExecutionSummary, TokenUsage, TokenUsage]:
-        _check_cancelled(cancel_event)
+        _check_cancelled(stop_signal)
         _check_off_peak(opts.enforce_off_peak)
         model_name = pro_model if batch.tier == "pro" else flash_model
         with authored_lock:
@@ -248,7 +279,7 @@ def run_stage2_and_stage3(
             )
 
         batch_max_tokens = pro_max_tokens if batch.tier == "pro" else flash_max_tokens
-        resp = api_client.chat_json(
+        resp = _call_chat_json(
             model=model_name,
             system_prompt=system_prompt,
             user_prompt=user_prompt,
@@ -273,7 +304,7 @@ def run_stage2_and_stage3(
                     failed_items.append((skeleton, batch_authored.get(skeleton.shot_id), error_texts))
             if not failed_items:
                 break
-            _check_cancelled(cancel_event)
+            _check_cancelled(stop_signal)
             _check_off_peak(opts.enforce_off_peak)
 
             repair_model = pro_model if opts.routing_mode != "all_flash" else flash_model
@@ -283,7 +314,7 @@ def run_stage2_and_stage3(
                     f"修复 {len(failed_items)} 个未通过 QA 的镜头 -> {repair_model}"
                 )
             repair_prompt = build_repair_user_prompt(master, failed_items)
-            repair_resp = api_client.chat_json(
+            repair_resp = _call_chat_json(
                 model=repair_model,
                 system_prompt=system_prompt,
                 user_prompt=repair_prompt,
@@ -338,48 +369,55 @@ def run_stage2_and_stage3(
         return batch, batch_authored, summary, batch_pro_usage, batch_flash_usage
 
     # Run first pending batch sequentially to warm DeepSeek prompt cache, then run remaining concurrently
-    if pending_batches:
-        first_batch, rest_batches = pending_batches[0], pending_batches[1:]
-        b, authored_map, summary, p_use, f_use = _run_one_batch(first_batch)
-        with authored_lock:
-            authored_by_id.update(authored_map)
-        summaries_by_index[b.batch_index] = summary
-        pro_usage.add(p_use)
-        flash_usage.add(f_use)
+    try:
+        if pending_batches:
+            first_batch, rest_batches = pending_batches[0], pending_batches[1:]
+            b, authored_map, summary, p_use, f_use = _run_one_batch(first_batch)
+            with authored_lock:
+                authored_by_id.update(authored_map)
+            summaries_by_index[b.batch_index] = summary
+            pro_usage.add(p_use)
+            flash_usage.add(f_use)
 
-        if rest_batches:
-            _check_cancelled(cancel_event)
-            max_workers = max(1, min(opts.concurrency, len(rest_batches)))
-            if max_workers == 1:
-                for batch in rest_batches:
-                    _check_cancelled(cancel_event)
-                    b, authored_map, summary, p_use, f_use = _run_one_batch(batch)
-                    with authored_lock:
-                        authored_by_id.update(authored_map)
-                    summaries_by_index[b.batch_index] = summary
-                    pro_usage.add(p_use)
-                    flash_usage.add(f_use)
-            else:
-                executor = ThreadPoolExecutor(max_workers=max_workers)
-                futures = {executor.submit(_run_one_batch, batch): batch for batch in rest_batches}
-                try:
-                    for future in as_completed(futures):
-                        if cancel_event is not None and cancel_event.is_set():
-                            for pending in futures:
-                                pending.cancel()
-                            raise GenerationCancelledError("用户已取消生成任务")
-                        b, authored_map, summary, p_use, f_use = future.result()
+            if rest_batches:
+                _check_cancelled(cancel_event)
+                max_workers = max(1, min(opts.concurrency, len(rest_batches)))
+                if max_workers == 1:
+                    for batch in rest_batches:
+                        _check_cancelled(cancel_event)
+                        b, authored_map, summary, p_use, f_use = _run_one_batch(batch)
                         with authored_lock:
                             authored_by_id.update(authored_map)
                         summaries_by_index[b.batch_index] = summary
                         pro_usage.add(p_use)
                         flash_usage.add(f_use)
-                except Exception:
-                    for pending in futures:
-                        pending.cancel()
-                    raise
-                finally:
-                    executor.shutdown(wait=True, cancel_futures=True)
+                else:
+                    executor = ThreadPoolExecutor(max_workers=max_workers)
+                    futures = {executor.submit(_run_one_batch, batch): batch for batch in rest_batches}
+                    try:
+                        for future in as_completed(futures):
+                            if cancel_event is not None and cancel_event.is_set():
+                                batch_stop.set()
+                                for pending in futures:
+                                    pending.cancel()
+                                raise GenerationCancelledError("用户已取消生成任务")
+                            b, authored_map, summary, p_use, f_use = future.result()
+                            with authored_lock:
+                                authored_by_id.update(authored_map)
+                            summaries_by_index[b.batch_index] = summary
+                            pro_usage.add(p_use)
+                            flash_usage.add(f_use)
+                    except Exception:
+                        batch_stop.set()
+                        for pending in futures:
+                            pending.cancel()
+                        raise
+                    finally:
+                        batch_stop.set()
+                        executor.shutdown(wait=True, cancel_futures=True)
+    finally:
+        if owns_client and isinstance(api_client, DeepSeekClient):
+            api_client.close()
 
     _check_cancelled(cancel_event)
 

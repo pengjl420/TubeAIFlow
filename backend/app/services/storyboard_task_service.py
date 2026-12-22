@@ -74,16 +74,17 @@ _RUNTIME_LOCK = threading.Lock()
 _ACTIVE_CANCEL_EVENTS: dict[str, threading.Event] = {}
 
 
-def tasks_root_dir(workspace: Path | None = None) -> Path:
+def tasks_root_dir(workspace: Path | None = None, *, create: bool = False) -> Path:
     base = (workspace or get_settings().workspace_dir).expanduser().resolve()
     root = base / "storyboard_tasks"
-    root.mkdir(parents=True, exist_ok=True)
+    if create:
+        root.mkdir(parents=True, exist_ok=True)
     return root
 
 
 def task_dir(task: StoryboardGenerationTask) -> Path:
     base = Path(task.workspace) if task.workspace else get_settings().workspace_dir
-    return tasks_root_dir(base) / task.id
+    return tasks_root_dir(base, create=False) / task.id
 
 
 def task_work_dir(task: StoryboardGenerationTask) -> Path:
@@ -355,6 +356,8 @@ def create_task_from_file(
     resolved = Path(stage1_file).expanduser().resolve()
     if not resolved.is_file():
         raise HTTPException(404, f"未找到 Stage1 文件：{resolved.name}")
+    if resolved.stat().st_size > MAX_STAGE1_JSON_BYTES:
+        raise HTTPException(422, f"stage1_master.json 文件过大（上限 {MAX_STAGE1_JSON_BYTES // (1024 * 1024)} MB）")
     data = resolved.read_bytes()
     return create_task_from_json_bytes(
         session,
@@ -541,6 +544,8 @@ def create_stage1_cli_task(
         raise HTTPException(409, "所选配音任务尚未生成可用的 SRT 字幕文件")
 
     try:
+        if srt_source.stat().st_size > MAX_STAGE1_JSON_BYTES:
+            raise HTTPException(422, f"SRT 字幕文件过大（上限 {MAX_STAGE1_JSON_BYTES // (1024 * 1024)} MB）")
         srt_bytes = srt_source.read_bytes()
     except OSError as exc:
         raise HTTPException(500, "无法读取配音任务的 SRT 字幕文件。") from exc
@@ -682,11 +687,10 @@ def continue_to_deepseek(
     settings = get_settings()
     if not settings.deepseek_api_key:
         raise HTTPException(400, "未配置 DeepSeek API Key，请先前往「系统设置 → 常规设置」配置。")
-    begin_immediate(session)
-    task = get_task_or_404(session, task_id)
-    if task.status != "stage1_ready":
+    preview_task = get_task_or_404(session, task_id)
+    if preview_task.status != "stage1_ready":
         raise HTTPException(409, "仅已完成 Stage 1 待确认的任务可继续进入 DeepSeek 生成")
-    stage1_file = Path(task.stage1_path) if task.stage1_path else None
+    stage1_file = Path(preview_task.stage1_path) if preview_task.stage1_path else None
     if stage1_file is None or not stage1_file.is_file():
         raise HTTPException(404, "stage1_master.json 文件不存在，无法继续 DeepSeek 生成")
 
@@ -694,6 +698,17 @@ def continue_to_deepseek(
         master = load_stage1_master(stage1_file)
     except ValueError as exc:
         raise HTTPException(422, f"stage1_master.json 校验失败：{exc}") from exc
+
+    effective_batch_size = int(batch_size) if batch_size is not None else preview_task.batch_size
+    effective_routing = routing_mode if routing_mode is not None else preview_task.routing_mode
+    batches = plan_batches(master, batch_size=effective_batch_size, routing_mode=effective_routing)  # type: ignore[arg-type]
+
+    session.rollback()
+    begin_immediate(session)
+    task = get_task_or_404(session, task_id)
+    if task.status != "stage1_ready":
+        session.rollback()
+        raise HTTPException(409, "仅已完成 Stage 1 待确认的任务可继续进入 DeepSeek 生成")
 
     if auto_import is not None:
         task.auto_import = bool(auto_import)
@@ -709,7 +724,8 @@ def continue_to_deepseek(
         options["execution_mode"] = normalize_execution_mode(execution_mode)
     task.options_json = json.dumps(options, ensure_ascii=False)
 
-    batches = plan_batches(master, batch_size=task.batch_size, routing_mode=task.routing_mode)  # type: ignore[arg-type]
+    if task.batch_size != effective_batch_size or task.routing_mode != effective_routing:
+        batches = plan_batches(master, batch_size=task.batch_size, routing_mode=task.routing_mode)  # type: ignore[arg-type]
     task.shots_count = len(master.shots)
     task.cues_count = len(master.cues)
     task.assets_count = len(master.assets)
@@ -750,6 +766,9 @@ def serialize_task(
     task: StoryboardGenerationTask,
     *,
     include_execution_view: bool = False,
+    voice_titles: dict[str, str] | None = None,
+    existing_books: set[str] | None = None,
+    channel_names: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     work_dir = task_work_dir(task)
     xlsx_path = task_xlsx_path(task)
@@ -777,25 +796,35 @@ def serialize_task(
 
     voice_title: str | None = None
     if task.voice_task_id:
-        row = session.exec(
-            select(
-                func.coalesce(
-                    VoiceGenerationTask.display_name,
-                    func.nullif(VideoPlan.title, ""),
-                    VoiceGenerationTask.output_filename,
+        if voice_titles is not None:
+            voice_title = voice_titles.get(task.voice_task_id)
+        else:
+            row = session.exec(
+                select(
+                    func.coalesce(
+                        VoiceGenerationTask.display_name,
+                        func.nullif(VideoPlan.title, ""),
+                        VoiceGenerationTask.output_filename,
+                    )
                 )
-            )
-            .select_from(VoiceGenerationTask)
-            .outerjoin(VideoPlan, VideoPlan.id == VoiceGenerationTask.plan_id)
-            .where(VoiceGenerationTask.id == task.voice_task_id)
-        ).first()
-        voice_title = str(row) if row else None
+                .select_from(VoiceGenerationTask)
+                .outerjoin(VideoPlan, VideoPlan.id == VoiceGenerationTask.plan_id)
+                .where(VoiceGenerationTask.id == task.voice_task_id)
+            ).first()
+            voice_title = str(row) if row else None
 
-    book_exists = bool(task.book_id and session.get(ShotBook, task.book_id) is not None)
+    if existing_books is not None:
+        book_exists = bool(task.book_id and task.book_id in existing_books)
+    else:
+        book_exists = bool(task.book_id and session.get(ShotBook, task.book_id) is not None)
+
     channel_name: str | None = None
     if task.channel_id:
-        channel_row = session.get(Channel, task.channel_id)
-        channel_name = channel_row.name if channel_row else None
+        if channel_names is not None:
+            channel_name = channel_names.get(task.channel_id)
+        else:
+            channel_row = session.get(Channel, task.channel_id)
+            channel_name = channel_row.name if channel_row else None
     try:
         stage1_summary = json.loads(task.stage1_summary_json) if task.stage1_summary_json else None
     except json.JSONDecodeError:
@@ -875,7 +904,54 @@ def list_tasks(session: Session, limit: int = 50) -> list[dict[str, Any]]:
         .order_by(StoryboardGenerationTask.created_at.desc(), StoryboardGenerationTask.id.desc())
         .limit(limit)
     ).all()
-    return [serialize_task(session, row) for row in rows]
+    if not rows:
+        return []
+    voice_ids = {row.voice_task_id for row in rows if row.voice_task_id}
+    book_ids = {row.book_id for row in rows if row.book_id}
+    channel_ids = {row.channel_id for row in rows if row.channel_id}
+
+    voice_titles: dict[str, str] = {}
+    if voice_ids:
+        for vid, vtitle in session.exec(
+            select(
+                VoiceGenerationTask.id,
+                func.coalesce(
+                    VoiceGenerationTask.display_name,
+                    func.nullif(VideoPlan.title, ""),
+                    VoiceGenerationTask.output_filename,
+                ),
+            )
+            .select_from(VoiceGenerationTask)
+            .outerjoin(VideoPlan, VideoPlan.id == VoiceGenerationTask.plan_id)
+            .where(VoiceGenerationTask.id.in_(voice_ids))
+        ).all():
+            if vtitle:
+                voice_titles[str(vid)] = str(vtitle)
+
+    existing_books: set[str] = set()
+    if book_ids:
+        existing_books = {
+            str(bid)
+            for bid in session.exec(select(ShotBook.id).where(ShotBook.id.in_(book_ids))).all()
+        }
+
+    channel_names: dict[str, str] = {}
+    if channel_ids:
+        for cid, cname in session.exec(
+            select(Channel.id, Channel.name).where(Channel.id.in_(channel_ids))
+        ).all():
+            channel_names[str(cid)] = str(cname)
+
+    return [
+        serialize_task(
+            session,
+            row,
+            voice_titles=voice_titles,
+            existing_books=existing_books,
+            channel_names=channel_names,
+        )
+        for row in rows
+    ]
 
 
 def get_task_or_404(session: Session, task_id: str) -> StoryboardGenerationTask:
@@ -947,8 +1023,6 @@ def retry_task(
         if not task.channel_id or srt_file is None or not srt_file.is_file():
             raise HTTPException(404, "缺少频道或字幕文件，无法重试 Stage 1")
         run_dir = task_stage1_run_dir(task)
-        if run_dir.is_dir():
-            shutil.rmtree(run_dir, ignore_errors=True)
         now = utc_now_iso()
         task.status = "stage1_queued"
         task.cancelling = False
@@ -963,6 +1037,8 @@ def retry_task(
         session.add(task)
         session.commit()
         session.refresh(task)
+        if run_dir.is_dir():
+            shutil.rmtree(run_dir, ignore_errors=True)
         wake_stage1_worker()
         return task
 
@@ -972,12 +1048,11 @@ def retry_task(
     if stage1_missing:
         raise HTTPException(404, "原始 stage1_master.json 文件已丢失，请重新上传创建任务")
 
+    cleanup_work_dir: Path | None = None
+    cleanup_xlsx_path: Path | None = None
     if not resume:
-        work_dir = task_work_dir(task)
-        if work_dir.is_dir():
-            shutil.rmtree(work_dir, ignore_errors=True)
-        xlsx_path = task_xlsx_path(task)
-        xlsx_path.unlink(missing_ok=True)
+        cleanup_work_dir = task_work_dir(task)
+        cleanup_xlsx_path = task_xlsx_path(task)
         task.completed_batches = 0
         task.result_json = None
         task.error_count = 0
@@ -1021,6 +1096,10 @@ def retry_task(
     session.add(task)
     session.commit()
     session.refresh(task)
+    if cleanup_work_dir is not None and cleanup_work_dir.is_dir():
+        shutil.rmtree(cleanup_work_dir, ignore_errors=True)
+    if cleanup_xlsx_path is not None:
+        cleanup_xlsx_path.unlink(missing_ok=True)
     wake_worker()
     return task
 
@@ -1079,8 +1158,11 @@ def import_task_book(
     )
     begin_immediate(session)
     fresh = get_task_or_404(session, task_id)
+    if fresh.status in STORYBOARD_TASK_ACTIVE_STATUSES:
+        session.rollback()
+        raise HTTPException(409, "任务状态已变为排队或运行中，无法完成导入绑定。")
     fresh.book_id = book.id
-    if effective_voice_id is not None:
+    if voice_task_id is not None:
         fresh.voice_task_id = effective_voice_id
     if effective_title:
         fresh.project_title = book.project_title
@@ -1226,14 +1308,19 @@ def _claim_next_task() -> str | None:
     with Session(engine) as session:
         # Read-only pre-check to avoid acquiring a SQLite BEGIN IMMEDIATE write lock every 2s when idle.
         preview = session.exec(
-            select(StoryboardGenerationTask)
+            select(StoryboardGenerationTask.id, StoryboardGenerationTask.options_json)
             .where(StoryboardGenerationTask.status == "queued")
             .order_by(StoryboardGenerationTask.created_at.asc(), StoryboardGenerationTask.id.asc())
         ).all()
-        has_runnable = any(
-            _task_execution_mode(candidate) == "immediate" or off_peak_now
-            for candidate in preview
-        )
+
+        def _is_immediate(options_json: str | None) -> bool:
+            try:
+                parsed = json.loads(options_json or "{}")
+            except json.JSONDecodeError:
+                parsed = {}
+            return normalize_execution_mode(parsed.get("execution_mode") if isinstance(parsed, dict) else None) == "immediate"
+
+        has_runnable = any(_is_immediate(opts_json) or off_peak_now for _, opts_json in preview)
         if not has_runnable:
             return None
         session.rollback()
@@ -1320,6 +1407,11 @@ def _execute_task(task_id: str, stop: threading.Event) -> None:
         cancel_event.set()
     with _RUNTIME_LOCK:
         _ACTIVE_CANCEL_EVENTS[task_id] = cancel_event
+    # Re-check DB cancelling flag after registering cancel_event to close claim->register race window.
+    with Session(engine) as check_session:
+        current_row = check_session.get(StoryboardGenerationTask, task_id)
+        if current_row is None or current_row.cancelling or current_row.status == "cancelled":
+            cancel_event.set()
 
     log_lock = threading.Lock()
     logs_buffer = list(initial_logs)
@@ -1335,14 +1427,20 @@ def _execute_task(task_id: str, stop: threading.Event) -> None:
             last_flush = now_mono
             snapshot_logs = list(logs_buffer)
             snapshot_done = completed_batches
-        with Session(engine) as progress_session:
-            row = progress_session.get(StoryboardGenerationTask, task_id)
-            if row and row.status == "running":
-                row.completed_batches = snapshot_done
-                row.logs_json = json.dumps(snapshot_logs, ensure_ascii=False)
-                row.updated_at = utc_now_iso()
-                progress_session.add(row)
-                progress_session.commit()
+        try:
+            with Session(engine) as progress_session:
+                begin_immediate(progress_session)
+                row = progress_session.get(StoryboardGenerationTask, task_id)
+                if row and row.status == "running":
+                    row.completed_batches = snapshot_done
+                    row.logs_json = json.dumps(snapshot_logs, ensure_ascii=False)
+                    row.updated_at = utc_now_iso()
+                    progress_session.add(row)
+                    progress_session.commit()
+                else:
+                    progress_session.rollback()
+        except Exception as exc:
+            logger.warning("Failed to flush storyboard progress for %s: %s", task_id, exc)
 
     def _on_progress(line: str) -> None:
         nonlocal completed_batches
@@ -1369,11 +1467,14 @@ def _execute_task(task_id: str, stop: threading.Event) -> None:
         with log_lock:
             final_logs = list(logs_buffer)
 
-        verdict = (
-            "已生成可导入的 .xlsx"
-            if result.output_xlsx
-            else f"已完成前 {result.completed_batches} 批试跑并保存断点"
-        )
+        is_smoke_test = bool(options.max_batches and result.authored_shots < result.total_shots)
+        missing_shots = max(0, result.total_shots - result.authored_shots)
+        if result.output_xlsx:
+            verdict = "已生成可导入的 .xlsx"
+        elif is_smoke_test:
+            verdict = f"已完成前 {result.completed_batches} 批试跑并保存断点"
+        else:
+            verdict = f"批次已执行完毕，但仍有 {missing_shots} 个镜头缺失，未能组装 .xlsx"
         final_logs = _append_log(
             final_logs,
             f"[FINISH] {verdict}（errors={result.error_count}, warnings={result.warning_count}）",
@@ -1402,6 +1503,7 @@ def _execute_task(task_id: str, stop: threading.Event) -> None:
                 final_logs = _append_log(final_logs, f"[WARN] {import_error}")
 
         with Session(engine) as finish_session:
+            begin_immediate(finish_session)
             row = finish_session.get(StoryboardGenerationTask, task_id)
             if row is not None:
                 now = utc_now_iso()
@@ -1426,10 +1528,16 @@ def _execute_task(task_id: str, stop: threading.Event) -> None:
                     )
                 else:
                     row.status = "needs_review"
-                    row.error_message = None
+                    row.error_message = (
+                        None
+                        if is_smoke_test
+                        else f"仍有 {missing_shots} 个镜头缺失，未生成 .xlsx，请查看 QA 问题并断点续传。"
+                    )
                 row.logs_json = json.dumps(final_logs, ensure_ascii=False)
                 finish_session.add(row)
                 finish_session.commit()
+            else:
+                finish_session.rollback()
 
     except OffPeakPausedError as exc:
         logger.info("Storyboard task %s paused for DeepSeek peak window: %s", task_id, exc)
@@ -1437,6 +1545,7 @@ def _execute_task(task_id: str, stop: threading.Event) -> None:
             final_logs = _append_log(list(logs_buffer), f"[WAIT] {exc}")
             snapshot_done = completed_batches
         with Session(engine) as finish_session:
+            begin_immediate(finish_session)
             row = finish_session.get(StoryboardGenerationTask, task_id)
             if row is not None:
                 now = utc_now_iso()
@@ -1450,12 +1559,15 @@ def _execute_task(task_id: str, stop: threading.Event) -> None:
                 row.logs_json = json.dumps(final_logs, ensure_ascii=False)
                 finish_session.add(row)
                 finish_session.commit()
+            else:
+                finish_session.rollback()
 
     except GenerationCancelledError:
         logger.info("Storyboard task %s cancelled", task_id)
         with log_lock:
             final_logs = _append_log(list(logs_buffer), "[CANCELLED] 任务已取消，已完成批次断点已保留。")
         with Session(engine) as finish_session:
+            begin_immediate(finish_session)
             row = finish_session.get(StoryboardGenerationTask, task_id)
             if row is not None:
                 now = utc_now_iso()
@@ -1467,12 +1579,15 @@ def _execute_task(task_id: str, stop: threading.Event) -> None:
                 row.logs_json = json.dumps(final_logs, ensure_ascii=False)
                 finish_session.add(row)
                 finish_session.commit()
+            else:
+                finish_session.rollback()
 
     except (ValueError, DeepSeekAPIError, OSError) as exc:
         logger.warning("Storyboard task %s failed: %s", task_id, exc)
         with log_lock:
             final_logs = _append_log(list(logs_buffer), f"[ERROR] {exc}")
         with Session(engine) as finish_session:
+            begin_immediate(finish_session)
             row = finish_session.get(StoryboardGenerationTask, task_id)
             if row is not None:
                 now = utc_now_iso()
@@ -1484,6 +1599,8 @@ def _execute_task(task_id: str, stop: threading.Event) -> None:
                 row.logs_json = json.dumps(final_logs, ensure_ascii=False)
                 finish_session.add(row)
                 finish_session.commit()
+            else:
+                finish_session.rollback()
 
     except Exception as exc:
         logger.exception("Unexpected error during storyboard task %s", task_id)
@@ -1491,6 +1608,7 @@ def _execute_task(task_id: str, stop: threading.Event) -> None:
         with log_lock:
             final_logs = _append_log(list(logs_buffer), f"[ERROR] {message}")
         with Session(engine) as finish_session:
+            begin_immediate(finish_session)
             row = finish_session.get(StoryboardGenerationTask, task_id)
             if row is not None:
                 now = utc_now_iso()
@@ -1502,6 +1620,8 @@ def _execute_task(task_id: str, stop: threading.Event) -> None:
                 row.logs_json = json.dumps(final_logs, ensure_ascii=False)
                 finish_session.add(row)
                 finish_session.commit()
+            else:
+                finish_session.rollback()
     finally:
         with _RUNTIME_LOCK:
             _ACTIVE_CANCEL_EVENTS.pop(task_id, None)
@@ -1509,12 +1629,16 @@ def _execute_task(task_id: str, stop: threading.Event) -> None:
 
 def _worker_loop(stop: threading.Event) -> None:
     while not stop.is_set():
-        task_id = _claim_next_task()
-        if task_id is None:
-            _WORKER_WAKE.wait(timeout=2.0)
-            _WORKER_WAKE.clear()
-            continue
-        _execute_task(task_id, stop)
+        _WORKER_WAKE.clear()
+        try:
+            task_id = _claim_next_task()
+            if task_id is None:
+                _WORKER_WAKE.wait(timeout=2.0)
+                continue
+            _execute_task(task_id, stop)
+        except Exception:
+            logger.exception("Storyboard worker loop encountered unexpected error; backing off")
+            stop.wait(timeout=2.0)
     with _RUNTIME_LOCK:
         for event in _ACTIVE_CANCEL_EVENTS.values():
             event.set()
@@ -1623,6 +1747,10 @@ def _execute_stage1_task(task_id: str, stop: threading.Event) -> None:
         cancel_event.set()
     with _RUNTIME_LOCK:
         _ACTIVE_CANCEL_EVENTS[task_id] = cancel_event
+    with Session(engine) as check_session:
+        current_row = check_session.get(StoryboardGenerationTask, task_id)
+        if current_row is None or current_row.cancelling or current_row.status == "cancelled":
+            cancel_event.set()
 
     log_lock = threading.Lock()
     logs_buffer = list(initial_logs)
@@ -1636,13 +1764,19 @@ def _execute_stage1_task(task_id: str, stop: threading.Event) -> None:
                 return
             last_flush = now_mono
             snapshot = list(logs_buffer)
-        with Session(engine) as progress_session:
-            row = progress_session.get(StoryboardGenerationTask, task_id)
-            if row and row.status in STORYBOARD_TASK_STAGE1_STATUSES:
-                row.logs_json = json.dumps(snapshot, ensure_ascii=False)
-                row.updated_at = utc_now_iso()
-                progress_session.add(row)
-                progress_session.commit()
+        try:
+            with Session(engine) as progress_session:
+                begin_immediate(progress_session)
+                row = progress_session.get(StoryboardGenerationTask, task_id)
+                if row and row.status in STORYBOARD_TASK_STAGE1_STATUSES:
+                    row.logs_json = json.dumps(snapshot, ensure_ascii=False)
+                    row.updated_at = utc_now_iso()
+                    progress_session.add(row)
+                    progress_session.commit()
+                else:
+                    progress_session.rollback()
+        except Exception as exc:
+            logger.warning("Failed to flush Stage 1 logs for %s: %s", task_id, exc)
 
     def _on_log(line: str) -> None:
         if stop.is_set():
@@ -1652,26 +1786,38 @@ def _execute_stage1_task(task_id: str, stop: threading.Event) -> None:
         _flush_logs(force=False)
 
     def _on_attempt(attempt: int, session_id: str | None) -> None:
-        with Session(engine) as att_session:
-            row = att_session.get(StoryboardGenerationTask, task_id)
-            if row:
-                row.stage1_attempts = attempt
-                if session_id:
-                    row.stage1_session_id = session_id
-                row.updated_at = utc_now_iso()
-                att_session.add(row)
-                att_session.commit()
+        try:
+            with Session(engine) as att_session:
+                begin_immediate(att_session)
+                row = att_session.get(StoryboardGenerationTask, task_id)
+                if row:
+                    row.stage1_attempts = attempt
+                    if session_id:
+                        row.stage1_session_id = session_id
+                    row.updated_at = utc_now_iso()
+                    att_session.add(row)
+                    att_session.commit()
+                else:
+                    att_session.rollback()
+        except Exception as exc:
+            logger.warning("Failed to update Stage 1 attempt for %s: %s", task_id, exc)
 
     def _on_status(next_status: str) -> None:
         if next_status not in ("stage1_running", "stage1_validating"):
             return
-        with Session(engine) as status_session:
-            row = status_session.get(StoryboardGenerationTask, task_id)
-            if row and row.status in STORYBOARD_TASK_STAGE1_STATUSES and row.status != next_status:
-                row.status = next_status
-                row.updated_at = utc_now_iso()
-                status_session.add(row)
-                status_session.commit()
+        try:
+            with Session(engine) as status_session:
+                begin_immediate(status_session)
+                row = status_session.get(StoryboardGenerationTask, task_id)
+                if row and row.status in STORYBOARD_TASK_STAGE1_STATUSES and row.status != next_status:
+                    row.status = next_status
+                    row.updated_at = utc_now_iso()
+                    status_session.add(row)
+                    status_session.commit()
+                else:
+                    status_session.rollback()
+        except Exception as exc:
+            logger.warning("Failed to update Stage 1 status for %s: %s", task_id, exc)
 
     try:
         outcome = run_stage1_cli_session(
@@ -1730,6 +1876,7 @@ def _execute_stage1_task(task_id: str, stop: threading.Event) -> None:
             )
 
         with Session(engine) as finish_session:
+            begin_immediate(finish_session)
             row = finish_session.get(StoryboardGenerationTask, task_id)
             if row is not None:
                 now = utc_now_iso()
@@ -1751,6 +1898,8 @@ def _execute_stage1_task(task_id: str, stop: threading.Event) -> None:
                 row.logs_json = json.dumps(final_logs, ensure_ascii=False)
                 finish_session.add(row)
                 finish_session.commit()
+            else:
+                finish_session.rollback()
 
         if should_enqueue_deepseek:
             wake_worker()
@@ -1759,6 +1908,7 @@ def _execute_stage1_task(task_id: str, stop: threading.Event) -> None:
         with log_lock:
             final_logs = _append_log(list(logs_buffer), "[CANCELLED] Stage 1 本地 CLI 任务已取消。")
         with Session(engine) as finish_session:
+            begin_immediate(finish_session)
             row = finish_session.get(StoryboardGenerationTask, task_id)
             if row is not None:
                 now = utc_now_iso()
@@ -1770,12 +1920,15 @@ def _execute_stage1_task(task_id: str, stop: threading.Event) -> None:
                 row.logs_json = json.dumps(final_logs, ensure_ascii=False)
                 finish_session.add(row)
                 finish_session.commit()
+            else:
+                finish_session.rollback()
 
     except (Stage1ExecutionError, ValueError, OSError) as exc:
         logger.warning("Stage 1 CLI task %s failed: %s", task_id, exc)
         with log_lock:
             final_logs = _append_log(list(logs_buffer), f"[STAGE1_ERROR] {exc}")
         with Session(engine) as finish_session:
+            begin_immediate(finish_session)
             row = finish_session.get(StoryboardGenerationTask, task_id)
             if row is not None:
                 now = utc_now_iso()
@@ -1787,6 +1940,8 @@ def _execute_stage1_task(task_id: str, stop: threading.Event) -> None:
                 row.logs_json = json.dumps(final_logs, ensure_ascii=False)
                 finish_session.add(row)
                 finish_session.commit()
+            else:
+                finish_session.rollback()
 
     except Exception as exc:
         logger.exception("Unexpected error during Stage 1 CLI task %s", task_id)
@@ -1794,6 +1949,7 @@ def _execute_stage1_task(task_id: str, stop: threading.Event) -> None:
         with log_lock:
             final_logs = _append_log(list(logs_buffer), f"[STAGE1_ERROR] {message}")
         with Session(engine) as finish_session:
+            begin_immediate(finish_session)
             row = finish_session.get(StoryboardGenerationTask, task_id)
             if row is not None:
                 now = utc_now_iso()
@@ -1805,6 +1961,8 @@ def _execute_stage1_task(task_id: str, stop: threading.Event) -> None:
                 row.logs_json = json.dumps(final_logs, ensure_ascii=False)
                 finish_session.add(row)
                 finish_session.commit()
+            else:
+                finish_session.rollback()
     finally:
         with _RUNTIME_LOCK:
             _ACTIVE_CANCEL_EVENTS.pop(task_id, None)
@@ -1812,12 +1970,16 @@ def _execute_stage1_task(task_id: str, stop: threading.Event) -> None:
 
 def _stage1_worker_loop(stop: threading.Event) -> None:
     while not stop.is_set():
-        task_id = _claim_next_stage1_task()
-        if task_id is None:
-            _STAGE1_WORKER_WAKE.wait(timeout=2.0)
-            _STAGE1_WORKER_WAKE.clear()
-            continue
-        _execute_stage1_task(task_id, stop)
+        _STAGE1_WORKER_WAKE.clear()
+        try:
+            task_id = _claim_next_stage1_task()
+            if task_id is None:
+                _STAGE1_WORKER_WAKE.wait(timeout=2.0)
+                continue
+            _execute_stage1_task(task_id, stop)
+        except Exception:
+            logger.exception("Stage 1 worker loop encountered unexpected error; backing off")
+            stop.wait(timeout=2.0)
     with _RUNTIME_LOCK:
         for event in _ACTIVE_CANCEL_EVENTS.values():
             event.set()

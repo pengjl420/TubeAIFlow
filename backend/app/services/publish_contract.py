@@ -138,10 +138,28 @@ def validate_kit(data: bytes, starts: list[int], quiet: bool) -> dict:
     return kit.model_dump()
 
 
+def _is_safe_child(path: Path, base: Path) -> bool:
+    try:
+        resolved_base = base.resolve()
+        resolved_path = path.resolve()
+        if not resolved_path.is_relative_to(resolved_base):
+            return False
+        cur = path
+        while True:
+            if cur.is_symlink():
+                return False
+            if cur == base or cur.parent == cur:
+                break
+            cur = cur.parent
+        return True
+    except OSError:
+        return False
+
+
 def artifact(directory: Path, name: str) -> bytes:
     path = directory / "work" / name
     if (
-        path.resolve() != path
+        not _is_safe_child(path, directory)
         or not path.is_file()
         or path.stat().st_nlink != 1
         or not 0 < path.stat().st_size <= (20 if name.endswith(".png") else 2) * 1024**2

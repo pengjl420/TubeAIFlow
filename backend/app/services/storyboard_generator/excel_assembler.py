@@ -62,7 +62,7 @@ def assemble_storyboard_workbook(
             ws_cues.cell(row=idx, column=3, value=cue.source_label)
             ws_cues.cell(row=idx, column=4, value=cue.start_ms)
             ws_cues.cell(row=idx, column=5, value=cue.end_ms)
-            ws_cues.cell(row=idx, column=6, value=cue.text_original)
+            _write_text_cell(ws_cues, idx, 6, cue.text_original)
 
         # 3. 分镜
         ws_shots = workbook["分镜"]
@@ -85,12 +85,12 @@ def assemble_storyboard_workbook(
             ws_shots.cell(row=idx, column=4, value=skeleton.end_ms)
             ws_shots.cell(row=idx, column=5, value=skeleton.duration_ms)
             ws_shots.cell(row=idx, column=6, value=skeleton.visual_source)
-            ws_shots.cell(row=idx, column=7, value=visual_desc)
-            ws_shots.cell(row=idx, column=8, value=image_prompt)
-            ws_shots.cell(row=idx, column=9, value=negative_prompt)
-            ws_shots.cell(row=idx, column=10, value=motion_prompt)
+            _write_text_cell(ws_shots, idx, 7, visual_desc)
+            _write_text_cell(ws_shots, idx, 8, image_prompt)
+            _write_text_cell(ws_shots, idx, 9, negative_prompt)
+            _write_text_cell(ws_shots, idx, 10, motion_prompt)
             ws_shots.cell(row=idx, column=11, value=skeleton.reuse_shot_id)
-            ws_shots.cell(row=idx, column=12, value=review_note)
+            _write_text_cell(ws_shots, idx, 12, review_note)
 
         # 4. 镜头字幕
         ws_shot_cues = workbook["镜头字幕"]
@@ -155,7 +155,7 @@ def assemble_storyboard_workbook(
             ws_issues.cell(row=idx, column=1, value=issue.severity.lower())
             ws_issues.cell(row=idx, column=2, value=issue.object_id)
             ws_issues.cell(row=idx, column=3, value=issue.code)
-            ws_issues.cell(row=idx, column=4, value=issue.detail)
+            _write_text_cell(ws_issues, idx, 4, issue.detail)
 
         # 8. 字段字典：原样保留，不做任何修改
 
@@ -168,8 +168,20 @@ def assemble_storyboard_workbook(
 
     # Reopen from disk and validate with TubeAiFolw's real importer
     raw_bytes = output_path.read_bytes()
-    parse_shot_book(raw_bytes, output_path.name)
+    try:
+        parse_shot_book(raw_bytes, output_path.name)
+    except ValueError as exc:
+        if any(item.severity == "error" for item in issues):
+            issues.append(QAIssue("error", "WORKBOOK", "WORKBOOK_IMPORT_CHECK", str(exc)))
+        else:
+            raise
     return output_path
+
+
+def _write_text_cell(worksheet, row: int, column: int, value: str) -> None:
+    cell = worksheet.cell(row=row, column=column, value=value)
+    if isinstance(value, str) and value.startswith("="):
+        cell.data_type = "s"
 
 
 def _clear_data_rows(worksheet) -> None:

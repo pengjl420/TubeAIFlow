@@ -210,30 +210,46 @@ onMounted(() => {
   void init()
 })
 
+let disposed = false
+let pollInFlight = false
+let historyPollInFlight = false
+let previewDebounceTimer: number | null = null
+let previewRequestSeq = 0
+
 onBeforeUnmount(() => {
+  disposed = true
   stopPolling()
   stopHistoryPolling()
+  if (previewDebounceTimer !== null) {
+    window.clearTimeout(previewDebounceTimer)
+    previewDebounceTimer = null
+  }
 })
 
 function stopPolling() {
   if (pollTimer !== null) {
-    window.clearInterval(pollTimer)
+    window.clearTimeout(pollTimer)
     pollTimer = null
   }
 }
 
 function stopHistoryPolling() {
   if (historyPollTimer !== null) {
-    window.clearInterval(historyPollTimer)
+    window.clearTimeout(historyPollTimer)
     historyPollTimer = null
   }
 }
 
 function syncHistoryPolling() {
+  if (disposed) {
+    stopHistoryPolling()
+    return
+  }
   if (!activeTask.value && createMode.value === 'history' && hasActiveHistoryTasks.value) {
     if (historyPollTimer === null) {
-      historyPollTimer = window.setInterval(() => {
-        void loadHistoryTasks(true)
+      historyPollTimer = window.setTimeout(() => {
+        historyPollTimer = null
+        if (!disposed) void loadHistoryTasks(true)
       }, 3000)
     }
   } else {
@@ -249,18 +265,25 @@ function upsertHistoryTask(task: StoryboardTask) {
 }
 
 async function loadHistoryTasks(silent = false) {
+  if (disposed) return
+  if (silent && historyPollInFlight) return
+  historyPollInFlight = true
   if (!silent) loadingHistory.value = true
   historyError.value = ''
   try {
-    historyTasks.value = await listStoryboardTasks(100)
+    const rows = await listStoryboardTasks(100)
+    if (disposed) return
+    historyTasks.value = rows
     historyLoaded.value = true
   } catch (err) {
+    if (disposed) return
     if (!silent) {
       historyError.value = err instanceof Error ? err.message : '加载 AI 分镜生成记录失败'
     }
   } finally {
+    historyPollInFlight = false
     if (!silent) loadingHistory.value = false
-    syncHistoryPolling()
+    if (!disposed) syncHistoryPolling()
   }
 }
 
@@ -311,9 +334,11 @@ async function cleanHistoryTasks() {
 
 function startPolling(id: string) {
   stopPolling()
+  if (disposed) return
   pollErrorCount = 0
-  pollTimer = window.setInterval(() => {
-    void pollTask(id)
+  pollTimer = window.setTimeout(() => {
+    pollTimer = null
+    if (!disposed) void pollTask(id)
   }, 1500)
 }
 
@@ -367,6 +392,7 @@ async function loadTask(id: string) {
   error.value = ''
   try {
     const task = await getStoryboardTask(id)
+    if (disposed) return
     activeTask.value = task
     upsertHistoryTask(task)
     emit('taskUpdated', task)
@@ -376,18 +402,22 @@ async function loadTask(id: string) {
       stopPolling()
     }
   } catch (err) {
+    if (disposed) return
     error.value = err instanceof Error ? err.message : '读取 AI 分镜任务失败'
   }
 }
 
 async function pollTask(id: string) {
+  if (disposed || pollInFlight) return
   if (!activeTask.value || activeTask.value.id !== id) {
     stopPolling()
     return
   }
+  pollInFlight = true
   try {
     const previousStatus = activeTask.value.status
     const task = await getStoryboardTask(id)
+    if (disposed || !activeTask.value || activeTask.value.id !== id) return
     pollErrorCount = 0
     if (error.value && task.status !== 'failed') error.value = ''
     activeTask.value = task
@@ -419,20 +449,40 @@ async function pollTask(id: string) {
       } else if (task.status === 'failed' && task.error) {
         error.value = task.error
       }
+    } else if (!disposed) {
+      pollTimer = window.setTimeout(() => {
+        pollTimer = null
+        if (!disposed) void pollTask(id)
+      }, 1500)
     }
   } catch (err) {
+    if (disposed) return
     pollErrorCount += 1
     if (pollErrorCount >= 3) {
       stopPolling()
       error.value = err instanceof Error ? err.message : '读取任务进度失败'
+    } else {
+      pollTimer = window.setTimeout(() => {
+        pollTimer = null
+        if (!disposed) void pollTask(id)
+      }, 1500)
     }
+  } finally {
+    pollInFlight = false
   }
 }
 
 watch([batchSize, routingMode], () => {
-  if (file.value && !activeTask.value) {
-    void runPreview(file.value)
-  }
+  if (!file.value || activeTask.value) return
+  if (!Number.isInteger(batchSize.value) || batchSize.value < 1 || batchSize.value > 30) return
+  if (previewDebounceTimer !== null) window.clearTimeout(previewDebounceTimer)
+  const target = file.value
+  previewDebounceTimer = window.setTimeout(() => {
+    previewDebounceTimer = null
+    if (!disposed && file.value === target && !activeTask.value) {
+      void runPreview(target, true)
+    }
+  }, 250)
 })
 
 watch(cliChannelId, nextId => {
@@ -527,21 +577,23 @@ async function selectStage1File(next?: File) {
   await runPreview(next)
 }
 
-async function runPreview(targetFile: File) {
+async function runPreview(targetFile: File, keepExistingOnError = false) {
+  const seq = ++previewRequestSeq
   previewing.value = true
   error.value = ''
   try {
     const result = await previewStage1File(targetFile, batchSize.value, routingMode.value)
-    if (file.value !== targetFile) return
+    if (disposed || seq !== previewRequestSeq || file.value !== targetFile) return
     preview.value = result
     if (!projectTitleCustomized.value) {
       projectTitle.value = selectedVoice.value?.title || result.project_metadata.project_title || ''
     }
   } catch (err) {
-    preview.value = null
+    if (disposed || seq !== previewRequestSeq) return
+    if (!keepExistingOnError) preview.value = null
     error.value = err instanceof Error ? err.message : '校验 stage1_master.json 失败'
   } finally {
-    previewing.value = false
+    if (seq === previewRequestSeq) previewing.value = false
   }
 }
 
@@ -815,9 +867,9 @@ async function submitCliStage1() {
           cliProvider: cliProvider.value,
           autoContinueDeepseek: cliAutoContinue.value,
           projectTitle: projectTitle.value.trim() || null,
-          autoImport: autoImport.value,
-          routingMode: routingMode.value,
-          executionMode: executionMode.value,
+          autoImport: null,
+          routingMode: null,
+          executionMode: null,
         })
       : await createStoryboardTaskFromVoice({
           voice_task_id: voiceTaskId.value,
@@ -825,10 +877,11 @@ async function submitCliStage1() {
           cli_provider: cliProvider.value,
           auto_continue_deepseek: cliAutoContinue.value,
           project_title: projectTitle.value.trim() || null,
-          auto_import: autoImport.value,
-          routing_mode: routingMode.value,
-          execution_mode: executionMode.value,
+          auto_import: null,
+          routing_mode: null,
+          execution_mode: null,
         })
+    if (disposed) return
     activeTask.value = created
     upsertHistoryTask(created)
     emit('taskUpdated', created)
@@ -1541,7 +1594,7 @@ async function continueActiveTaskDeepSeek() {
                   @click="retryActiveTask(true)"
                 >
                   <RefreshCw :size="14" />
-                  {{ activeTask.stage1_provider !== 'upload' && !activeTask.stage1_exists ? '重试 Stage 1' : '断点续传' }}
+                  {{ Boolean(activeTask.stage1_provider && activeTask.stage1_provider !== 'upload') && !activeTask.stage1_exists ? '重试 Stage 1' : '断点续传' }}
                 </button>
 
                 <button

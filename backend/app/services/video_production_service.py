@@ -9,6 +9,7 @@ from typing import Annotated, Literal
 from pydantic import BaseModel, Field, StringConstraints
 from sqlalchemy import case, delete, func
 from sqlalchemy.orm import aliased, load_only
+from sqlalchemy.orm import defer
 from sqlmodel import Session, select
 
 from app.database import begin_immediate
@@ -304,6 +305,12 @@ def _latest_storyboard_tasks(session: Session, voice_task_ids: set[str]) -> dict
         return {}
     rows = session.exec(
         select(StoryboardGenerationTask)
+        .options(
+            defer(StoryboardGenerationTask.logs_json),
+            defer(StoryboardGenerationTask.result_json),
+            defer(StoryboardGenerationTask.stage1_summary_json),
+            defer(StoryboardGenerationTask.options_json),
+        )
         .where(StoryboardGenerationTask.voice_task_id.in_(voice_task_ids))
         .order_by(StoryboardGenerationTask.created_at.desc(), StoryboardGenerationTask.id.desc())
     ).all()

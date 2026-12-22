@@ -2,10 +2,66 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
+import copy
 import json
 import re
+import threading
 from pathlib import Path
 from typing import Any
+
+_MAX_CLI_LOG_READ_BYTES = 8 * 1024 * 1024
+_CLI_LOG_PARSE_CACHE_MAX = 32
+_CLI_LOG_PARSE_CACHE_LOCK = threading.Lock()
+_CLI_LOG_PARSE_CACHE: OrderedDict[
+    tuple[str, int, int], tuple[list[dict[str, Any]], dict[str, Any]]
+] = OrderedDict()
+
+
+def _read_cli_log_lines_bounded(path: Path) -> list[str]:
+    with path.open("rb") as fh:
+        fh.seek(0, 2)
+        size = fh.tell()
+        if size > _MAX_CLI_LOG_READ_BYTES:
+            fh.seek(size - _MAX_CLI_LOG_READ_BYTES)
+            chunk = fh.read(_MAX_CLI_LOG_READ_BYTES)
+            # Drop potentially partial first line after mid-file seek
+            nl = chunk.find(b"\n")
+            if nl != -1:
+                chunk = chunk[nl + 1 :]
+        else:
+            fh.seek(0)
+            chunk = fh.read()
+    return chunk.decode("utf-8", errors="replace").splitlines()
+
+
+def _parse_cli_log_file_cached(
+    cli_log_path: Path, fallback_raw: list[str]
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    try:
+        st = cli_log_path.stat()
+        key = (str(cli_log_path), st.st_mtime_ns, st.st_size)
+    except OSError:
+        return _parse_cli_raw_lines(fallback_raw)
+
+    with _CLI_LOG_PARSE_CACHE_LOCK:
+        cached = _CLI_LOG_PARSE_CACHE.get(key)
+        if cached is not None:
+            _CLI_LOG_PARSE_CACHE.move_to_end(key)
+            return copy.deepcopy(cached[0]), copy.deepcopy(cached[1])
+
+    try:
+        raw_source = _read_cli_log_lines_bounded(cli_log_path)
+    except OSError:
+        return _parse_cli_raw_lines(fallback_raw)
+
+    parsed = _parse_cli_raw_lines(raw_source)
+    with _CLI_LOG_PARSE_CACHE_LOCK:
+        _CLI_LOG_PARSE_CACHE[key] = (copy.deepcopy(parsed[0]), copy.deepcopy(parsed[1]))
+        _CLI_LOG_PARSE_CACHE.move_to_end(key)
+        while len(_CLI_LOG_PARSE_CACHE) > _CLI_LOG_PARSE_CACHE_MAX:
+            _CLI_LOG_PARSE_CACHE.popitem(last=False)
+    return parsed
 
 
 _STAGE1_PREFIXES = (
@@ -68,9 +124,12 @@ def summarize_cli_stream_line(raw_line: str) -> str | None:
         if ev_type == "turn.completed":
             usage = event.get("usage")
             if isinstance(usage, dict):
-                inp = int(usage.get("input_tokens") or 0)
-                cached = int(usage.get("cached_input_tokens") or 0)
-                out = int(usage.get("output_tokens") or 0)
+                try:
+                    inp = int(usage.get("input_tokens") or 0)
+                    cached = int(usage.get("cached_input_tokens") or 0)
+                    out = int(usage.get("output_tokens") or 0)
+                except (TypeError, ValueError):
+                    return None
                 return f"[CLI_USAGE] input={inp}, cached={cached}, output={out}"
             return None
         if ev_type in ("item.started", "item.completed"):
@@ -211,9 +270,8 @@ def _parse_cli_raw_lines(raw_lines: list[str]) -> tuple[list[dict[str, Any]], di
             if isinstance(ev, dict):
                 _flush_approval_notice()
                 ev_type = str(ev.get("type") or "")
-                if ev_type == "thread.started":
-                    continue
-                if ev_type == "turn.started":
+                if ev_type in ("thread.started", "turn.started"):
+                    cmd_index_by_id.clear()
                     continue
                 if ev_type == "error":
                     msg = str(ev.get("message") or "").strip()
@@ -686,15 +744,10 @@ def build_execution_view(
         "usage": None,
     }
     if is_cli_task:
-        raw_source: list[str] = []
         if cli_log_path is not None and cli_log_path.is_file():
-            try:
-                raw_source = cli_log_path.read_text(encoding="utf-8", errors="replace").splitlines()
-            except OSError:
-                raw_source = stage1_fallback_raw
+            cli_events, cli_stats = _parse_cli_log_file_cached(cli_log_path, stage1_fallback_raw)
         else:
-            raw_source = stage1_fallback_raw
-        cli_events, cli_stats = _parse_cli_raw_lines(raw_source)
+            cli_events, cli_stats = _parse_cli_raw_lines(stage1_fallback_raw)
 
     stage1_events = [*stage1_milestones_pre, *cli_events, *stage1_milestones_post]
     deepseek_events, active_batches = _parse_deepseek_logs(deepseek_raw)

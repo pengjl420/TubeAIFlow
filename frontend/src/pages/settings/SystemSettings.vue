@@ -51,8 +51,13 @@ async function refreshCliStatus() {
   checkingCli.value = true
   try {
     cliStatus.value = await getLocalCliStatus()
-  } catch {
+  } catch (err) {
     cliStatus.value = null
+    showToast({
+      title: '本地 CLI 状态检测失败',
+      description: err instanceof Error ? err.message : '请确认后端服务正常运行。',
+      tone: 'warning',
+    })
   } finally {
     checkingCli.value = false
   }
@@ -103,6 +108,7 @@ const validationErrors = computed(() => {
   if (!Number.isFinite(value.deepseek_timeout_seconds) || value.deepseek_timeout_seconds <= 0 || value.deepseek_timeout_seconds > 600) issues.push('DeepSeek 请求超时必须在 1–600 秒之间')
   if (!Number.isInteger(value.deepseek_max_tokens) || value.deepseek_max_tokens < 1 || value.deepseek_max_tokens > 65536) issues.push('DeepSeek 最大输出 Token 必须为 1–65536 的整数')
   if (!Number.isInteger(value.deepseek_retry_count) || value.deepseek_retry_count < 0 || value.deepseek_retry_count > 10) issues.push('DeepSeek 失败重试次数必须为 0–10 的整数')
+  if (!Number.isInteger(value.codex_cli_timeout_seconds) || value.codex_cli_timeout_seconds < 60 || value.codex_cli_timeout_seconds > 3600) issues.push('本地 CLI 超时时间必须为 60–3600 秒的整数')
   return issues
 })
 

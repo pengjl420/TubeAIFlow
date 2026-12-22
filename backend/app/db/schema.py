@@ -34,6 +34,7 @@ _LIST_SOURCES = {
     "shot_books": ("books", "productions"),
     "shot_media_batches": ("books", "productions"),
     "storyboard_generation_tasks": ("books", "productions"),
+    "channels": ("voice",),
     "video_plans": ("voice",),
     "video_transcript_segments": ("voice",),
     "voice_profiles": ("voice",),
@@ -400,9 +401,13 @@ def _upgrade_60_onward(connection, version: int) -> None:
         for table_name in ("channels", "channel_prompts", "channel_topics"):
             SQLModel.metadata.tables[table_name].create(connection, checkfirst=True)
         for table_name in ("voice_generation_tasks", "video_plans"):
-            if inspect(connection).has_table(table_name) and "channel_id" not in _columns(connection, table_name):
+            if inspect(connection).has_table(table_name):
+                if "channel_id" not in _columns(connection, table_name):
+                    connection.exec_driver_sql(
+                        f"ALTER TABLE {table_name} ADD COLUMN channel_id VARCHAR REFERENCES channels (id) ON DELETE SET NULL"
+                    )
                 connection.exec_driver_sql(
-                    f"ALTER TABLE {table_name} ADD COLUMN channel_id VARCHAR REFERENCES channels (id) ON DELETE SET NULL"
+                    f"CREATE INDEX IF NOT EXISTS ix_{table_name}_channel_id ON {table_name} (channel_id)"
                 )
         if inspect(connection).has_table("storyboard_generation_tasks"):
             cols = _columns(connection, "storyboard_generation_tasks")

@@ -24,16 +24,53 @@ const design = { core_visual_concept:'核心创意', main_subject:'主体', comp
 const typography = { text:'封面文案', font:'字体', color:'文字颜色', placement:'文字位置' }
 let timer: ReturnType<typeof setTimeout> | undefined
 let alive = true
-function show(data?: api.Publication) {
+let polling = false
+function show(data?: api.Publication, preserveSelection = false) {
+  const prev = task.value
+  const sameRevision = Boolean(
+    preserveSelection && prev && data && prev.id === data.id && prev.revision === data.revision,
+  )
+  const prevImageCount = prev?.images.length ?? 0
   task.value = data
-  draft.value = data?.kit && JSON.parse(JSON.stringify(data.kit))
-  imageId.value = data?.images[data.images.length - 1]?.id || ''
+  if (!sameRevision) {
+    draft.value = data?.kit && JSON.parse(JSON.stringify(data.kit))
+  }
+  const images = data?.images || []
+  const keepCurrentImage = preserveSelection
+    && imageId.value
+    && images.some(item => item.id === imageId.value)
+    && images.length === prevImageCount
+  if (!keepCurrentImage) {
+    imageId.value = images[images.length - 1]?.id || ''
+  }
 }
 function fail(err: unknown) {
   message.value = err instanceof Error ? err.message : '操作失败'
 }
 async function refresh() {
   rows.value = channel.value ? await api.history(channel.value, props.voice) : []
+}
+function schedulePoll() {
+  clearTimeout(timer)
+  if (alive && running.value && task.value) {
+    const id = task.value.id
+    timer = setTimeout(() => void poll(id), 2000)
+  }
+}
+async function poll(id: string) {
+  if (!alive || polling || busy.value || task.value?.id !== id) return
+  polling = true
+  try {
+    const next = await api.detail(id)
+    if (!alive || task.value?.id !== id) return
+    show(next, true)
+    if (!running.value) await refresh()
+  } catch (err) {
+    if (alive) fail(err)
+  } finally {
+    polling = false
+    schedulePoll()
+  }
 }
 async function perform(fn: () => Promise<void>) {
   if (busy.value) return
@@ -43,7 +80,7 @@ async function perform(fn: () => Promise<void>) {
   try { await fn() } catch (err) { fail(err) }
   finally {
     busy.value = false
-    if (alive && running.value) timer = setTimeout(() => select(task.value!.id), 2000)
+    schedulePoll()
   }
 }
 function select(id: string) {

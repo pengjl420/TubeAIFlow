@@ -148,6 +148,16 @@ def validate_shot(
                     f"{sid} 为 reuse_shot，image_prompt 必须留空",
                 )
             )
+    elif skeleton.visual_source == "source_asset":
+        if not (authored.review_note.strip() or skeleton.review_note.strip()):
+            issues.append(
+                QAIssue(
+                    "error",
+                    sid,
+                    "MISSING_SOURCE_ASSET_NOTE",
+                    f"{sid} 为 source_asset，必须填写 review_note 说明素材来源",
+                )
+            )
 
     if not authored.motion_prompt.strip():
         issues.append(QAIssue("error", sid, "MISSING_MOTION_PROMPT", f"{sid} 缺少 motion_prompt"))

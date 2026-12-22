@@ -114,7 +114,7 @@ function openStage1Test(channelId?: string) {
 
 function handleStage1OpenBook(bookId: string) {
   stage1TestOpen.value = false
-  void router.push(`/shot-books/${encodeURIComponent(bookId)}`)
+  void router.push({ path: '/shot-books', query: { book: bookId } })
 }
 
 const channels = ref<ChannelItem[]>([])
@@ -345,7 +345,9 @@ function handleResetSettings() {
   notify('已撤销未保存的更改', 'warning')
 }
 
-async function loadAll(preserveSelection = true) {
+let detailRequestSeq = 0
+
+async function loadAll(preserveSelection = true, preferredId?: string) {
   loading.value = true
   try {
     const [m, chList, vList] = await Promise.all([
@@ -356,15 +358,24 @@ async function loadAll(preserveSelection = true) {
     meta.value = m
     channels.value = chList
     voices.value = vList
-    if (!preserveSelection || !selectedId.value || !chList.some(c => c.id === selectedId.value)) {
-      selectedId.value = chList[0]?.id ?? null
-    }
-    syncFormFromChannel(selectedChannel.value)
-    if (selectedId.value) {
-      await loadChannelDetails(selectedId.value)
-    } else {
-      prompts.value = []
-      topics.value = []
+    const prevId = selectedId.value
+    const nextId = preferredId && chList.some(c => c.id === preferredId)
+      ? preferredId
+      : (preserveSelection && prevId && chList.some(c => c.id === prevId))
+        ? prevId
+        : (chList[0]?.id ?? null)
+    const selectionChanged = nextId !== prevId
+    selectedId.value = nextId
+    if (!selectionChanged) {
+      if (!isSettingsDirty.value) {
+        syncFormFromChannel(selectedChannel.value)
+      }
+      if (nextId) {
+        await loadChannelDetails(nextId)
+      } else {
+        prompts.value = []
+        topics.value = []
+      }
     }
   } catch (err) {
     notify(err instanceof Error ? err.message : '加载频道列表失败', 'error')
@@ -374,14 +385,17 @@ async function loadAll(preserveSelection = true) {
 }
 
 async function loadChannelDetails(channelId: string) {
+  const seq = ++detailRequestSeq
   try {
     const [pList, tList] = await Promise.all([
       listChannelPrompts(channelId),
       listChannelTopics(channelId),
     ])
+    if (seq !== detailRequestSeq || selectedId.value !== channelId) return
     prompts.value = pList
     topics.value = tList
   } catch (err) {
+    if (seq !== detailRequestSeq || selectedId.value !== channelId) return
     notify(err instanceof Error ? err.message : '加载频道详情失败', 'error')
   }
 }
@@ -391,7 +405,12 @@ watch(selectedId, async (id) => {
   topicStatusFilter.value = 'all'
   topicSearch.value = ''
   syncFormFromChannel(selectedChannel.value)
-  if (id) await loadChannelDetails(id)
+  if (id) {
+    await loadChannelDetails(id)
+  } else {
+    prompts.value = []
+    topics.value = []
+  }
 })
 
 function openDialog(el?: HTMLDialogElement) {
@@ -419,6 +438,7 @@ async function openCreateModal() {
 }
 
 async function handleCreateChannel() {
+  if (saving.value) return
   if (!newChannelName.value.trim()) {
     notify('请输入频道名称', 'warning')
     return
@@ -433,8 +453,7 @@ async function handleCreateChannel() {
       voice_profile_id: newChannelVoiceId.value || null,
     })
     closeDialog(createDialog.value)
-    await loadAll(false)
-    selectedId.value = created.id
+    await loadAll(false, created.id)
     notify(`已创建频道「${created.name}」`, 'success')
   } catch (err) {
     notify(err instanceof Error ? err.message : '创建频道失败', 'error')

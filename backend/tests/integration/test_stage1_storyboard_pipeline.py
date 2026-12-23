@@ -264,11 +264,12 @@ def test_stage2_and_stage3_hybrid_routing_repair_resume_and_xlsx_import(tmp_path
     assert all(b.resumed for b in resumed.batch_summaries)
 
 
-def test_storyboard_tasks_config_and_lifecycle_api(tmp_path: Path, monkeypatch):
+def test_storyboard_tasks_config_and_lifecycle_api(isolated_workspace: Path, monkeypatch):
     from app.config import Settings
     from app.database import create_db_and_tables
     from app.services import storyboard_task_service as task_service
 
+    tmp_path = isolated_workspace
     create_db_and_tables()
     fake_settings = Settings(workspace_dir=tmp_path, deepseek_api_key="sk-test")
     monkeypatch.setattr(task_service, "get_settings", lambda: fake_settings)
@@ -1146,3 +1147,46 @@ def test_continuity_fields_layered_prompts_and_static_camera_gates(tmp_path: Pat
     master_20 = load_stage1_master(all_moving_path)
     ep_issues = validate_episode(master_20, authored_20)
     assert any(i.code == "REPETITIVE_MOTION_STOP_ENDING" for i in ep_issues)
+
+
+def test_invalid_storyboard_retries_splits_and_resumes(tmp_path, monkeypatch):
+    import httpx
+    from app.services.storyboard_generator import deepseek_client as ds
+
+    sample = _sample_stage1_dict()
+    sample["shots"][1]["priority"] = "HERO_HOOK"
+    source = tmp_path / "input.json"
+    source.write_text(json.dumps(sample), encoding="utf-8")
+    calls = []
+
+    def respond(request):
+        prompt = json.loads(request.content)["messages"][1]["content"]
+        payload, _ = json.JSONDecoder().raw_decode(prompt[prompt.index("{"):])
+        ids = [shot["shot_id"] for shot in payload["shots_to_author"]]
+        calls.append(ids)
+        shots = [dict(shot_id=key, visual_description="中景，自然光。",
+                      image_prompt=_valid_image_prompt(key), motion_prompt=_valid_motion_prompt(key))
+                 for key in ids]
+        if len(calls) == 1:
+            content = '{"shots":[{"image_prompt":broken}]}'
+        else:
+            if len(calls) == 2:
+                assert "Retry:" in prompt
+                shots[1] = shots[0]
+            content = json.dumps({"shots": shots})
+        return httpx.Response(200, json={
+            "choices": [{"message": {"content": content}, "finish_reason": "stop"}],
+            "usage": {"total_tokens": 12},
+        })
+
+    client = ds.DeepSeekClient(api_key="test", retry_count=1)
+    monkeypatch.setattr(ds, "_wait_or_cancel", lambda *_: None)
+    with httpx.Client(transport=httpx.MockTransport(respond)) as transport:
+        monkeypatch.setattr(client, "_get_client", lambda: transport)
+        kwargs = dict(work_dir=tmp_path / "work", output_xlsx=tmp_path / "out.xlsx",
+                      options=GenerationOptions(max_repair_rounds=0, resume=True), client=client)
+        result = run_stage2_and_stage3(source, **kwargs)
+        assert result.pro_usage.total_tokens == 48
+        run_stage2_and_stage3(source, **kwargs)
+    both = ["S000001", "S000002"]
+    assert calls == [both, both, both[:1], both[1:]]

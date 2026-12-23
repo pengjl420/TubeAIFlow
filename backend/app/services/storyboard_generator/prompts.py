@@ -96,6 +96,7 @@ def build_system_prompt(master: Stage1Master, *, style_prompt_override: str | No
         "   - Preserve any `existing_review_note` caveats.\n"
         "   - If `priority == 'HERO_HOOK'`, `review_note` MUST start with `[HERO_HOOK]`.\n\n"
         "=== STRICT JSON OUTPUT FORMAT ===\n"
+        "Escape embedded double quotes and separate fields with commas. Return each requested shot_id exactly once.\n"
         "Return ONLY a single valid JSON object with this exact shape:\n"
         "{\n"
         "  \"shots\": [\n"

@@ -5,7 +5,7 @@ import logging
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable
 
@@ -18,6 +18,7 @@ from app.config import (
 from app.infrastructure.atomic_files import write_text_atomic
 from app.services.storyboard_generator.deepseek_client import (
     DeepSeekCancelledError,
+    DeepSeekOutputError,
     DeepSeekClient,
     TokenUsage,
 )
@@ -224,14 +225,6 @@ def run_stage2_and_stage3(
 
     stop_signal = _StopSignal()
 
-    def _call_chat_json(**kwargs: Any):
-        try:
-            if isinstance(api_client, DeepSeekClient):
-                return api_client.chat_json(cancel_event=stop_signal, **kwargs)
-            return api_client.chat_json(**kwargs)
-        except DeepSeekCancelledError as exc:
-            raise GenerationCancelledError("用户已取消生成任务") from exc
-
     authored_by_id: dict[str, AuthoredShot] = {}
     authored_lock = threading.Lock()
     summaries_by_index: dict[int, BatchExecutionSummary] = {}
@@ -267,32 +260,68 @@ def run_stage2_and_stage3(
         _check_cancelled(stop_signal)
         _check_off_peak(opts.enforce_off_peak)
         model_name = pro_model if batch.tier == "pro" else flash_model
-        with authored_lock:
-            prev_tail = _previous_tail_for_batch(master, batch, authored_by_id)
-        next_shot = _next_shot_for_batch(master, batch)
-        user_prompt = build_batch_user_prompt(master, batch, prev_tail=prev_tail, next_shot=next_shot)
-
         if on_progress:
             on_progress(
                 f"[START] {batch.batch_id} ({batch.first_shot_id}–{batch.last_shot_id}, "
                 f"{len(batch.shots)} 镜) -> {batch.tier.upper()} ({model_name})"
             )
 
-        batch_max_tokens = pro_max_tokens if batch.tier == "pro" else flash_max_tokens
-        resp = _call_chat_json(
-            model=model_name,
-            system_prompt=system_prompt,
-            user_prompt=user_prompt,
-            max_tokens=batch_max_tokens,
-        )
-        batch_authored = _extract_authored_shots(resp.data, batch)
-
         batch_pro_usage = TokenUsage()
         batch_flash_usage = TokenUsage()
-        if batch.tier == "pro":
-            batch_pro_usage.add(resp.usage)
-        else:
-            batch_flash_usage.add(resp.usage)
+        completed: dict[str, AuthoredShot] = {}
+
+        def generate(part: BatchPlan, model: str, usage: TokenUsage, limit: int,
+                     repairs=None) -> dict[str, AuthoredShot]:
+            _check_cancelled(stop_signal)
+            _check_off_peak(opts.enforce_off_peak)
+            if repairs is None:
+                with authored_lock:
+                    tail = _previous_tail_for_batch(master, part, authored_by_id)
+                prompt = build_batch_user_prompt(
+                    master, part, prev_tail=[(shot, completed.get(shot.shot_id, prior)) for shot, prior in tail],
+                    next_shot=_next_shot_for_batch(master, part),
+                )
+            else:
+                prompt = build_repair_user_prompt(master, repairs)
+
+            result: dict[str, AuthoredShot] = {}
+
+            def validate(data: dict[str, Any]) -> None:
+                result.update(_extract_authored_shots(data, part))
+
+            kwargs: dict[str, Any] = dict(model=model, system_prompt=system_prompt, user_prompt=prompt, max_tokens=limit)
+            if repairs is not None:
+                kwargs["temperature"] = 0.4
+            try:
+                if isinstance(api_client, DeepSeekClient):
+                    response = api_client.chat_json(cancel_event=stop_signal, validate=validate, **kwargs)
+                else:
+                    response = api_client.chat_json(**kwargs)
+                    validate(response.data)
+                usage.add(response.usage)
+                return result
+            except DeepSeekCancelledError as exc:
+                raise GenerationCancelledError("用户已取消生成任务") from exc
+            except DeepSeekOutputError as exc:
+                usage.add(exc.usage)
+                if len(part.shots) == 1:
+                    raise
+            mid = (len(part.shots) + 1) // 2
+            if on_progress:
+                on_progress(f"[SPLIT] {part.batch_id} 输出无效，拆为 {mid} + {len(part.shots) - mid} 镜重试")
+            for section in (slice(None, mid), slice(mid, None)):
+                subset = replace(part, shots=part.shots[section])
+                items = repairs[section] if repairs is not None else None
+                shots = generate(subset, model, usage, limit, items)
+                result.update(shots)
+                if repairs is None:
+                    completed.update(shots)
+            return result
+
+        batch_authored = generate(
+            batch, model_name, batch_pro_usage if batch.tier == "pro" else batch_flash_usage,
+            pro_max_tokens if batch.tier == "pro" else flash_max_tokens,
+        )
 
         repaired_total = 0
         for repair_round in range(1, opts.max_repair_rounds + 1):
@@ -313,24 +342,13 @@ def run_stage2_and_stage3(
                     f"[REPAIR {repair_round}/{opts.max_repair_rounds}] {batch.batch_id}: "
                     f"修复 {len(failed_items)} 个未通过 QA 的镜头 -> {repair_model}"
                 )
-            repair_prompt = build_repair_user_prompt(master, failed_items)
-            repair_resp = _call_chat_json(
-                model=repair_model,
-                system_prompt=system_prompt,
-                user_prompt=repair_prompt,
-                temperature=0.4,
-                max_tokens=pro_max_tokens if repair_model == pro_model else flash_max_tokens,
+            repaired_map = generate(
+                replace(batch, shots=[item[0] for item in failed_items]), repair_model,
+                batch_pro_usage if repair_model == pro_model else batch_flash_usage,
+                pro_max_tokens if repair_model == pro_model else flash_max_tokens, failed_items,
             )
-            if repair_model == pro_model:
-                batch_pro_usage.add(repair_resp.usage)
-            else:
-                batch_flash_usage.add(repair_resp.usage)
-
-            repaired_map = _extract_authored_shots(repair_resp.data, batch)
-            for skeleton, _, _ in failed_items:
-                if skeleton.shot_id in repaired_map:
-                    batch_authored[skeleton.shot_id] = repaired_map[skeleton.shot_id]
-                    repaired_total += 1
+            batch_authored.update(repaired_map)
+            repaired_total += len(repaired_map)
 
         # Final per-batch QA count
         err_cnt = 0
@@ -486,16 +504,22 @@ def _extract_authored_shots(data: dict[str, Any], batch: BatchPlan) -> dict[str,
     raw_list = data.get("shots")
     if not isinstance(raw_list, list):
         raise ValueError(f"{batch.batch_id}: 模型返回 JSON 缺少 shots 数组")
-    expected_ids = {s.shot_id for s in batch.shots}
+    expected = {s.shot_id: s for s in batch.shots}
+    if len(raw_list) != len(expected):
+        raise ValueError(f"{batch.batch_id}: 镜头数量与请求不符")
     result: dict[str, AuthoredShot] = {}
     for item in raw_list:
-        if not isinstance(item, dict):
-            continue
-        shot = AuthoredShot.from_dict(item)
-        if shot.shot_id in expected_ids:
-            result[shot.shot_id] = shot
-    return result
-
+        key = item.get("shot_id") if isinstance(item, dict) else None
+        if not isinstance(key, str) or key not in expected or key in result:
+            raise ValueError(f"{batch.batch_id}: 镜头 ID 缺失、重复或越界")
+        required = ["visual_description", "motion_prompt"]
+        if expected[key].visual_source == "generate_image":
+            required.append("image_prompt")
+        for name in required:
+            if not isinstance(item.get(name), str) or not item[name].strip():
+                raise ValueError(f"{batch.batch_id}: {key} 缺少有效的 {name}")
+        result[key] = AuthoredShot.from_dict(item)
+    return {key: result[key] for key in expected}
 
 def _previous_tail_for_batch(
     master: Stage1Master,

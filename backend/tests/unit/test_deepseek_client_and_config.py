@@ -227,14 +227,14 @@ def test_pipeline_keeps_pro_max_tokens_floor_when_options_max_tokens_is_set(tmp_
     class _RecorderClient:
         def chat_json(self, *, model: str, system_prompt: str, user_prompt: str, temperature: float = 0.7, max_tokens=None):
             recorded.append((model, max_tokens))
-            shot_id = "S000001" if "S000001" in user_prompt else "S000002"
+            shot_id = "S000001" if model == "deepseek-v4-pro" else "S000002"
             return DeepSeekResponse(
                 data={
                     "shots": [
                         {
                             "shot_id": shot_id,
                             "visual_description": "【档案】中景；静物；自然光。",
-                            "image_prompt": "",
+                            "image_prompt": "A weathered archive table.",
                             "negative_prompt": "",
                             "motion_prompt": "Hold the frame completely still on the weathered archive table while faint dust drifts softly across a muted shaft of window light, keeping the locked camera steady until the shot settles quietly.",
                             "ref_usage_notes": {},
@@ -265,3 +265,21 @@ def test_pipeline_keeps_pro_max_tokens_floor_when_options_max_tokens_is_set(tmp_
         ("deepseek-v4-pro", 32768),
         ("deepseek-flash", 8192),
     ]
+
+
+def test_local_json_repairs_preserve_prompt_text():
+    from app.services.storyboard_generator.deepseek_client import _parse_json_object
+
+    raw = '{"shots":[{"image_prompt":"sign reading "OPEN" today" "shot_id":"S1",},]}'
+    assert _parse_json_object(raw) == {"shots": [{"image_prompt": 'sign reading "OPEN" today', "shot_id": "S1"}]}
+    for invalid in ('{"shots":[{"shot_id":"S1"}', '{"shots":[],"shots":[]}', '{"shots":}'):
+        with pytest.raises(ValueError):
+            _parse_json_object(invalid)
+
+
+def test_broken_sse_chunk_is_never_skipped():
+    from app.services.storyboard_generator.deepseek_client import _read_sse_response
+
+    response = httpx.Response(200, text="data: {broken}\n\ndata: [DONE]\n")
+    with pytest.raises(ValueError, match="流式"):
+        _read_sse_response(response, model="test", cancel_event=None)

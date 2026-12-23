@@ -5,7 +5,7 @@ import logging
 import re
 import time
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Callable
 
 import httpx
 
@@ -48,6 +48,14 @@ class DeepSeekResponse:
 
 class DeepSeekAPIError(RuntimeError):
     """Raised when the DeepSeek API call fails after retries."""
+
+
+class DeepSeekOutputError(DeepSeekAPIError):
+    """A completed response failed JSON or storyboard validation."""
+
+    def __init__(self, message: str, usage: TokenUsage):
+        super().__init__(message)
+        self.usage = usage
 
 
 class DeepSeekCancelledError(DeepSeekAPIError):
@@ -117,6 +125,7 @@ class DeepSeekClient:
         temperature: float = 0.7,
         max_tokens: int | None = None,
         stream: bool = True,
+        validate: Callable[[dict[str, Any]], None] | None = None,
         cancel_event: Any = None,
     ) -> DeepSeekResponse:
         headers = {
@@ -138,6 +147,7 @@ class DeepSeekClient:
             payload["stream_options"] = {"include_usage": True}
 
         last_error: Exception | None = None
+        usage = TokenUsage()
         current_max_tokens = max_tokens or self._max_tokens
         client = self._get_client()
         for attempt in range(self._retry_count + 1):
@@ -204,8 +214,19 @@ class DeepSeekClient:
 
                 elapsed_ms = int((time.perf_counter() - started) * 1000)
 
+                usage.add(TokenUsage(
+                    prompt_tokens=int(usage_raw.get("prompt_tokens") or 0),
+                    completion_tokens=int(usage_raw.get("completion_tokens") or 0),
+                    total_tokens=int(usage_raw.get("total_tokens") or 0),
+                    prompt_cache_hit_tokens=int(usage_raw.get("prompt_cache_hit_tokens") or 0),
+                    prompt_cache_miss_tokens=int(usage_raw.get("prompt_cache_miss_tokens") or 0),
+                ))
                 try:
+                    if finish_reason == "length":
+                        raise ValueError("模型输出被截断")
                     parsed = _parse_json_object(content)
+                    if validate:
+                        validate(parsed)
                 except ValueError as parse_exc:
                     next_max_tokens = min(current_max_tokens * 2, 65536)
                     if finish_reason == "length" and attempt < self._retry_count and next_max_tokens > current_max_tokens:
@@ -219,23 +240,25 @@ class DeepSeekClient:
                             current_max_tokens,
                         )
                         continue
-                    excerpt = _safe_error_excerpt(content) if content else "<empty>"
+                    location = ""
+                    if isinstance(parse_exc, json.JSONDecodeError):
+                        # Mask all prompt text while preserving punctuation at the failure.
+                        pos = parse_exc.pos
+                        window = parse_exc.doc[max(0, pos - 40):pos + 40]
+                        location = ", syntax=" + re.sub(r'[^{}\[\]",: ]', "·", window)
                     detail_msg = (
                         f"{parse_exc}（finish_reason={finish_reason or 'unknown'}, "
                         f"max_tokens={current_max_tokens}, reasoning_chars={len(reasoning)}, "
-                        f"content_chars={len(content)}, excerpt={excerpt}）"
+                        f"content_chars={len(content)}{location}）"
                     )
-                    if finish_reason == "length" and next_max_tokens <= current_max_tokens:
-                        raise DeepSeekAPIError(f"DeepSeek 输出达最大 token 上限仍被截断（model={model}）：{detail_msg}") from parse_exc
+                    if attempt >= self._retry_count or finish_reason == "length":
+                        raise DeepSeekOutputError(f"DeepSeek 输出无效（model={model}）：{detail_msg}", usage) from parse_exc
+                    payload["messages"][1]["content"] = (
+                        user_prompt + "\nRetry: return valid JSON with every requested shot_id exactly once. "
+                        "Include required fields, separate properties with commas and escape inner quotes."
+                    )
                     raise ValueError(detail_msg) from parse_exc
 
-                usage = TokenUsage(
-                    prompt_tokens=int(usage_raw.get("prompt_tokens") or 0),
-                    completion_tokens=int(usage_raw.get("completion_tokens") or 0),
-                    total_tokens=int(usage_raw.get("total_tokens") or 0),
-                    prompt_cache_hit_tokens=int(usage_raw.get("prompt_cache_hit_tokens") or 0),
-                    prompt_cache_miss_tokens=int(usage_raw.get("prompt_cache_miss_tokens") or 0),
-                )
                 return DeepSeekResponse(
                     data=parsed,
                     model=resolved_model,
@@ -302,10 +325,10 @@ def _read_sse_response(
             break
         try:
             chunk = json.loads(data_str)
-        except json.JSONDecodeError:
-            continue
+        except json.JSONDecodeError as exc:
+            raise ValueError("DeepSeek 流式数据块损坏") from exc
         if not isinstance(chunk, dict):
-            continue
+            raise ValueError("DeepSeek 流式数据块格式异常")
         if chunk.get("error"):
             detail = _safe_error_excerpt(json.dumps(chunk["error"], ensure_ascii=False))
             raise DeepSeekAPIError(f"DeepSeek 流式响应返回错误（model={model}）：{detail}")
@@ -336,22 +359,49 @@ def _read_sse_response(
     return content, reasoning, finish_reason, resolved_model, usage_raw
 
 
+def _unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("JSON 对象包含重复字段")
+    return result
+
+
 def _parse_json_object(content: str) -> dict[str, Any]:
     text = content.strip()
     if text.startswith("```"):
         text = re.sub(r"^```(?:json)?\s*", "", text, flags=re.IGNORECASE)
         text = re.sub(r"\s*```$", "", text)
-    try:
-        parsed = json.loads(text)
-    except json.JSONDecodeError:
-        start = text.find("{")
-        end = text.rfind("}")
-        if start == -1 or end <= start:
-            raise ValueError("模型未返回合法 JSON 对象")
-        parsed = json.loads(text[start : end + 1])
-    if not isinstance(parsed, dict):
-        raise ValueError("模型返回的 JSON 顶层必须是对象")
-    return parsed
+    start, end = text.find("{"), text.rfind("}")
+    if start < 0 or end <= start or text.startswith("["):
+        raise ValueError("模型未返回合法 JSON 对象")
+    if text[end + 1:].strip().startswith((",", "]")):
+        raise ValueError("模型返回了多个 JSON 值")
+    text = text[start:end + 1]
+    # Only edit punctuation at the decoder's failure position. Never invent
+    # missing values or close an unfinished response.
+    max_edits = 8
+    edits = 0
+    while True:
+        try:
+            return json.loads(text, object_pairs_hook=_unique_fields)
+        except json.JSONDecodeError as exc:
+            if edits == max_edits:
+                raise
+            edits += 1
+            pos = exc.pos
+            before, after = text[:pos], text[pos:]
+            if exc.msg == "Expecting ',' delimiter":
+                if re.match(r'"[^"\\\n]+"\s*:', after) or (before.rstrip().endswith("}") and after.startswith("{")):
+                    text = before + "," + after
+                elif before.endswith('"') and re.match(r'[^"\\{}\[\],:\n]{1,80}"(?=[^"\\{}\[\],:\n]*"\s*(?:[,}]|"[^"\\\n]+"\s*:))', after):
+                    # A short quoted phrase inside a string, e.g. sign reading "OPEN" today.
+                    text = before[:-1] + r'\"' + after.replace('"', r'\"', 1)
+                else:
+                    raise
+            elif after.startswith(("}", "]")) and before.rstrip().endswith(","):
+                text = before.rstrip()[:-1] + after
+            else:
+                raise
 
 
 def _safe_error_excerpt(raw: str) -> str:

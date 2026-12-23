@@ -127,7 +127,7 @@ Web 版通过浏览器访问本地服务，优先支持 Windows 10 / 11。桌面
 
 在「分镜管理」中，可根据手头的素材选择一种方式创建项目。
 
-- **已有 SRT 字幕**：新建 AI 分镜任务，选择频道并上传字幕。提交前检查频道的本地 CLI 配置和系统设置中的 DeepSeek 配置。默认在空闲时段执行 DeepSeek 任务，赶时间可选「立即执行」，高峰时段可能产生更高费用。生成后查看校验结果，按提示处理问题并确认导入状态。
+- **已有 SRT 字幕**：新建 AI 分镜任务，选择频道并上传字幕。提交前检查频道的本地 CLI 配置和系统设置中的 DeepSeek 配置。默认在空闲时段执行 DeepSeek 任务，赶时间可选「立即执行」，高峰时段可能产生更高费用。分镜 JSON 出错时，程序先在本地尝试修复标点并校验镜头。若格式或镜头校验在配置的重试次数内仍未通过，会将失败批次对半拆分，最小到单镜。重试和拆批会产生额外 API 调用，完整批次保存后可断点恢复。生成后查看校验结果，按提示处理问题并确认导入状态。
 - **已有 Excel 分镜**：按[分镜导入规则](backend/app/services/shot_book_import.py)准备版本为 `tubeaifolw.storyboard.v1` 的 `.xlsx` 工作簿（最大 10 MB），上传、预览并确认导入。
 
 导入后，按以下步骤生成成片。
@@ -190,5 +190,7 @@ FLUX.3 Klein 批量生产时，后端自动探测云端的 `TubeAiFolwFluxPairV1
 ### 工作目录与备份
 
 默认工作目录为 `backend/workspace/`。配音的逐字稿、完整 WAV、分段音频和口播 SRT 归到同一个任务目录。分镜的源 Excel、参考资产、镜头媒体与批次产物归到计划目录。备份时一并保留 SQLite 数据库和工作目录。Windows 上的云端凭证由 DPAPI 加密保存。
+
+后端测试请在新进程中通过 pytest 运行。`backend/tests/conftest.py` 会在导入应用前覆盖测试进程的 `TUBE_DATA_ROOT`，为每次运行创建独立的临时数据库和工作目录。请勿直接调用测试函数，分镜生命周期测试会调用批量清理接口。
 
 前端使用 Vue 3、TypeScript 和 Vite，本地引擎使用 FastAPI、SQLite 和 FFmpeg。开发验证可在 `backend/` 执行 `python -m pytest -q`，在 `frontend/` 执行 `npm test` 和 `npm run build`。后端测试依赖见 [requirements-dev.txt](backend/requirements-dev.txt)，项目当前范围见 [AGENTS.md](AGENTS.md)。

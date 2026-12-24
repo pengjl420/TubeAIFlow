@@ -301,7 +301,7 @@ usePolling(refreshCleanupStatus, 15000, { immediate: false })
               <p v-else>最近执行：尚无执行记录。保存设置不会立即同步执行清理。</p>
               <p v-if="cleanupStatus.error" role="alert">{{ cleanupStatus.error }}</p>
             </template>
-            <button type="button" @click="refreshCleanupStatus">刷新清理状态</button>
+            <button type="button" class="ghost-button" style="margin-top: 8px" @click="refreshCleanupStatus">刷新清理状态</button>
           </div>
           </details>
           <label><span>保留天数</span><input v-model.number="settings.cleanup_retention_days" type="number" min="1" max="3650" /></label>
@@ -325,9 +325,9 @@ usePolling(refreshCleanupStatus, 15000, { immediate: false })
           <label><span>单轮执行超时（秒）</span><input v-model.number="settings.codex_cli_timeout_seconds" type="number" min="60" max="3600" /></label>
           <label><span>Antigravity CLI 路径（预留）</span><input v-model="settings.antigravity_cli_path" placeholder="agy" spellcheck="false" /></label>
           <label><span>Antigravity 参数模板（预留）</span><input v-model="settings.antigravity_cli_args_template" placeholder="留空暂不启用" spellcheck="false" /></label>
-          <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+          <div class="cli-check-row">
             <button type="button" class="secondary-button" :disabled="checkingCli" @click="refreshCliStatus">{{ checkingCli ? '检测中...' : '检测 CLI 状态' }}</button>
-            <small v-if="cliStatus?.providers?.codex">Codex：{{ cliStatus.providers.codex.available ? `已就绪 (${cliStatus.providers.codex.version})` : cliStatus.providers.codex.message }}</small>
+            <small v-if="cliStatus?.providers?.codex" :class="cliStatus.providers.codex.available ? 'ok' : 'warn'">Codex：{{ cliStatus.providers.codex.available ? `已就绪 (${cliStatus.providers.codex.version})` : cliStatus.providers.codex.message }}</small>
           </div>
         </div><small>复用本机已登录的 Codex CLI 非交互式执行 Stage 1 分镜策划，运行在独立沙箱目录内。</small></article>
 
@@ -411,17 +411,17 @@ usePolling(refreshCleanupStatus, 15000, { immediate: false })
       </div>
 
       <div v-else class="setting-stack diagnostics-stack">
-        <article class="setting-card">
+        <article class="setting-card diag-tools-card">
           <h3>音视频工具</h3>
-          <p>{{ detecting ? '正在检测…' : ffmpegStatus?.installed ? ffmpegStatus.version : 'FFmpeg 或 ffprobe 未就绪' }}</p>
-          <p>FFmpeg · {{ ffmpegStatus?.ffmpeg_path || settings.ffmpeg_path }}</p>
-          <p>ffprobe · {{ ffmpegStatus?.ffprobe_path || settings.ffprobe_path }}</p>
+          <p class="diag-version" :class="ffmpegStatus?.installed ? 'ok' : 'warn'">{{ detecting ? '正在检测…' : ffmpegStatus?.installed ? ffmpegStatus.version : 'FFmpeg 或 ffprobe 未就绪' }}</p>
+          <p class="diag-path">FFmpeg · <code>{{ ffmpegStatus?.ffmpeg_path || settings.ffmpeg_path }}</code></p>
+          <p class="diag-path">ffprobe · <code>{{ ffmpegStatus?.ffprobe_path || settings.ffprobe_path }}</code></p>
           <p v-if="ffmpegStatus?.movie_timescale_supported === false" class="warn">
             当前 FFmpeg 不支持 movie_timescale。视频合并将仅设置视频轨道时间基，并校验成片帧数和时长。
           </p>
-          <button v-if="ffmpegStatus?.platform_supported && !ffmpegStatus.installed" :disabled="saving || detecting" @click="downloadFfmpeg">自动安装 FFmpeg</button>
+          <button v-if="ffmpegStatus?.platform_supported && !ffmpegStatus.installed" type="button" class="primary-button" :disabled="saving || detecting" @click="downloadFfmpeg">自动安装 FFmpeg</button>
           <p v-if="hardwareStatus?.os.name === 'Darwin' && !ffmpegStatus?.installed">在终端执行 <code>brew install ffmpeg</code> 后重新检测，或在路径设置中分别指定两个工具。</p>
-          <p v-if="hardwareStatus?.hardware_encoders.length">可用硬件编码器 · {{ hardwareStatus.hardware_encoders.join('、') }}</p>
+          <p v-if="hardwareStatus?.hardware_encoders.length" class="diag-encoders">可用硬件编码器 · {{ hardwareStatus.hardware_encoders.join('、') }}</p>
         </article>
         <div v-if="hardwareStatus" class="setting-metrics three">
           <article><div><small>本地配音环境</small><strong :class="`rating-${hardwareStatus.rating}`">{{ hardwareStatus.rating === 'recommended' ? '推荐配置' : hardwareStatus.rating === 'compatible' ? '兼容配置' : '受限配置' }}</strong><em>{{ hardwareStatus.ffmpeg_available ? 'FFmpeg 可用' : '需要安装 FFmpeg' }}</em></div></article>
@@ -443,3 +443,41 @@ usePolling(refreshCleanupStatus, 15000, { immediate: false })
     <div v-else class="taf-state"><p role="alert">{{ error || "设置加载失败" }}</p><button type="button" @click="load">重新加载</button></div>
   </section>
 </template>
+
+<style scoped>
+.cli-check-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-top: 2px;
+}
+.cli-check-row small {
+  font-size: 12.5px;
+  font-weight: 500;
+}
+.diag-tools-card p {
+  margin: 0 0 8px;
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--ink-soft);
+}
+.diag-tools-card p:last-child {
+  margin-bottom: 0;
+}
+.diag-tools-card .diag-version {
+  font-weight: 600;
+}
+.diag-tools-card code {
+  background: var(--surface-soft);
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  color: var(--ink);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  padding: 1px 6px;
+}
+.diag-tools-card .primary-button {
+  margin: 4px 0 8px;
+}
+</style>

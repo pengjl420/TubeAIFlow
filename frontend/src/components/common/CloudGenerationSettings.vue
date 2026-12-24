@@ -474,10 +474,11 @@ function onImageWorkflowSaved(chosenPort: number, saved: SavedImageWorkflow) {
 .cloud-generation-settings {
   scroll-margin-top: 8px;
   min-width: 0;
-  padding: clamp(12px, 2vw, 20px);
+  padding: clamp(16px, 2vw, 22px);
   background: var(--surface);
   border: 1px solid var(--line);
-  border-radius: 12px;
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-card);
 }
 .cloud-generation-settings h2 { margin: 0; font-size: 18px; line-height: 1.4; }
 .cloud-generation-settings p {
@@ -525,9 +526,7 @@ function onImageWorkflowSaved(chosenPort: number, saved: SavedImageWorkflow) {
   font-weight: 400;
 }
 .cloud-generation-settings select {
-  padding-right: 30px;
-  appearance: auto;
-  background-image: none;
+  padding-right: 34px;
   text-overflow: ellipsis;
 }
 .cloud-generation-settings :is(button, input, select, summary):focus-visible {

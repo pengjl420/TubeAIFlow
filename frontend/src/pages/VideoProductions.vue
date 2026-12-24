@@ -478,7 +478,7 @@ onUnmounted(() => { window.clearInterval(timer); detailRevision++ })
       <div v-else-if="!filtered.length" class="prod-message" role="status">
         没有符合筛选条件的视频。<button class="prod-button" @click="clearFilters">清除全部筛选</button>
       </div>
-      <div v-if="!initialized && records.length && loading" role="status">正在核对上次保存的制作记录…</div>
+      <div v-if="!initialized && records.length && loading" class="taf-sync-banner" role="status">正在核对上次保存的制作记录…</div>
       <div v-if="filtered.length" class="prod-table" :inert="!initialized">
         <table aria-label="视频制作记录">
           <thead><tr><th scope="col" class="prod-select-col"><input type="checkbox" aria-label="全选本页制作记录" :checked="allPageSelected" :indeterminate="somePageSelected" :disabled="deleting || !paged.length" @change="togglePage(($event.target as HTMLInputElement).checked)" /></th><th scope="col">视频</th><th scope="col" aria-sort="descending">发布日期 ↓</th><th scope="col">配音时长</th><th scope="col">当前环节</th><th scope="col">状态 / 下一步</th><th scope="col">快捷入口</th><th scope="col">最近更新</th><th scope="col">操作</th></tr></thead>
@@ -685,25 +685,28 @@ onUnmounted(() => { window.clearInterval(timer); detailRevision++ })
 
 
 <style scoped>
-.prod-button { display:inline-flex; align-items:center; justify-content:center; gap:6px; min-height:38px; padding:6px 12px; border:1px solid var(--line-strong); border-radius:8px; background:var(--surface); color:var(--ink); font-size:13px; font-weight:600; white-space:nowrap; }
-.prod-button:hover:enabled { border-color:var(--primary); }
+.prod-button { display:inline-flex; align-items:center; justify-content:center; gap:6px; min-height:38px; padding:6px 12px; border:1px solid var(--line-strong); border-radius:8px; background:var(--surface); color:var(--ink); font-size:13px; font-weight:600; white-space:nowrap; transition:border-color .14s ease, background-color .14s ease, color .14s ease; }
+.prod-button:hover:enabled { border-color:#9bb6e4; background:#f5f8ff; color:var(--primary); }
 .prod-button.primary { background:var(--primary); border-color:var(--primary); color:#fff; }
-.prod-button.primary:hover:enabled { background:var(--primary-hover); }
-.prod-button.compact { min-height:32px; padding:4px 9px; }
-.row-actions { display:flex; flex-wrap:wrap; justify-content:flex-end; gap:4px; }
+.prod-button.primary:hover:enabled { background:var(--primary-hover); border-color:var(--primary-hover); color:#fff; }
+.prod-button.compact { min-height:32px; padding:4px 10px; }
+.row-actions { display:flex; flex-wrap:nowrap; justify-content:flex-end; gap:6px; }
 .delete-record { color:#b42335; }
+.delete-record:hover:enabled { border-color:#e8aab5; background:#fff1f2; color:#93162e; }
 .prod-form :is(input,select,textarea) { min-height:40px; border:1px solid var(--line-strong); border-radius:8px; color:var(--ink); background-color:var(--surface); font-size:13px; }
 .prod-table,.prod-message { border:1px solid var(--line); border-radius:var(--radius-lg); background:var(--surface); box-shadow:var(--shadow-card); }
-.prod-table { min-width:780px; }
-.prod-message { padding:20px; display:flex; align-items:center; gap:10px; color:var(--ink-soft); }
+.prod-table { min-width:780px; overflow:hidden; }
+.prod-message { padding:24px 20px; display:flex; align-items:center; justify-content:center; flex-wrap:wrap; gap:12px; color:var(--ink-soft); font-size:14px; }
 table { border-spacing:0; width:100%; font-size:13px; text-align:left; }
-thead th { position:sticky; top:0; z-index:1; background:var(--surface-soft); color:var(--ink-soft); white-space:nowrap; }
+thead th { position:sticky; top:0; z-index:1; background:var(--surface-soft); color:var(--ink-soft); font-size:12.5px; font-weight:650; white-space:nowrap; user-select:none; }
 thead th:first-child { border-start-start-radius:var(--radius-lg); }
 thead th:last-child { border-start-end-radius:var(--radius-lg); }
-tbody tr > * { border-top:1px solid var(--line); }
-tbody tr:hover { background:#f7faff; }
-tbody tr.is-selected { background:var(--primary-soft); }
-th,td { padding:11px 13px; }
+tbody tr { transition:background-color .12s ease; }
+tbody tr > * { border-top:1px solid var(--line); vertical-align:middle; }
+tbody tr:hover { background:#f6f9ff; }
+tbody tr.is-selected { background:#eaf1ff; }
+tbody tr.is-selected:hover { background:#e2ecff; }
+th,td { padding:12px 14px; }
 .prod-select-col { width:38px; padding-right:4px; }
 .prod-select-col input { width:16px; height:16px; margin:0; vertical-align:middle; accent-color:var(--primary); cursor:pointer; }
 td:last-child,th:last-child { text-align:right; }
@@ -718,12 +721,12 @@ small { display:block; margin-top:4px; color:var(--ink-soft); font-size:12px; fo
 .prod-link,.prod-jumps a { display:inline-flex; align-items:center; gap:4px; color:#1558bb; white-space:nowrap; font-size:12px; font-weight:600; }
 .prod-jumps { display:flex; align-items:center; flex-wrap:wrap; gap:4px 10px; }
 .prod-jumps small { margin:0; }
-.prod-steps { display:flex; gap:3px; margin-top:7px; }
-.prod-steps i { width:12px; height:4px; border-radius:2px; background:#e4eaf3; }
-.prod-steps i[data-status="completed"] { background:#37ac87; }
-.prod-steps i:is([data-status="running"],[data-status="queued"]) { background:#679bff; }
-.prod-steps i:is([data-status="failed"],[data-status="cancelled"]) { background:#dd6676; }
-.prod-steps i[data-status="paused"] { background:#dfac54; }
+.prod-steps { display:flex; gap:4px; margin-top:7px; }
+.prod-steps i { width:16px; height:4px; border-radius:999px; background:#e4eaf3; transition:background-color .2s ease; }
+.prod-steps i[data-status="completed"] { background:#10a372; }
+.prod-steps i:is([data-status="running"],[data-status="queued"]) { background:#3b82f6; }
+.prod-steps i:is([data-status="failed"],[data-status="cancelled"]) { background:#e04f5f; }
+.prod-steps i[data-status="paused"] { background:#e29a24; }
 .prod-date { color:var(--ink-soft); }
 .prod-drawer { --drawer-width:510px; }
 .prod-drawer[open] { display:flex; flex-direction:column; }

@@ -69,9 +69,19 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
-.resources { display: grid; gap: 8px; padding: 14px; border: 1px solid #8996aa55; border-radius: 10px; font-size: 14px; overflow-wrap: anywhere; }
+.resources {
+  display: grid;
+  gap: 8px;
+  margin-top: 12px;
+  padding: 14px 16px;
+  background: var(--surface-soft);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  font-size: 13.5px;
+  overflow-wrap: anywhere;
+}
 header { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
 header button { margin-left: auto; }
-small { opacity: .8; }
-.warn { color: #c27616; font-weight: 600; }
+small { color: var(--ink-soft); font-size: 12px; line-height: 1.5; }
+.warn { color: #b8750b; font-weight: 600; }
 </style>

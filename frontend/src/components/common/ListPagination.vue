@@ -64,9 +64,11 @@ function jump() {
   justify-content: flex-end;
   gap: 8px 16px;
   border-top: 1px solid var(--line);
-  padding-top: 8px;
+  padding-top: 10px;
   color: var(--ink-soft);
   font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  user-select: none;
 }
 .list-pagination-leading {
   margin-inline-end: auto;
@@ -78,16 +80,17 @@ function jump() {
 }
 .list-pagination-controls :is(button, input, select) {
   min-height: 34px;
-  border: 1px solid var(--line);
+  border: 1px solid var(--line-strong);
   border-radius: 8px;
   background-color: var(--surface);
   color: var(--ink);
   font: inherit;
+  transition: border-color .14s ease, background-color .14s ease, color .14s ease;
 }
-.list-pagination-controls select { padding-inline-start: 8px; }
-.list-pagination-controls input { width: 56px; padding: 4px; text-align: center; }
-.list-pagination-controls button { display: inline-grid; place-items: center; min-width: 34px; padding: 4px 8px; }
-.list-pagination-controls button:hover:not(:disabled) { border-color: var(--primary); background-color: var(--primary-soft); }
+.list-pagination-controls select { padding-inline-start: 10px; }
+.list-pagination-controls input { width: 54px; padding: 4px 6px; text-align: center; }
+.list-pagination-controls button { display: inline-grid; place-items: center; min-width: 34px; padding: 4px 9px; font-weight: 600; }
+.list-pagination-controls button:hover:not(:disabled) { border-color: #9bb6e4; background-color: var(--primary-soft); color: var(--primary); }
 .list-pagination-controls :disabled { opacity: .55; cursor: not-allowed; }
 .list-pagination-controls :focus-visible { outline: 2px solid var(--primary); outline-offset: 1px; }
 </style>

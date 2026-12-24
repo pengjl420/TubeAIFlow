@@ -967,8 +967,8 @@ onBeforeUnmount(() => {
     </header>
 
     <div id="voice-results" ref="historyPanel" class="taf-list-scroll" role="tabpanel" :aria-labelledby="`voice-results-status-${statusFilter}`" tabindex="0">
-      <div v-if="!lastUpdatedAt && tasks.length && loading" role="status">正在核对上次保存的配音记录…</div>
-      <div v-if="searchError" role="status">{{ searchError }}</div>
+      <div v-if="!lastUpdatedAt && tasks.length && loading" class="taf-sync-banner" role="status">正在核对上次保存的配音记录…</div>
+      <div v-if="searchError" class="taf-sync-banner is-warning" role="status">{{ searchError }}</div>
       <div v-if="taskError" class="inline-message warning" role="status">
         <span>{{ lastUpdatedAt || tasks.length ? '刷新失败，正在显示上次获取的记录。' : '暂时无法加载生成记录。' }} {{ taskError }}</span>
         <button class="voice-button" type="button" :disabled="loading" @click="refreshTasks(true)">
@@ -980,7 +980,10 @@ onBeforeUnmount(() => {
         action="创建第一个计划" @action="openPlanDrawer()">
         选择音色并粘贴逐字稿，生成后可在这里试听配音、下载音频和字幕。
       </ListEmpty>
-      <div v-else-if="tasks.length && !pagedTasks.length" class="empty" role="status">没有符合筛选条件的配音任务。<button type="button" @click="clearFilters">清除全部筛选</button></div>
+      <div v-else-if="tasks.length && !pagedTasks.length" class="empty" role="status">
+        <span>没有符合筛选条件的配音任务。</span>
+        <button class="voice-button compact" type="button" @click="clearFilters">清除全部筛选</button>
+      </div>
       <div v-else class="task-list" :inert="!lastUpdatedAt">
         <article v-for="task in pagedTasks" :key="task.id" class="task-card" :class="{ selected: taskDrawerId === task.id, checked: isTaskSelected(task.id) }">
           <header class="task-heading">
@@ -1363,7 +1366,8 @@ onBeforeUnmount(() => {
       </template>
     </dialog>
     <ReleaseDateDialog ref="releaseDateDialog" :save="saveTaskDate" />
-    <dialog ref="renameDialog" class="task-rename-dialog" aria-labelledby="task-rename-title" @cancel.prevent="closeRename">
+    <dialog ref="renameDialog" class="task-rename-dialog" aria-labelledby="task-rename-title"
+      @cancel.prevent="closeRename" @click.self="isDrawerBackdropClick($event) && closeRename()">
       <form @submit.prevent="saveTaskName">
         <h2 id="task-rename-title">重命名配音任务</h2>
         <label for="task-rename-input">任务名称</label>
@@ -1458,13 +1462,18 @@ onBeforeUnmount(() => {
 .task-rename-dialog {
   background: #fff;
   border: 1px solid var(--voice-border);
-  border-radius: 12px;
+  border-radius: 16px;
+  box-shadow: 0 24px 64px rgba(15, 23, 42, 0.22);
   box-sizing: border-box;
   color: var(--voice-text);
   padding: 24px;
   width: min(420px, calc(100% - 32px));
 }
-.task-rename-dialog::backdrop { background: #19294455; }
+.task-rename-dialog::backdrop {
+  background: rgba(15, 23, 42, 0.4);
+  backdrop-filter: blur(3px);
+  -webkit-backdrop-filter: blur(3px);
+}
 .task-rename-dialog form { display: grid; gap: 12px; }
 .task-rename-dialog h2 { font-size: 20px; margin: 0 0 4px; }
 .task-rename-dialog p { margin: 0; }
@@ -1786,12 +1795,27 @@ onBeforeUnmount(() => {
 .inline-message { align-items: center; border: 1px solid #f0d4a8; border-radius: 8px; display: flex; font-size: 13px; gap: 8px; justify-content: space-between; margin-block: 8px; overflow-wrap: anywhere; padding: 9px 12px; }
 .warning { background: #fff8ed; color: #79501c; }
 
-.empty { background: #f5f8fc; border-radius: 10px; color: var(--voice-muted); font-size: 14px; padding: 30px 14px; text-align: center; }
-.task-list { align-items: start; display: grid; gap: 10px; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.empty {
+  align-items: center;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-card);
+  color: var(--voice-muted);
+  display: flex;
+  flex-wrap: wrap;
+  font-size: 14px;
+  gap: 12px;
+  justify-content: center;
+  padding: 28px 18px;
+  text-align: center;
+}
+.task-list { align-items: start; display: grid; gap: 12px; grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .task-card {
   background: #fff;
   border: 1px solid var(--voice-border);
   border-radius: 14px;
+  box-shadow: 0 2px 8px rgba(15, 23, 42, .03);
   container-type: inline-size;
   display: flex;
   flex-direction: column;
@@ -1799,9 +1823,14 @@ onBeforeUnmount(() => {
   min-width: 0;
   padding: var(--voice-panel-padding);
   position: relative;
+  transition: border-color .15s ease, box-shadow .15s ease, background-color .15s ease;
 }
-.task-card.selected { border-color: var(--voice-accent); }
-.task-card.checked { border-color: #93b4e5; background: #f8fbff; }
+.task-card:hover {
+  border-color: #c5d6ec;
+  box-shadow: 0 6px 18px rgba(15, 23, 42, .06);
+}
+.task-card.selected { border-color: var(--voice-accent); box-shadow: 0 0 0 1px rgba(7, 91, 245, .14), 0 6px 18px rgba(7, 91, 245, .08); }
+.task-card.checked { border-color: #93b4e5; background: #f4f8ff; }
 .task-card:has(.task-menu-items) { z-index: 1; }
 .task-heading { align-items: flex-start; display: flex; flex-wrap: wrap; gap: 8px 12px; justify-content: space-between; }
 .task-select { align-items: center; cursor: pointer; display: inline-flex; flex: none; padding-top: 3px; }

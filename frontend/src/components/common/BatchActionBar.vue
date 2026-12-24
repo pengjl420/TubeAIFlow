@@ -114,11 +114,14 @@ onUnmounted(() => {
   padding: 8px 10px 8px 16px;
   border: 1px solid #b8d0ff;
   border-radius: 14px;
-  background: var(--surface);
+  background: rgba(255, 255, 255, 0.96);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
   box-shadow:
-    0 12px 28px rgba(15, 23, 42, 0.14),
-    0 2px 8px rgba(21, 88, 187, 0.1);
+    0 14px 32px rgba(15, 23, 42, 0.14),
+    0 2px 8px rgba(7, 91, 245, 0.1);
   font-size: 13px;
+  user-select: none;
 }
 
 .taf-batch-left,

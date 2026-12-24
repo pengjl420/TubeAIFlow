@@ -42,11 +42,11 @@ onMounted(() => void checkTools())
       <p>路径留空时，优先在项目工具目录查找，再从系统 PATH 查找。FFmpeg 使用系统设置中的配置。</p>
       <label><span>yt-dlp</span><input v-model.trim="ytDlpPath" :disabled="busy" placeholder="yt-dlp 的完整路径" /></label>
       <label><span>Deno</span><input v-model.trim="denoPath" :disabled="busy" placeholder="deno 的完整路径" /></label>
-      <p v-if="busy" role="status">正在检测下载工具…</p>
+      <p v-if="busy" class="tool-status" role="status">正在检测下载工具…</p>
       <template v-else>
-        <p v-if="saved" role="status">下载工具路径已保存。</p>
-        <p v-if="error || tools?.error" class="tool-error" role="alert">{{ error || tools?.error }}</p>
-        <p v-else-if="tools" role="status">已就绪 · yt-dlp {{ tools.yt_dlp_version }} · {{ tools.deno_version }}</p>
+        <p v-if="saved" class="tool-status is-ok" role="status">下载工具路径已保存。</p>
+        <p v-if="error || tools?.error" class="tool-status is-error" role="alert">{{ error || tools?.error }}</p>
+        <p v-else-if="tools" class="tool-status is-ok" role="status">已就绪 · yt-dlp {{ tools.yt_dlp_version }} · {{ tools.deno_version }}</p>
       </template>
       <div class="tool-actions">
         <RouterLink to="/settings/diagnostics">FFmpeg 诊断</RouterLink>
@@ -60,7 +60,35 @@ onMounted(() => void checkTools())
 <style scoped>
 .download-tools { max-width: 790px; }
 .download-tools h3, .download-tools p { margin: 0; }
-.tool-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; }
-.tool-actions a { color: var(--primary); }
-.tool-error { color: var(--danger); }
+.download-tools > p { color: var(--ink-soft); font-size: 13px; line-height: 1.6; }
+.tool-status {
+  padding: 9px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--surface-soft);
+  color: var(--ink-soft);
+  font-size: 13px;
+}
+.tool-status.is-ok {
+  border-color: #bfe8d5;
+  background: #edf9f3;
+  color: #146344;
+}
+.tool-status.is-error {
+  border-color: #f2cbd2;
+  background: #fff2f4;
+  color: #a61f38;
+}
+.tool-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+  margin-top: 4px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+  font-size: 13px;
+}
+.tool-actions a { color: var(--primary); font-weight: 600; }
+.tool-actions a:hover { text-decoration: underline; }
 </style>

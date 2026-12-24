@@ -13,11 +13,11 @@ import CloudGenerationSettings from '../../components/common/CloudGenerationSett
 <style scoped>
 .gpu-page {
   max-width: 1320px;
-  margin: auto;
+  margin: 0 auto;
   display: grid;
   grid-template-columns: minmax(0, 1fr);
-  gap: 12px;
-  padding: 0 24px 24px;
+  gap: 14px;
+  padding: 0 4px 28px;
 }
 
 @media (max-width: 680px) {

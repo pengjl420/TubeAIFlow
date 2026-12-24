@@ -2093,10 +2093,10 @@ onMounted(() => {
   align-items: center;
   justify-content: center;
   gap: 6px;
-  min-height: 36px;
+  min-height: 38px;
   padding: 0 13px;
   border: 1px solid transparent;
-  border-radius: var(--radius-sm);
+  border-radius: 8px;
   font-size: 13px;
   font-weight: 600;
   line-height: 1;
@@ -2119,7 +2119,7 @@ onMounted(() => {
 }
 
 .ch-btn.icon-only {
-  width: 36px;
+  width: 38px;
   padding: 0;
 }
 

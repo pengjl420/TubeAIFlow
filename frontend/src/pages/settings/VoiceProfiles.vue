@@ -1371,6 +1371,7 @@ onBeforeUnmount(() => {
   background: var(--primary);
   border: 1px solid var(--primary);
   border-radius: 8px;
+  box-shadow: 0 1px 2px rgba(7, 91, 245, 0.18);
   color: #fff;
   display: inline-flex;
   font-size: 13px;
@@ -1379,6 +1380,8 @@ onBeforeUnmount(() => {
   justify-content: center;
   min-height: 38px;
   padding: 7px 14px;
+  transition: background-color .14s ease, border-color .14s ease, box-shadow .14s ease;
+  user-select: none;
   white-space: nowrap;
 }
 
@@ -1386,6 +1389,7 @@ onBeforeUnmount(() => {
 .drawer-actions .save:hover:enabled {
   background: var(--primary-hover);
   border-color: var(--primary-hover);
+  box-shadow: 0 4px 12px rgba(7, 91, 245, 0.24);
 }
 
 .clear-filters,
@@ -1446,9 +1450,9 @@ onBeforeUnmount(() => {
 /* Table Card (6 balanced columns, zero horizontal scroll on desktop) */
 .voice-table-card {
   background: #fff;
-  border: 1px solid #dfe5ef;
-  border-radius: 12px;
-  box-shadow: 0 2px 6px rgba(23, 43, 77, 0.04);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-card);
   overflow: hidden;
 }
 
@@ -1462,13 +1466,14 @@ onBeforeUnmount(() => {
 }
 
 .voice-table-head {
-  background: #f7f9fc;
-  border-bottom: 1px solid #e7ecf4;
+  background: var(--surface-soft);
+  border-bottom: 1px solid var(--line);
   color: var(--ink-soft);
-  font-size: 12px;
+  font-size: 12.5px;
   font-weight: 650;
   position: sticky;
   top: 0;
+  user-select: none;
   z-index: 1;
 }
 

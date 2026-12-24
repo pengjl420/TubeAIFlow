@@ -923,13 +923,14 @@ const tabId = (id: string | null) => `standard-prompt-tab-${id ?? 'all'}`
 .prompt-tabs button:focus-visible { outline-offset: -3px; }
 .prompt-tabs span { border-radius: 6px; padding-inline: 6px; background: var(--surface-soft); font-size: 11px; }
 .prompt-tabs button[aria-selected=true] span { background: var(--primary-soft); }
-.prompt-button { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 36px; border: 1px solid var(--line); border-radius: var(--radius-sm); padding: 0 12px; background: var(--surface); color: var(--ink); font-weight: 650; white-space: nowrap; }
-.prompt-button:hover:not(:disabled) { background: var(--surface-soft); border-color: var(--line-strong); }
-.prompt-button.accent { background: var(--primary); border-color: var(--primary); color: white; }
-.prompt-button.accent:hover:not(:disabled) { background: var(--primary-hover); border-color: var(--primary-hover); }
+.prompt-button { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 38px; border: 1px solid var(--line-strong); border-radius: 8px; padding: 0 13px; background: var(--surface); color: var(--ink); font-size: 13px; font-weight: 600; white-space: nowrap; user-select: none; transition: background-color .14s ease, border-color .14s ease, color .14s ease, box-shadow .14s ease; }
+.prompt-button:hover:not(:disabled) { background: #f5f8ff; border-color: #9bb6e4; color: var(--primary); }
+.prompt-button.accent { background: var(--primary); border-color: var(--primary); color: white; box-shadow: 0 1px 2px rgba(7, 91, 245, 0.18); }
+.prompt-button.accent:hover:not(:disabled) { background: var(--primary-hover); border-color: var(--primary-hover); color: white; box-shadow: 0 4px 12px rgba(7, 91, 245, 0.24); }
 .prompt-button.danger, .category-error { color: #b42737; }
-.prompt-page > .prompt-workspace { flex: 1 1 0; min-height: 0; display: grid; grid-template-columns: minmax(220px, 304px) minmax(0, 1fr); align-items: stretch; gap: 20px; overflow: hidden; }
-.prompt-panel { min-width: 0; min-height: 0; background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius-lg); }
+.prompt-button.danger:hover:not(:disabled) { background: #fff1f2; border-color: #e8aab5; color: #93162e; }
+.prompt-page > .prompt-workspace { flex: 1 1 0; min-height: 0; display: grid; grid-template-columns: minmax(220px, 304px) minmax(0, 1fr); align-items: stretch; gap: 18px; overflow: hidden; }
+.prompt-panel { min-width: 0; min-height: 0; background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius-lg); box-shadow: var(--shadow-card); }
 .panel-heading { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; min-height: 58px; padding: 12px 17px; border-bottom: 1px solid var(--line); }
 .prompt-panel h2 { margin: 0; font-size: 17px; }
 .prompt-list-panel { display: grid; grid-template-rows: auto minmax(0, 1fr); height: 100%; overflow: hidden; }
@@ -986,9 +987,9 @@ const tabId = (id: string | null) => `standard-prompt-tab-${id ?? 'all'}`
 .prompt-footer small.is-dirty, .category-summary.is-dirty { color: #855500; }
 .prompt-empty { display: flex; flex-direction: column; align-items: center; justify-content: center; height: 100%; padding: 46px 15px; text-align: center; }
 .prompt-empty p { margin: 6px 0 15px; }
-.category-dialog { width: min(520px, calc(100% - 28px)); max-height: min(640px, calc(100% - 28px)); padding: 0; overflow: hidden; border: 1px solid var(--line); border-radius: var(--radius-lg); background: var(--surface); color: var(--ink); box-shadow: 0 20px 70px #152b5340; }
+.category-dialog { width: min(520px, calc(100% - 28px)); max-height: min(640px, calc(100% - 28px)); padding: 0; overflow: hidden; border: 1px solid var(--line); border-radius: 16px; background: var(--surface); color: var(--ink); box-shadow: 0 24px 68px rgba(15, 23, 42, 0.24); }
 .category-dialog[open] { display: flex; flex-direction: column; }
-.category-dialog::backdrop { background: #1b2c4c55; }
+.category-dialog::backdrop { background: rgba(15, 23, 42, 0.4); backdrop-filter: blur(3px); -webkit-backdrop-filter: blur(3px); }
 .category-header { flex-shrink: 0; display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; padding: 18px 20px 14px; border-bottom: 1px solid var(--line); }
 .category-header h2 { margin: 0; font-size: 17px; }
 .category-note { margin: 4px 0 0; font-size: 13px; }

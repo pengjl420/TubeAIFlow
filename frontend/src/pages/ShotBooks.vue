@@ -10,6 +10,7 @@ import ReleaseDateFilter from '../components/common/ReleaseDateFilter.vue'
 import SearchField from '../components/common/SearchField.vue'
 import { useBatchSelection } from '../composables/useBatchSelection'
 import { compareByReleaseDate, matchesReleaseDate } from '../utils/releaseDate'
+import { isDrawerBackdropClick } from '../utils/dialog'
 import { formatDuration } from '../utils/time'
 import { onBeforeRouteLeave, onBeforeRouteUpdate, useRoute, useRouter } from 'vue-router'
 import ShotBookLibrary from '../components/common/ShotBookLibrary.vue'
@@ -1272,7 +1273,7 @@ async function removeSelectedBooks() {
       <p v-if="deleting || deleteFeedback" class="notice" role="status">{{ deleting ? '正在删除…' : deleteFeedback }}</p>
       <p v-if="error" role="alert" class="shot-error">{{ error }}</p>
       <button v-if="error && !book && !loading" @click="refresh">重新读取</button>
-      <p v-if="!bookId && !initialized && books.length && loading" role="status">正在核对上次保存的分镜记录…</p>
+      <p v-if="!bookId && !initialized && books.length && loading" class="taf-sync-banner" role="status">正在核对上次保存的分镜记录…</p>
       <ShotBookLibrary v-if="!bookId" @import-book="importOpen = true" @reset-filters="clearBookFilters"
         @create-batch="openQuickBatchDrawer"
         @toggle-item="toggleBookSelection" @toggle-page="toggleBookPage"
@@ -1330,7 +1331,9 @@ async function removeSelectedBooks() {
       @retry-production-link="quickBatchBook && loadQuickProductionLink(quickBatchBook.book.id)"
       @clear-error="quickBatchResult = ''"
     />
-    <dialog v-if="resolutionTargetBook" :key="resolutionTargetBook.book.id" ref="resolutionDialog" class="rename-dialog" aria-labelledby="resolution-title" @cancel="savingResolution && $event.preventDefault()">
+    <dialog v-if="resolutionTargetBook" :key="resolutionTargetBook.book.id" ref="resolutionDialog" class="rename-dialog" aria-labelledby="resolution-title"
+      @cancel="savingResolution && $event.preventDefault()"
+      @click.self="!savingResolution && isDrawerBackdropClick($event) && resolutionDialog?.close()">
       <form @submit.prevent="saveResolution" @input="resolutionError = ''">
         <h2 id="resolution-title">项目视频分辨率</h2>
         <select v-model="preset" aria-label="视频分辨率" autofocus>
@@ -1352,7 +1355,8 @@ async function removeSelectedBooks() {
         </div>
       </form>
     </dialog>
-    <dialog ref="renameDialog" class="rename-dialog" aria-labelledby="rename-book-title" @cancel.prevent="closeRename">
+    <dialog ref="renameDialog" class="rename-dialog" aria-labelledby="rename-book-title"
+      @cancel.prevent="closeRename" @click.self="isDrawerBackdropClick($event) && closeRename()">
       <form @submit.prevent="saveBookName">
         <h2 id="rename-book-title">修改分镜文档名称</h2>
         <label for="rename-book-input">文档名称</label>
@@ -1772,8 +1776,21 @@ button:disabled { opacity: .52; cursor: default; }
 .resolution-link { font: inherit; color: var(--ink); background: var(--surface); border: 1px solid var(--line); border-radius: 6px; padding: 3px 8px; cursor: pointer; }
 .resolution-size { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
 .resolution-size input, .rename-dialog select { box-sizing: border-box; width: 100%; padding: 8px; }
-.rename-dialog { width: min(420px, calc(100% - 32px)); box-sizing: border-box; padding: 24px; border: 1px solid var(--line); border-radius: 12px; background: var(--surface); color: var(--ink); }
-.rename-dialog::backdrop { background: #19253745; }
+.rename-dialog {
+  width: min(420px, calc(100% - 32px));
+  box-sizing: border-box;
+  padding: 24px;
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  background: var(--surface);
+  color: var(--ink);
+  box-shadow: 0 24px 64px rgba(15, 23, 42, 0.22);
+}
+.rename-dialog::backdrop {
+  background: rgba(15, 23, 42, 0.4);
+  backdrop-filter: blur(3px);
+  -webkit-backdrop-filter: blur(3px);
+}
 .rename-dialog form { display: grid; gap: 12px; }
 .rename-dialog h2 { margin: 0 0 4px; font-size: 20px; }
 .rename-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 4px; }
@@ -1787,7 +1804,8 @@ button:disabled { opacity: .52; cursor: default; }
 .workspace-toolbar { display: flex; flex: 0 0 100%; align-items: center; gap: 8px; min-width: 0; }
 .workspace-toolbar > button { flex: none; white-space: nowrap; }
 .workspace-nav { display: flex; flex: 1; gap: 4px; min-width: 0; overflow-x: auto; scrollbar-width: thin; }
-.workspace-nav button { flex: none; min-height: 36px; padding: 5px 10px; border: 0; border-radius: 7px; background: transparent; color: var(--ink-soft); font-size: 13px; font-weight: 600; white-space: nowrap; }
+.workspace-nav button { flex: none; min-height: 36px; padding: 5px 11px; border: 0; border-radius: 8px; background: transparent; color: var(--ink-soft); font-size: 13px; font-weight: 600; white-space: nowrap; transition: background-color .14s ease, color .14s ease; }
+.workspace-nav button:hover:not([aria-selected=true]) { background: var(--surface-soft); color: var(--ink); }
 .workspace-nav button[aria-selected=true] { background: var(--primary-soft); color: var(--primary); }
 .workspace-nav button:focus-visible { outline-offset: -2px; }
 .subnav button[aria-pressed=true] { background: var(--primary-soft); border-color: #bdd1ff; color: #1747a7; }

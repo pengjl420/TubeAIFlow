@@ -96,22 +96,31 @@ const releaseDateDialog = ref<InstanceType<typeof ReleaseDateDialog>>()
           <span class="book-action" aria-hidden="true"><span>打开工作区</span><ChevronRight :size="16" /></span>
       </li>
     </ul>
-    <p v-else class="empty" role="status">没有匹配的分镜文档。<button type="button" @click="$emit('resetFilters')">清除全部筛选</button></p>
+    <p v-else class="empty" role="status">
+      <span>没有匹配的分镜文档。</span>
+      <button type="button" class="reset-filter-btn" @click="$emit('resetFilters')">清除全部筛选</button>
+    </p>
   </section>
   <ReleaseDateDialog ref="releaseDateDialog" :save="saveReleaseDate" />
 </template>
 
 <style scoped>
 small { color: var(--ink-soft); }
-.panel { min-width: 0; background: var(--surface); border: 1px solid var(--line); border-radius: 12px; }
-.book-library { container-type: inline-size; padding: 0; }
-.empty { padding: 10px 18px; color: var(--ink-soft); }
+.panel { min-width: 0; background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius-lg); box-shadow: var(--shadow-card); }
+.book-library { container-type: inline-size; padding: 0; overflow: hidden; }
+.empty { display: flex; align-items: center; justify-content: center; flex-wrap: wrap; gap: 10px; margin: 0; padding: 24px 18px; color: var(--ink-soft); font-size: 14px; }
+.reset-filter-btn { min-height: 32px; padding: 4px 12px; border: 1px solid var(--line-strong); border-radius: 8px; background: var(--surface); color: var(--ink); font-size: 13px; font-weight: 600; transition: border-color .14s ease, color .14s ease, background-color .14s ease; }
+.reset-filter-btn:hover { border-color: var(--primary); background: var(--primary-soft); color: var(--primary); }
 .book-list { list-style: none; padding: 0; margin: 0; }
 .book-list li { border-top: 1px solid var(--line); }
 .book-row, .book-columns { display: grid; grid-template-columns: 24px minmax(0, 2fr) 88px 64px minmax(0, 1fr) minmax(44px, .5fr) minmax(84px, .7fr) 96px; align-items: center; gap: 14px; padding: 13px 18px; }
-.book-columns { position: sticky; top: 0; z-index: 1; border-radius: 11px 11px 0 0; font-size: 13px; font-weight: 600; background: var(--surface-soft); color: var(--ink-soft); }
-.book-row { position: relative; isolation: isolate; }
-.book-row.selected { background: var(--primary-soft); }
+.book-columns { position: sticky; top: 0; z-index: 1; border-radius: 12px 12px 0 0; font-size: 12.5px; font-weight: 650; background: var(--surface-soft); color: var(--ink-soft); user-select: none; }
+.book-row { position: relative; isolation: isolate; transition: background-color .13s ease, box-shadow .13s ease; }
+.book-row:hover { background: #f6f9ff; }
+.book-row.selected { background: #eaf1ff; box-shadow: inset 3px 0 0 var(--primary); }
+.book-row.selected:hover { background: #e2ecff; }
+.book-row:hover .book-action svg { transform: translateX(2px); }
+.book-action svg { transition: transform .15s ease; }
 .book-select { position: relative; z-index: 1; display: inline-flex; align-items: center; justify-content: center; cursor: pointer; }
 .book-select input { width: 16px; height: 16px; margin: 0; accent-color: var(--primary); cursor: pointer; }
 .book-name { color: var(--ink); text-decoration: none; }
@@ -119,7 +128,6 @@ small { color: var(--ink-soft); }
 .book-name:focus-visible::after { outline: 2px solid var(--primary); outline-offset: -2px; }
 .book-row:last-child, .book-row:last-child .book-name::after { border-radius: 0 0 12px 12px; }
 .book-release { position: relative; z-index: 1; justify-self: start; }
-.book-row:hover { background: var(--primary-soft); }
 .book-name, .book-action { display: flex; align-items: center; gap: 10px; min-width: 0; }
 .book-row-text { display: grid; gap: 4px; min-width: 0; overflow-wrap: anywhere; }
 .book-icon { display: grid; place-items: center; width: 39px; height: 39px; flex: none; color: var(--primary); background: var(--primary-soft); border-radius: 8px; }

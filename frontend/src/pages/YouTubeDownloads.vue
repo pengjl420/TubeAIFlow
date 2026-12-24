@@ -3,6 +3,7 @@ import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { Download, Download as EmptyIcon, FolderOpen, Plus, RefreshCw, X } from 'lucide-vue-next'
 import ListEmpty from '../components/common/ListEmpty.vue'
 import ListPagination from '../components/common/ListPagination.vue'
+import ListSkeleton from '../components/common/ListSkeleton.vue'
 import ListStatusTabs from '../components/common/ListStatusTabs.vue'
 import SearchField from '../components/common/SearchField.vue'
 import {
@@ -276,22 +277,30 @@ onUnmounted(() => {
       </header>
       <div id="download-results" ref="listViewport" class="taf-list-scroll download-results" tabindex="0"
         role="tabpanel" :aria-labelledby="`download-results-status-${statusFilter}`">
-        <details class="tool-notice">
-          <summary>下载登录态{{ tools?.firefox_session ? '（已启用）' : '' }}</summary>
-          <p>请在本机 Firefox 的默认配置中打开 <a href="https://www.youtube.com/" target="_blank" rel="noopener noreferrer">YouTube</a> 并登录。启用后，下载工具会读取该浏览器的 Cookie，新开始和重试的任务将使用此账号。</p>
-          <button type="button" :disabled="!tools || savingSession" @click="toggleSession">
-            {{ tools?.firefox_session ? '停用 Firefox 登录态' : '启用 Firefox 登录态' }}
-          </button>
+        <details class="session-disclosure">
+          <summary>
+            <span>下载登录态</span>
+            <span class="session-badge" :class="{ active: tools?.firefox_session }">
+              {{ tools?.firefox_session ? '已启用' : '未启用' }}
+            </span>
+          </summary>
+          <div class="session-disclosure-body">
+            <p>请在本机 Firefox 的默认配置中打开 <a href="https://www.youtube.com/" target="_blank" rel="noopener noreferrer">YouTube</a> 并登录。启用后，下载工具会读取该浏览器的 Cookie，新开始和重试的任务将使用此账号。</p>
+            <button type="button" class="download-button row-button" :disabled="!tools || savingSession" @click="toggleSession">
+              {{ tools?.firefox_session ? '停用 Firefox 登录态' : '启用 Firefox 登录态' }}
+            </button>
+          </div>
         </details>
         <p v-if="listError" class="list-message error" role="alert">{{ listError }}</p>
-        <p v-if="loading && !tasks.length" class="list-message" role="status">正在读取下载记录…</p>
+        <ListSkeleton v-if="loading && !tasks.length" label="正在读取下载记录…" />
         <ListEmpty v-else-if="!tasks.length && !listError" :icon="EmptyIcon" title="还没有下载记录"
           action="添加视频链接" @action="openDownloadDrawer">
           每行粘贴一个 YouTube 视频链接，一次最多添加 100 条，按顺序下载。
         </ListEmpty>
-        <p v-else-if="tasks.length && !matchingTasks.length" class="list-message" role="status">
-          没有匹配的下载记录。<button type="button" @click="clearFilters">清除全部筛选</button>
-        </p>
+        <div v-else-if="tasks.length && !matchingTasks.length" class="list-message-card" role="status">
+          <span>没有匹配的下载记录。</span>
+          <button type="button" class="download-button row-button" @click="clearFilters">清除全部筛选</button>
+        </div>
         <div v-if="matchingTasks.length" class="taf-card download-table">
           <table aria-labelledby="downloads-title" :aria-busy="loading || refreshing">
             <thead>
@@ -327,16 +336,18 @@ onUnmounted(() => {
                 <td class="timestamp">{{ formatDateTime(task.started_at) }}</td>
                 <td class="timestamp">{{ formatDateTime(task.completed_at) }}</td>
                 <td class="timestamp">{{ formatDuration(task.elapsed_seconds) }}</td>
-                <td class="actions">
-                  <button v-if="task.status === 'queued' || task.status === 'running'" class="download-button row-button" type="button"
-                    :disabled="!!busyTask" @click="operate(task, 'cancel')">取消</button>
-                  <button v-if="['failed', 'cancelled', 'interrupted'].includes(task.status)" class="download-button row-button" type="button"
-                    :disabled="!!busyTask || !toolsReady" @click="operate(task, 'retry')">重试</button>
-                  <button v-if="task.status === 'completed'" class="download-button row-button" type="button"
-                    :disabled="!!busyTask" @click="operate(task, 'open-folder')">
-                    <FolderOpen :size="14" aria-hidden="true" />
-                    打开文件夹
-                  </button>
+                <td class="download-actions">
+                  <div class="download-action-group">
+                    <button v-if="task.status === 'queued' || task.status === 'running'" class="download-button row-button" type="button"
+                      :disabled="!!busyTask" @click="operate(task, 'cancel')">取消</button>
+                    <button v-if="['failed', 'cancelled', 'interrupted'].includes(task.status)" class="download-button row-button" type="button"
+                      :disabled="!!busyTask || !toolsReady" @click="operate(task, 'retry')">重试</button>
+                    <button v-if="task.status === 'completed'" class="download-button row-button" type="button"
+                      :disabled="!!busyTask" @click="operate(task, 'open-folder')">
+                      <FolderOpen :size="14" aria-hidden="true" />
+                      打开文件夹
+                    </button>
+                  </div>
                 </td>
               </tr>
             </tbody>
@@ -407,29 +418,93 @@ onUnmounted(() => {
 .download-page :is(.download-button, .taf-list-action):disabled { opacity: .55; cursor: not-allowed; }
 .download-page .icon-button { width: 38px; padding: 0; }
 .download-page .row-button { min-height: 32px; padding: 4px 9px; }
-.tool-notice, .form-message { padding: 8px 12px; border-radius: 8px; background: var(--surface-soft); }
-.download-results > details { margin-bottom: 12px; background: white; border: 1px solid var(--line); }
-.download-results summary { cursor: pointer; color: var(--ink-soft); }
+.tool-notice, .form-message { padding: 9px 12px; border-radius: 9px; background: var(--surface-soft); }
+.session-disclosure {
+  margin-bottom: 12px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  font-size: 13px;
+  overflow: hidden;
+}
+.session-disclosure summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 14px;
+  cursor: pointer;
+  color: var(--ink);
+  font-weight: 600;
+  user-select: none;
+  transition: background-color .14s ease;
+}
+.session-disclosure summary:hover { background: var(--surface-soft); }
+.session-badge {
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--surface-soft);
+  color: var(--ink-soft);
+  font-size: 11.5px;
+  font-weight: 600;
+}
+.session-badge.active { background: var(--success-soft); color: #146344; }
+.session-disclosure-body {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 16px;
+  padding: 10px 14px 12px;
+  border-top: 1px solid var(--line);
+  background: #fafcff;
+}
+.session-disclosure-body p {
+  flex: 1 1 320px;
+  margin: 0;
+  color: var(--ink-soft);
+  line-height: 1.6;
+}
+.session-disclosure-body a { color: var(--primary); font-weight: 600; text-decoration: underline; }
 .tool-notice { background: var(--warning-soft); }
 .tool-notice a { margin-inline-start: 8px; text-decoration: underline; }
 .form-message.error { background: #fff3f3; }
 .task-list { min-width: 0; }
 .download-form p, .list-message { margin: 0; }
 .list-message { color: var(--muted); }
-.download-table { min-width: 900px; }
+.list-message-card {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 12px;
+  padding: 24px 18px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-lg);
+  background: var(--surface);
+  box-shadow: var(--shadow-card);
+  color: var(--ink-soft);
+  font-size: 14px;
+}
+.download-table { min-width: 900px; overflow: hidden; }
 table { width: 100%; border-spacing: 0; font-size: 13px; }
-th, td { text-align: start; padding: 12px; vertical-align: top; }
+th, td { text-align: start; padding: 12px 14px; vertical-align: middle; }
 thead th {
   position: sticky;
   top: 0;
   z-index: 1;
   background: var(--surface-soft);
   color: var(--muted);
+  font-size: 12.5px;
+  font-weight: 650;
+  user-select: none;
 }
 thead th:first-child { border-start-start-radius: 12px; }
 thead th:last-child { border-start-end-radius: 12px; }
-thead th, .actions, .timestamp { white-space: nowrap; }
+thead th, .download-actions, .timestamp { white-space: nowrap; }
+tbody tr { transition: background-color .12s ease; }
+tbody tr:hover { background: #f6f9ff; }
 tbody tr > * { border-top: 1px solid var(--line); }
+.download-action-group { display: inline-flex; align-items: center; gap: 6px; }
 .active-download { background: #f7faff; }
 .video { width: 30%; min-width: 175px; max-width: 320px; overflow-wrap: anywhere; }
 .video-title { display: block; font-weight: 650; }

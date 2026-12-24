@@ -889,11 +889,8 @@ onMounted(() => {
 
 <template>
   <section class="channels-page taf-list-view">
-    <header class="taf-view-heading">
-      <div>
-        <h1>频道管理</h1>
-        <p>独立维护各频道的风格圣经、选题库、结构化提示词槽位与音色绑定，支撑本地 CLI 自动生成 Stage 1。</p>
-      </div>
+    <header class="taf-view-heading taf-compact-heading">
+      <h1 title="独立维护各频道的风格圣经、选题库、结构化提示词槽位与音色绑定，支撑本地 CLI 自动生成 Stage 1。">频道管理</h1>
       <div class="taf-toolbar taf-header-toolbar">
         <input
           ref="importFileInput"
@@ -2092,12 +2089,12 @@ onMounted(() => {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 6px;
-  min-height: 38px;
-  padding: 0 13px;
+  gap: 5px;
+  min-height: 32px;
+  padding: 0 10px;
   border: 1px solid transparent;
-  border-radius: 8px;
-  font-size: 13px;
+  border-radius: 7px;
+  font-size: 12.5px;
   font-weight: 600;
   line-height: 1;
   text-decoration: none;
@@ -2113,13 +2110,13 @@ onMounted(() => {
 }
 
 .ch-btn.sm {
-  min-height: 32px;
-  padding: 0 10px;
+  min-height: 28px;
+  padding: 0 8px;
   font-size: 12px;
 }
 
 .ch-btn.icon-only {
-  width: 38px;
+  width: 32px;
   padding: 0;
 }
 
@@ -2209,8 +2206,8 @@ onMounted(() => {
   flex: 1 1 0;
   min-height: 0;
   display: grid;
-  grid-template-columns: minmax(250px, 300px) minmax(0, 1fr);
-  gap: 16px;
+  grid-template-columns: minmax(215px, 250px) minmax(0, 1fr);
+  gap: 10px;
   align-items: stretch;
   overflow: hidden;
 }

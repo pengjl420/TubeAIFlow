@@ -1352,9 +1352,10 @@ onBeforeUnmount(() => {
 }
 
 .voice-center .voice-toolbar select {
-  border-radius: 8px;
-  font-size: 13px;
-  min-height: 38px;
+  border-radius: 7px;
+  font-size: 12.5px;
+  max-width: 128px;
+  min-height: 32px;
   min-width: 0;
 }
 
@@ -1370,16 +1371,16 @@ onBeforeUnmount(() => {
   align-items: center;
   background: var(--primary);
   border: 1px solid var(--primary);
-  border-radius: 8px;
+  border-radius: 7px;
   box-shadow: 0 1px 2px rgba(7, 91, 245, 0.18);
   color: #fff;
   display: inline-flex;
-  font-size: 13px;
+  font-size: 12.5px;
   font-weight: 650;
-  gap: 6px;
+  gap: 5px;
   justify-content: center;
-  min-height: 38px;
-  padding: 7px 14px;
+  min-height: 32px;
+  padding: 4px 11px;
   transition: background-color .14s ease, border-color .14s ease, box-shadow .14s ease;
   user-select: none;
   white-space: nowrap;
@@ -1403,24 +1404,24 @@ onBeforeUnmount(() => {
   align-items: center;
   background: #fff;
   border: 1px solid #dce3ee;
-  border-radius: 7px;
+  border-radius: 6px;
   color: var(--ink);
   display: inline-flex;
-  font-size: 13px;
+  font-size: 12px;
   gap: 5px;
   justify-content: center;
-  min-height: 34px;
-  padding: 5px 10px;
+  min-height: 28px;
+  padding: 3px 8px;
 }
 
 .voice-toolbar-actions button {
-  min-height: 38px;
+  min-height: 32px;
   white-space: nowrap;
 }
 
 .voice-refresh.icon-only {
   padding: 0;
-  width: 38px;
+  width: 32px;
 }
 
 .icon-button,
@@ -1460,16 +1461,16 @@ onBeforeUnmount(() => {
 .voice-table-row {
   align-items: center;
   display: grid;
-  gap: 14px;
-  grid-template-columns: minmax(0, 2.25fr) minmax(124px, 1.15fr) minmax(0, 1.45fr) 92px 96px 96px;
-  padding: 11px 18px;
+  gap: 10px;
+  grid-template-columns: minmax(0, 2.25fr) minmax(118px, 1.1fr) minmax(0, 1.45fr) 82px 86px 86px;
+  padding: 7px 12px;
 }
 
 .voice-table-head {
   background: var(--surface-soft);
   border-bottom: 1px solid var(--line);
   color: var(--ink-soft);
-  font-size: 12.5px;
+  font-size: 12px;
   font-weight: 650;
   position: sticky;
   top: 0;
@@ -1483,8 +1484,8 @@ onBeforeUnmount(() => {
 
 .voice-center .voice-table-row {
   border-top: 1px solid #edf0f6;
-  font-size: 13px;
-  min-height: 68px;
+  font-size: 12.5px;
+  min-height: 50px;
   transition: background-color 0.14s ease;
 }
 

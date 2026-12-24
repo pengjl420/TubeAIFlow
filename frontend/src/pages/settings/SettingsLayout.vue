@@ -19,26 +19,19 @@ const activeSection = computed(() => {
 
 <template>
   <section class="settings-center settings-design-shell">
-    <h1 class="taf-visually-hidden">系统设置</h1>
     <header class="settings-title taf-view-heading taf-compact-heading">
-      <div class="settings-section-heading">
-        <h2 id="settings-section-title">{{ activeSection.label }}</h2>
-        <p>{{ activeSection.description }}</p>
-      </div>
+      <h1 id="settings-section-title">系统设置</h1>
+      <span class="settings-section-desc">{{ activeSection.description }}</span>
       <div id="settings-header-actions" class="settings-actions"></div>
+      <nav class="taf-list-tabs settings-top-tabs" aria-label="系统设置分类">
+        <RouterLink v-for="item in navigation" :key="item.path" :to="`/settings/${item.path}`" active-class="is-active">
+          <component :is="item.icon" :size="15" :stroke-width="1.9" aria-hidden="true" />
+          <span>{{ item.label }}</span>
+        </RouterLink>
+      </nav>
     </header>
-    <div class="settings-workspace">
-      <aside class="settings-navigation">
-        <nav aria-label="系统设置分类">
-          <RouterLink v-for="item in navigation" :key="item.path" :to="`/settings/${item.path}`" active-class="is-active">
-            <component :is="item.icon" :size="17" :stroke-width="1.8" />
-            <span>{{ item.label }}</span>
-          </RouterLink>
-        </nav>
-      </aside>
-      <div id="settings-content" class="settings-content" tabindex="0" role="region" aria-labelledby="settings-section-title">
-        <RouterView />
-      </div>
+    <div id="settings-content" class="settings-content" tabindex="0" role="region" aria-labelledby="settings-section-title">
+      <RouterView />
     </div>
   </section>
 </template>

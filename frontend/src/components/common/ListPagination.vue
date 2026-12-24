@@ -62,11 +62,11 @@ function jump() {
 .list-pagination {
   flex-wrap: wrap;
   justify-content: flex-end;
-  gap: 8px 16px;
+  gap: 6px 12px;
   border-top: 1px solid var(--line);
-  padding-top: 10px;
+  padding-top: 6px;
   color: var(--ink-soft);
-  font-size: 13px;
+  font-size: 12px;
   font-variant-numeric: tabular-nums;
   user-select: none;
 }
@@ -79,17 +79,17 @@ function jump() {
   margin-inline-start: auto;
 }
 .list-pagination-controls :is(button, input, select) {
-  min-height: 34px;
+  min-height: 28px;
   border: 1px solid var(--line-strong);
-  border-radius: 8px;
+  border-radius: 6px;
   background-color: var(--surface);
   color: var(--ink);
   font: inherit;
   transition: border-color .14s ease, background-color .14s ease, color .14s ease;
 }
-.list-pagination-controls select { padding-inline-start: 10px; }
-.list-pagination-controls input { width: 54px; padding: 4px 6px; text-align: center; }
-.list-pagination-controls button { display: inline-grid; place-items: center; min-width: 34px; padding: 4px 9px; font-weight: 600; }
+.list-pagination-controls select { padding-inline-start: 8px; }
+.list-pagination-controls input { width: 46px; padding: 2px 5px; text-align: center; }
+.list-pagination-controls button { display: inline-grid; place-items: center; min-width: 28px; padding: 2px 7px; font-weight: 600; }
 .list-pagination-controls button:hover:not(:disabled) { border-color: #9bb6e4; background-color: var(--primary-soft); color: var(--primary); }
 .list-pagination-controls :disabled { opacity: .55; cursor: not-allowed; }
 .list-pagination-controls :focus-visible { outline: 2px solid var(--primary); outline-offset: 1px; }

@@ -1226,14 +1226,16 @@ body::-webkit-scrollbar-track,
   border-color: var(--primary);
   box-shadow: 0 1px 2px rgba(7, 91, 245, 0.16);
   color: #ffffff;
-  min-height: 38px;
+  font-size: 13px;
+  min-height: 32px;
+  padding: 5px 12px;
 }
 
 .primary-link:hover,
 .primary-button:hover:not(:disabled) {
   background: var(--primary-hover);
   border-color: var(--primary-hover);
-  box-shadow: 0 6px 16px rgba(7, 91, 245, 0.22);
+  box-shadow: 0 4px 12px rgba(7, 91, 245, 0.22);
   transform: translateY(-1px);
 }
 
@@ -1243,6 +1245,9 @@ body::-webkit-scrollbar-track,
   background: #ffffff;
   border-color: var(--line-strong);
   color: #2b384d;
+  font-size: 12.5px;
+  min-height: 32px;
+  padding: 5px 11px;
 }
 
 .secondary-button:hover:not(:disabled),
@@ -1763,23 +1768,23 @@ input[type='range']::-moz-range-thumb {
 
 /* Shell overrides must remain last: legacy pages still use the original global selectors. */
 @media (min-width: 901px) {
-  .sidebar.taf-sidebar { background: #fff; color: #1a2334; padding: 18px 12px 14px; width: 204px; transition: width 180ms ease, padding 180ms ease; }
-  .app-content.taf-content { margin-left: 204px; transition: margin-left 180ms ease; }
-  .taf-shell.is-sidebar-collapsed .sidebar.taf-sidebar { width: 70px; padding: 18px 10px 14px; }
-  .taf-shell.is-sidebar-collapsed .app-content.taf-content { margin-left: 70px; }
+  .sidebar.taf-sidebar { background: #fff; color: #1a2334; padding: 14px 10px 10px; width: 180px; transition: width 180ms ease, padding 180ms ease; }
+  .app-content.taf-content { margin-left: 180px; transition: margin-left 180ms ease; }
+  .taf-shell.is-sidebar-collapsed .sidebar.taf-sidebar { width: 62px; padding: 14px 8px 10px; }
+  .taf-shell.is-sidebar-collapsed .app-content.taf-content { margin-left: 62px; }
 }
-.brand.taf-brand { gap: 10px; padding: 2px 8px 18px; }
+.brand.taf-brand { gap: 8px; padding: 2px 6px 14px; }
 .brand-mark.taf-brand-mark {
   background: transparent;
   border-radius: 0;
   box-shadow: none;
-  flex: 0 0 30px;
-  height: 30px;
+  flex: 0 0 26px;
+  height: 26px;
   object-fit: contain;
   transform: none;
-  width: 30px;
+  width: 26px;
 }
-.side-nav.taf-side-nav a { border-radius: 8px; color: #445169; font-size: 13.5px; gap: 10px; min-height: 36px; padding: 7px 11px; }
+.side-nav.taf-side-nav a { border-radius: 7px; color: #445169; font-size: 13px; gap: 9px; min-height: 33px; padding: 5px 9px; }
 .side-nav.taf-side-nav a:hover { background: #f3f6fb; color: #075bf5; transform: none; }
 .side-nav.taf-side-nav a.is-active { background: #eef3ff; color: #075bf5; }
 main.taf-main { margin: 0; max-width: none; padding: 25px 26px 50px; width: 100%; }
@@ -1794,7 +1799,7 @@ main.taf-main { margin: 0; max-width: none; padding: 25px 26px 50px; width: 100%
   main.taf-main { padding: 18px 12px 38px; }
   main.taf-main:has(.taf-project-workspace) { padding: 0; }
 }
-.brand.taf-brand > strong { color: #111827; font-size: 18px; letter-spacing: -.025em; }
+.brand.taf-brand > strong { color: #111827; font-size: 16px; letter-spacing: -.025em; }
 @media (max-width: 1450px) and (min-width: 901px) {
   .taf-topbar-status .green,
   .taf-topbar-status .storage { display: none !important; }
@@ -1802,10 +1807,10 @@ main.taf-main { margin: 0; max-width: none; padding: 25px 26px 50px; width: 100%
   .taf-project-metrics { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 }
 
-/* Readability pass: keep dense production screens clear on high-resolution displays. */
+/* Readability pass: compact desktop density for non-fullscreen windows. */
 .taf-main {
-  font-size: 15px;
-  line-height: 1.5;
+  font-size: 13.5px;
+  line-height: 1.45;
 }
 
 @media (max-width: 680px) {

@@ -101,7 +101,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
     <a class="taf-skip-link" href="#main-content" @click.prevent="mainContent?.focus()">跳到页面内容</a>
     <aside class="sidebar taf-sidebar">
       <RouterLink class="brand taf-brand" to="/video-productions" aria-label="前往制作管理">
-        <img class="brand-mark taf-brand-mark" src="/brand/tubeaifolw-logo.png" alt="" width="30" height="30" />
+        <img class="brand-mark taf-brand-mark" src="/brand/tubeaifolw-logo.png" alt="" width="26" height="26" />
         <strong>TubeAiFolw</strong>
       </RouterLink>
       <nav class="side-nav taf-side-nav" aria-label="主导航">
@@ -114,7 +114,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
               :aria-label="`${item.label} (${modKey}${item.shortcut})`"
               :title="`${item.label} (${modKey}${item.shortcut})`"
               @click="navigate">
-              <component :is="item.icon" :size="19" :stroke-width="1.9" aria-hidden="true" />
+              <component :is="item.icon" :size="17" :stroke-width="1.9" aria-hidden="true" />
               <span class="nav-label">{{ item.label }}</span>
               <span class="nav-shortcut" aria-hidden="true">{{ modKey }}{{ item.shortcut }}</span>
             </a>

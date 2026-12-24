@@ -307,10 +307,8 @@ onUnmounted(() => {
               <tr>
                 <th scope="col">视频</th>
                 <th scope="col">状态</th>
-                <th scope="col">创建时间</th>
-                <th scope="col">开始下载时间</th>
-                <th scope="col">下载完成时间</th>
-                <th scope="col">下载用时</th>
+                <th scope="col">时间</th>
+                <th scope="col">用时</th>
                 <th scope="col">操作</th>
               </tr>
             </thead>
@@ -332,9 +330,10 @@ onUnmounted(() => {
                   <small v-else-if="task.status === 'interrupted'">应用关闭时下载未完成，可以重试。</small>
                   <small v-if="taskError?.id === task.id" class="error" role="alert">{{ taskError.message }}</small>
                 </td>
-                <td class="timestamp">{{ formatDateTime(task.created_at) }}</td>
-                <td class="timestamp">{{ formatDateTime(task.started_at) }}</td>
-                <td class="timestamp">{{ formatDateTime(task.completed_at) }}</td>
+                <td class="timestamp" :title="`创建：${formatDateTime(task.created_at)}\n开始：${formatDateTime(task.started_at)}\n完成：${formatDateTime(task.completed_at)}`">
+                  <span>{{ formatDateTime(task.completed_at || task.started_at || task.created_at) }}</span>
+                  <small v-if="task.completed_at || task.started_at" class="sub-time">建于 {{ formatDateTime(task.created_at) }}</small>
+                </td>
                 <td class="timestamp">{{ formatDuration(task.elapsed_seconds) }}</td>
                 <td class="download-actions">
                   <div class="download-action-group">
@@ -417,21 +416,21 @@ onUnmounted(() => {
 .download-page .download-button.primary:hover:not(:disabled) { background: var(--primary-hover); border-color: var(--primary-hover); }
 .download-page :is(.download-button, .taf-list-action):disabled { opacity: .55; cursor: not-allowed; }
 .download-page .icon-button { width: 38px; padding: 0; }
-.download-page .row-button { min-height: 32px; padding: 4px 9px; }
-.tool-notice, .form-message { padding: 9px 12px; border-radius: 9px; background: var(--surface-soft); }
+.download-page .row-button { min-height: 26px; padding: 2px 8px; font-size: 12px; }
+.tool-notice, .form-message { padding: 8px 11px; border-radius: 8px; background: var(--surface-soft); }
 .session-disclosure {
-  margin-bottom: 12px;
+  margin-bottom: 8px;
   background: var(--surface);
   border: 1px solid var(--line);
-  border-radius: 10px;
-  font-size: 13px;
+  border-radius: 9px;
+  font-size: 12.5px;
   overflow: hidden;
 }
 .session-disclosure summary {
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 10px 14px;
+  padding: 7px 12px;
   cursor: pointer;
   color: var(--ink);
   font-weight: 600;
@@ -485,22 +484,23 @@ onUnmounted(() => {
   color: var(--ink-soft);
   font-size: 14px;
 }
-.download-table { min-width: 900px; overflow: hidden; }
-table { width: 100%; border-spacing: 0; font-size: 13px; }
-th, td { text-align: start; padding: 12px 14px; vertical-align: middle; }
+.download-table { min-width: 640px; overflow: hidden; }
+table { width: 100%; border-spacing: 0; font-size: 12.5px; }
+th, td { text-align: start; padding: 7px 10px; vertical-align: middle; }
 thead th {
   position: sticky;
   top: 0;
   z-index: 1;
   background: var(--surface-soft);
   color: var(--muted);
-  font-size: 12.5px;
+  font-size: 12px;
   font-weight: 650;
   user-select: none;
 }
-thead th:first-child { border-start-start-radius: 12px; }
-thead th:last-child { border-start-end-radius: 12px; }
+thead th:first-child { border-start-start-radius: 10px; }
+thead th:last-child { border-start-end-radius: 10px; }
 thead th, .download-actions, .timestamp { white-space: nowrap; }
+.sub-time { display: block; margin-top: 2px; font-size: 11px; }
 tbody tr { transition: background-color .12s ease; }
 tbody tr:hover { background: #f6f9ff; }
 tbody tr > * { border-top: 1px solid var(--line); }

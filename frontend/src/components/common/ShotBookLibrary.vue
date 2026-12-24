@@ -53,7 +53,7 @@ const releaseDateDialog = ref<InstanceType<typeof ReleaseDateDialog>>()
               @change="$emit('toggleItem', item.id, ($event.target as HTMLInputElement).checked)" />
           </label>
           <RouterLink class="book-name" :to="{ path: '/shot-books', query: { book: item.id } }">
-            <span class="book-icon"><FileSpreadsheet :size="20" aria-hidden="true" /></span>
+            <span class="book-icon"><FileSpreadsheet :size="16" aria-hidden="true" /></span>
             <span class="book-row-text">
               <strong :title="item.project_title">{{ item.project_title }}</strong>
               <small>{{ item.workbook_name }}</small>
@@ -113,9 +113,9 @@ small { color: var(--ink-soft); }
 .reset-filter-btn:hover { border-color: var(--primary); background: var(--primary-soft); color: var(--primary); }
 .book-list { list-style: none; padding: 0; margin: 0; }
 .book-list li { border-top: 1px solid var(--line); }
-.book-row, .book-columns { display: grid; grid-template-columns: 24px minmax(0, 2fr) 88px 64px minmax(0, 1fr) minmax(44px, .5fr) minmax(84px, .7fr) 96px; align-items: center; gap: 14px; padding: 13px 18px; }
-.book-columns { position: sticky; top: 0; z-index: 1; border-radius: 12px 12px 0 0; font-size: 12.5px; font-weight: 650; background: var(--surface-soft); color: var(--ink-soft); user-select: none; }
-.book-row { position: relative; isolation: isolate; transition: background-color .13s ease, box-shadow .13s ease; }
+.book-row, .book-columns { display: grid; grid-template-columns: 22px minmax(0, 2fr) 82px 58px minmax(0, 1fr) 48px minmax(78px, .7fr) 78px; align-items: center; gap: 10px; padding: 8px 12px; }
+.book-columns { position: sticky; top: 0; z-index: 1; border-radius: 10px 10px 0 0; font-size: 12px; font-weight: 650; background: var(--surface-soft); color: var(--ink-soft); user-select: none; }
+.book-row { position: relative; isolation: isolate; font-size: 12.5px; transition: background-color .13s ease, box-shadow .13s ease; }
 .book-row:hover { background: #f6f9ff; }
 .book-row.selected { background: #eaf1ff; box-shadow: inset 3px 0 0 var(--primary); }
 .book-row.selected:hover { background: #e2ecff; }
@@ -128,9 +128,10 @@ small { color: var(--ink-soft); }
 .book-name:focus-visible::after { outline: 2px solid var(--primary); outline-offset: -2px; }
 .book-row:last-child, .book-row:last-child .book-name::after { border-radius: 0 0 12px 12px; }
 .book-release { position: relative; z-index: 1; justify-self: start; }
-.book-name, .book-action { display: flex; align-items: center; gap: 10px; min-width: 0; }
-.book-row-text { display: grid; gap: 4px; min-width: 0; overflow-wrap: anywhere; }
-.book-icon { display: grid; place-items: center; width: 39px; height: 39px; flex: none; color: var(--primary); background: var(--primary-soft); border-radius: 8px; }
+.book-name, .book-action { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.book-row-text { display: grid; gap: 2px; min-width: 0; overflow-wrap: anywhere; }
+.book-row-text small { font-size: 11px; }
+.book-icon { display: grid; place-items: center; width: 30px; height: 30px; flex: none; color: var(--primary); background: var(--primary-soft); border-radius: 7px; }
 .book-source { overflow-wrap: anywhere; }
 .book-ratio small { display: inline-block; padding: 3px 7px; border-radius: 6px; background: var(--surface-soft); }
 .book-status { display: grid; justify-items: start; gap: 6px; }

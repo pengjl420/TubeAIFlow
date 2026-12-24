@@ -917,25 +917,25 @@ const tabId = (id: string | null) => `standard-prompt-tab-${id ?? 'all'}`
 </template>
 
 <style scoped>
-.prompt-tabs { flex: 1 1 180px; display: flex; gap: clamp(12px, 2vw, 23px); min-width: 0; overflow-x: auto; }
-.prompt-tabs button { display: flex; align-items: center; gap: 7px; white-space: nowrap; padding: 10px 2px; border: 0; border-radius: 0; border-bottom: 3px solid transparent; background: transparent; color: var(--ink-soft); font-weight: 650; }
+.prompt-tabs { flex: 1 1 180px; display: flex; gap: clamp(10px, 1.5vw, 20px); min-width: 0; overflow-x: auto; }
+.prompt-tabs button { display: flex; align-items: center; gap: 6px; white-space: nowrap; padding: 6px 2px; min-height: 34px; border: 0; border-radius: 0; border-bottom: 2px solid transparent; background: transparent; color: var(--ink-soft); font-size: 12.5px; font-weight: 650; }
 .prompt-tabs button[aria-selected=true] { color: var(--primary); border-bottom-color: var(--primary); }
 .prompt-tabs button:focus-visible { outline-offset: -3px; }
-.prompt-tabs span { border-radius: 6px; padding-inline: 6px; background: var(--surface-soft); font-size: 11px; }
+.prompt-tabs span { border-radius: 999px; padding-inline: 5px; background: var(--surface-soft); font-size: 11px; }
 .prompt-tabs button[aria-selected=true] span { background: var(--primary-soft); }
-.prompt-button { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 38px; border: 1px solid var(--line-strong); border-radius: 8px; padding: 0 13px; background: var(--surface); color: var(--ink); font-size: 13px; font-weight: 600; white-space: nowrap; user-select: none; transition: background-color .14s ease, border-color .14s ease, color .14s ease, box-shadow .14s ease; }
+.prompt-button { display: inline-flex; align-items: center; justify-content: center; gap: 5px; min-height: 32px; border: 1px solid var(--line-strong); border-radius: 7px; padding: 0 10px; background: var(--surface); color: var(--ink); font-size: 12.5px; font-weight: 600; white-space: nowrap; user-select: none; transition: background-color .14s ease, border-color .14s ease, color .14s ease, box-shadow .14s ease; }
 .prompt-button:hover:not(:disabled) { background: #f5f8ff; border-color: #9bb6e4; color: var(--primary); }
 .prompt-button.accent { background: var(--primary); border-color: var(--primary); color: white; box-shadow: 0 1px 2px rgba(7, 91, 245, 0.18); }
 .prompt-button.accent:hover:not(:disabled) { background: var(--primary-hover); border-color: var(--primary-hover); color: white; box-shadow: 0 4px 12px rgba(7, 91, 245, 0.24); }
 .prompt-button.danger, .category-error { color: #b42737; }
 .prompt-button.danger:hover:not(:disabled) { background: #fff1f2; border-color: #e8aab5; color: #93162e; }
-.prompt-page > .prompt-workspace { flex: 1 1 0; min-height: 0; display: grid; grid-template-columns: minmax(220px, 304px) minmax(0, 1fr); align-items: stretch; gap: 18px; overflow: hidden; }
-.prompt-panel { min-width: 0; min-height: 0; background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius-lg); box-shadow: var(--shadow-card); }
-.panel-heading { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; min-height: 58px; padding: 12px 17px; border-bottom: 1px solid var(--line); }
-.prompt-panel h2 { margin: 0; font-size: 17px; }
+.prompt-page > .prompt-workspace { flex: 1 1 0; min-height: 0; display: grid; grid-template-columns: minmax(200px, 255px) minmax(0, 1fr); align-items: stretch; gap: 12px; overflow: hidden; }
+.prompt-panel { min-width: 0; min-height: 0; background: var(--surface); border: 1px solid var(--line); border-radius: 10px; box-shadow: var(--shadow-card); }
+.panel-heading { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px; min-height: 44px; padding: 8px 12px; border-bottom: 1px solid var(--line); }
+.prompt-panel h2 { margin: 0; font-size: 14.5px; }
 .prompt-list-panel { display: grid; grid-template-rows: auto minmax(0, 1fr); height: 100%; overflow: hidden; }
-.prompt-list { display: grid; align-content: start; gap: 3px; padding: 8px; overflow-y: auto; overscroll-behavior: contain; }
-.prompt-row { display: flex; align-items: center; gap: 8px; width: 100%; min-width: 0; min-height: 36px; padding: 7px 10px; text-align: left; border: 1px solid transparent; border-radius: var(--radius-sm); background: var(--surface); color: var(--ink); font-weight: 600; }
+.prompt-list { display: grid; align-content: start; gap: 2px; padding: 6px; overflow-y: auto; overscroll-behavior: contain; }
+.prompt-row { display: flex; align-items: center; gap: 7px; width: 100%; min-width: 0; min-height: 31px; padding: 5px 8px; text-align: left; border: 1px solid transparent; border-radius: 6px; background: var(--surface); color: var(--ink); font-size: 12.5px; font-weight: 600; }
 .prompt-row svg { flex: none; color: var(--ink-soft); }
 .prompt-row:hover { background: var(--surface-soft); }
 .prompt-row[aria-current=true] { background: var(--primary-soft); border-color: #cbdcff; color: var(--primary); }
@@ -949,8 +949,8 @@ const tabId = (id: string | null) => `standard-prompt-tab-${id ?? 'all'}`
 .prompt-row[aria-current=true] .prompt-row-category.is-uncategorized { border-color: #c3d6ff; background: transparent; opacity: 0.85; }
 .prompt-list-empty, .prompt-empty p, .prompt-footer small, .category-note { color: var(--ink-soft); }
 .prompt-list-empty { margin: 0; padding: 13px 8px; }
-.prompt-editor { display: flex; flex-direction: column; height: 100%; padding-inline: 20px; overflow-y: auto; }
-.prompt-editor .panel-heading { flex-shrink: 0; padding-inline: 0; min-height: 64px; }
+.prompt-editor { display: flex; flex-direction: column; height: 100%; padding-inline: 14px; overflow-y: auto; }
+.prompt-editor .panel-heading { flex-shrink: 0; padding-inline: 0; min-height: 46px; }
 .prompt-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
 .prompt-order-group { display: inline-flex; align-items: stretch; min-height: 36px; border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--surface); overflow: hidden; }
 .prompt-order-group.is-compact { min-height: 32px; }

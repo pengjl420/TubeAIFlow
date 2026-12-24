@@ -22,7 +22,7 @@ import { canPauseBatch, downloadLabel, mergeDescription, useShotMediaBatches } f
 import { ApiError } from '../api/client'
 import { confirmAction, showToast } from '../services/feedback'
 import {
-  batchDeleteBooks, deleteBook, deleteShot, getBook, getBookProduction, getShot, listBookAssets, listBooks,
+  batchDeleteBooks, createMediaBatch, deleteBook, deleteShot, getBook, getBookProduction, getShot, listBookAssets, listBooks,
   mediaBatchVideoUrl, pendingExportCleanup, retryExportCleanup, referenceImageUrl, renameBook, saveBookResolution, saveBookReleaseDate,
   saveShot, selectGeneratedReference, setReferenceRequirement, uploadReference, type AssetWithDependencies, type BookAsset,
   type BookDetails, type ProductionAssociation, type Reference, type ShotBook,
@@ -133,6 +133,7 @@ const resolutions = ['640x360', '854x480', '1280x720', '1920x1080', '2560x1440',
 const resolutionLabels: Record<string, string> = { '1280x720': '（默认）', '2560x1440': '（2K）', '3840x2160': '（4K UHD）' }
 const highResolutions = new Set(['2560x1440', '3840x2160'])
 const resolutionDialog = ref<HTMLDialogElement>()
+const resolutionTargetBook = computed(() => book.value ?? quickBatchBook.value ?? undefined)
 const preset = ref('')
 const width = ref(1280)
 const height = ref(720)
@@ -140,7 +141,7 @@ const savingResolution = ref(false)
 const resolutionError = ref('')
 
 function openResolution() {
-  const current = book.value?.book.video_resolution || ''
+  const current = resolutionTargetBook.value?.book.video_resolution || ''
   preset.value = !current || resolutions.includes(current) ? current : 'custom'
   const dimensions = (current || '1280x720').split('x').map(Number)
   width.value = dimensions[0]
@@ -150,7 +151,7 @@ function openResolution() {
 }
 
 async function saveResolution() {
-  const id = book.value?.book.id
+  const id = resolutionTargetBook.value?.book.id
   if (!id || savingResolution.value) return
   const value = preset.value === 'custom' ? width.value + 'x' + height.value : preset.value
   if (preset.value === 'custom' && width.value <= height.value) {
@@ -161,6 +162,8 @@ async function saveResolution() {
   try {
     const updated = await saveBookResolution(id, value)
     if (book.value?.book.id === id) book.value.book.video_resolution = updated.video_resolution
+    if (quickBatchBook.value?.book.id === id) quickBatchBook.value.book.video_resolution = updated.video_resolution
+    books.value = books.value.map(item => item.id === id ? { ...item, video_resolution: updated.video_resolution } : item)
     resolutionDialog.value?.close()
     showToast({ title: '项目视频分辨率已更新', tone: 'success' })
   } catch (reason) {
@@ -474,12 +477,132 @@ function handleBatchDrawerClosed() {
 
 async function createBatch(payload: BatchCreatePayload) {
   const created = await submitBatch(payload)
-  if (created) batchDrawerRef.value?.close()
+  if (created) batchDrawerRef.value?.forceClose()
   void loadProductionLink()
 }
 
+const quickBatchDrawerRef = ref<InstanceType<typeof ShotBatchCreateDrawer>>()
+const quickBatchBook = ref<BookDetails | null>(null)
+const quickBatchLoadingId = ref('')
+const quickBatchBusy = ref(false)
+const quickBatchResult = ref('')
+const quickBatchProductionLink = ref<ProductionAssociation | null | undefined>(undefined)
+const quickBatchProductionLinkLoading = ref(false)
+const quickBatchProductionLinkError = ref('')
+let quickBatchOpenRequest = 0
+let quickBatchProductionLinkRequest = 0
+let quickBatchRequestId = ''
+let quickBatchRequestKey = ''
+
+function resetQuickBatchRequest() {
+  quickBatchRequestId = ''
+  quickBatchRequestKey = ''
+}
+
+async function loadQuickProductionLink(id: string) {
+  const request = ++quickBatchProductionLinkRequest
+  quickBatchProductionLinkError.value = ''
+  quickBatchProductionLinkLoading.value = true
+  try {
+    const data = await getBookProduction(id)
+    if (!disposed && !bookId.value && request === quickBatchProductionLinkRequest) {
+      quickBatchProductionLink.value = data
+    }
+  } catch (reason) {
+    if (!disposed && !bookId.value && request === quickBatchProductionLinkRequest) {
+      quickBatchProductionLink.value = undefined
+      quickBatchProductionLinkError.value = (reason as Error).message
+    }
+  } finally {
+    if (request === quickBatchProductionLinkRequest) quickBatchProductionLinkLoading.value = false
+  }
+}
+
+async function openQuickBatchDrawer(item: ShotBook) {
+  if (deleting.value || quickBatchBusy.value || bookId.value) return
+  const request = ++quickBatchOpenRequest
+  quickBatchLoadingId.value = item.id
+  quickBatchResult.value = ''
+  resetQuickBatchRequest()
+  quickBatchProductionLink.value = undefined
+  void refreshBatchConfig()
+  void loadQuickProductionLink(item.id)
+  try {
+    const details = await getBook(item.id)
+    if (disposed || bookId.value || request !== quickBatchOpenRequest) return
+    quickBatchBook.value = details
+  } catch (reason) {
+    if (!disposed && !bookId.value && request === quickBatchOpenRequest) {
+      quickBatchProductionLinkRequest++
+      quickBatchProductionLinkLoading.value = false
+      showToast({
+        title: '读取分镜文档失败',
+        description: (reason as Error).message,
+        tone: 'danger',
+      })
+    }
+  } finally {
+    if (request === quickBatchOpenRequest) quickBatchLoadingId.value = ''
+  }
+}
+
+function handleQuickBatchDrawerClosed() {
+  quickBatchBook.value = null
+  quickBatchResult.value = ''
+  quickBatchProductionLink.value = undefined
+  quickBatchProductionLinkError.value = ''
+  quickBatchProductionLinkLoading.value = false
+  quickBatchProductionLinkRequest++
+  resetQuickBatchRequest()
+}
+
+async function submitQuickBatch(payload: BatchCreatePayload) {
+  const target = quickBatchBook.value
+  const count = payload.shotIds ? payload.shotIds.length : target?.shots.length || 0
+  if (!target || deleting.value || quickBatchBusy.value || !count) return
+  const targetBookId = target.book.id
+  const targetTitle = target.book.project_title
+  quickBatchBusy.value = true
+  quickBatchResult.value = ''
+  try {
+    const requestKey = JSON.stringify([
+      targetBookId,
+      payload.shotIds ?? null,
+      !!payload.lowCpu,
+      !!payload.useLinkedNarration,
+      payload.linkProduction ?? null,
+    ])
+    if (requestKey !== quickBatchRequestKey || !quickBatchRequestId) {
+      quickBatchRequestId = crypto.randomUUID()
+      quickBatchRequestKey = requestKey
+    }
+    const created = await createMediaBatch(targetBookId, {
+      request_id: quickBatchRequestId,
+      shot_ids: payload.shotIds,
+      low_cpu: !!payload.lowCpu,
+      use_linked_narration: !payload.shotIds && !!payload.useLinkedNarration,
+      link_production: payload.linkProduction,
+    })
+    if (disposed || quickBatchBook.value?.book.id !== targetBookId) return
+    resetQuickBatchRequest()
+    quickBatchDrawerRef.value?.forceClose()
+    showToast({
+      title: '批次已提交到队列',
+      description: `${targetTitle} · ${batchStatus(created)}`,
+      tone: 'success',
+    })
+    void refreshLibraryStatus()
+  } catch (reason) {
+    if (!disposed && quickBatchBook.value?.book.id === targetBookId) {
+      quickBatchResult.value = (reason as Error).message
+    }
+  } finally {
+    quickBatchBusy.value = false
+  }
+}
+
 const deleteBlocked = computed(() => loading.value || fetchingShot.value || saving.value
-  || assetBusy.value || batchBusy.value || deleting.value || renaming.value)
+  || assetBusy.value || batchBusy.value || quickBatchBusy.value || deleting.value || renaming.value)
 const shotIds = computed(() => new Set(book.value?.shots.map(shot => shot.shot_id)))
 const issueGroups = computed(() => {
   const groups: Record<'shots' | 'cues' | 'other', BookDetails['issues']> = { shots: [], cues: [], other: [] }
@@ -534,7 +657,7 @@ watch([page, selected], async () => {
   if (bounds.top < viewport.top) list.scrollTop += bounds.top - viewport.top
   else if (bounds.bottom > viewport.bottom) list.scrollTop += bounds.bottom - viewport.bottom
 })
-onBeforeRouteLeave(() => !saving.value && !assetBusy.value && !batchBusy.value && !deleting.value && !renaming.value && confirmDiscard())
+onBeforeRouteLeave(() => !saving.value && !assetBusy.value && !batchBusy.value && !quickBatchBusy.value && !deleting.value && !renaming.value && confirmDiscard())
 onBeforeRouteUpdate((to, from) => {
   if (to.query.book === from.query.book && to.query.batch === from.query.batch) return true
   return !deleteBlocked.value && confirmDiscard()
@@ -585,7 +708,12 @@ async function saveLibraryReleaseDate(id: string, date: string | null) {
 
 watch(bookId, (id, previous, onCleanup) => {
   queueDialogOpen.value = false
-  if (id) return
+  if (id) {
+    quickBatchOpenRequest++
+    quickBatchLoadingId.value = ''
+    handleQuickBatchDrawerClosed()
+    return
+  }
   let stopped = false
   let timer: number | undefined
   onCleanup(() => {
@@ -1146,11 +1274,12 @@ async function removeSelectedBooks() {
       <button v-if="error && !book && !loading" @click="refresh">重新读取</button>
       <p v-if="!bookId && !initialized && books.length && loading" role="status">正在核对上次保存的分镜记录…</p>
       <ShotBookLibrary v-if="!bookId" @import-book="importOpen = true" @reset-filters="clearBookFilters"
+        @create-batch="openQuickBatchDrawer"
         @toggle-item="toggleBookSelection" @toggle-page="toggleBookPage"
         :books="pagedBooks" :has-books="books.length > 0" :loading="loading && !books.length" :has-error="!!error"
         :refresh-failed="listRefreshFailed" :release-calendar="releaseCalendar" :save-release-date="saveLibraryReleaseDate"
         :selected-ids="selectedBookSet" :all-page-selected="allBookPageSelected" :some-page-selected="someBookPageSelected"
-        :deleting="deleting" :preview="!initialized" />
+        :deleting="deleting" :quick-batch-loading-id="quickBatchLoadingId" :preview="!initialized" />
     </div>
     <ListPagination v-if="!bookId && matchingBooks.length" v-model:page="bookPage" v-model:page-size="bookPageSize" :pages="bookPages" :total="matchingBooks.length" />
     <BatchActionBar
@@ -1177,7 +1306,31 @@ async function removeSelectedBooks() {
     />
     <ShotBatchQueueDialog v-if="queueDialogOpen && !bookId" :release-calendar="releaseCalendar"
       @close="queueDialogOpen = false" @saved="queuePositionSaved" @refresh="refreshLibraryStatus" />
-    <dialog v-if="book" :key="book.book.id" ref="resolutionDialog" class="rename-dialog" aria-labelledby="resolution-title" @cancel="savingResolution && $event.preventDefault()">
+    <ShotBatchCreateDrawer
+      v-if="quickBatchBook && !bookId"
+      ref="quickBatchDrawerRef"
+      :book="quickBatchBook"
+      :busy="quickBatchBusy"
+      :asset-busy="false"
+      :deleting="deleting"
+      :dirty="false"
+      :batch-has-loaded="true"
+      batch-refresh-error=""
+      :batch-result="quickBatchResult"
+      :connection="batchConnection"
+      :config-loading="batchConfigLoading"
+      :config-error="batchConfigError"
+      :production-link="quickBatchProductionLink"
+      :production-link-loading="quickBatchProductionLinkLoading"
+      :production-link-error="quickBatchProductionLinkError"
+      @close="handleQuickBatchDrawerClosed"
+      @submit="submitQuickBatch"
+      @open-resolution="openResolution"
+      @retry-config="refreshBatchConfig"
+      @retry-production-link="quickBatchBook && loadQuickProductionLink(quickBatchBook.book.id)"
+      @clear-error="quickBatchResult = ''"
+    />
+    <dialog v-if="resolutionTargetBook" :key="resolutionTargetBook.book.id" ref="resolutionDialog" class="rename-dialog" aria-labelledby="resolution-title" @cancel="savingResolution && $event.preventDefault()">
       <form @submit.prevent="saveResolution" @input="resolutionError = ''">
         <h2 id="resolution-title">项目视频分辨率</h2>
         <select v-model="preset" aria-label="视频分辨率" autofocus>

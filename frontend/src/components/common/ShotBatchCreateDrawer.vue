@@ -157,6 +157,10 @@ function close() {
   if (!props.busy) dialog.value?.close()
 }
 
+function forceClose() {
+  dialog.value?.close()
+}
+
 function toggleMatchingShots() {
   const ids = matchingShots.value.map(shot => shot.shot_id)
   if (allMatchingSelected.value) {
@@ -207,7 +211,7 @@ function submit() {
   })
 }
 
-defineExpose({ close })
+defineExpose({ close, forceClose })
 </script>
 
 <template>
@@ -222,7 +226,7 @@ defineExpose({ close })
     <header class="drawer-header taf-drawer-header">
       <div>
         <h2 id="create-batch-title">创建批次</h2>
-        <p>先生成并归档图片，再生成视频和合并成片。</p>
+        <p>{{ book.book.project_title }} · 先生成并归档图片，再生成视频和合并成片。</p>
       </div>
       <button type="button" class="drawer-close" aria-label="关闭创建批次" :disabled="busy" autofocus @click="close">
         <X :size="18" aria-hidden="true" />

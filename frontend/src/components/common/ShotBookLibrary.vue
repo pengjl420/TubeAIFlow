@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ChevronRight, FileSpreadsheet } from 'lucide-vue-next'
+import { ChevronRight, FileSpreadsheet, Plus } from 'lucide-vue-next'
 import { ref } from 'vue'
 import type { ShotBook } from '../../api/shotBooks'
 import { productionReleaseTone } from '../../utils/releaseDate'
@@ -12,6 +12,7 @@ import ListEmpty from './ListEmpty.vue'
 defineEmits<{
   importBook: []
   resetFilters: []
+  createBatch: [book: ShotBook]
   toggleItem: [id: string, checked: boolean]
   togglePage: [checked: boolean]
 }>()
@@ -23,6 +24,7 @@ defineProps<{
   allPageSelected: boolean
   somePageSelected: boolean
   deleting?: boolean
+  quickBatchLoadingId?: string
 }>()
 const releaseDateDialog = ref<InstanceType<typeof ReleaseDateDialog>>()
 </script>
@@ -68,11 +70,24 @@ const releaseDateDialog = ref<InstanceType<typeof ReleaseDateDialog>>()
           <span class="book-ratio"><small>{{ item.aspect_ratio || '—' }}</small></span>
           <span class="book-status">
             <small class="mobile-meta-label">生成状态</small>
-            <small v-if="!item.queued_batches?.length || item.batch_status?.status !== 'queued'" class="status-badge" :class="{
-              success: !item.batch_status?.paused && item.batch_status?.status === 'succeeded',
-              warning: item.batch_status?.paused || ['failed', 'merge_failed'].includes(item.batch_status?.status || ''),
-              active: item.batch_status && !item.batch_status.paused && ['queued', 'images', 'videos', 'merge_pending', 'merging'].includes(item.batch_status.status),
-            }">{{ item.batch_status ? batchStatus(item.batch_status) : '暂无批次' }}</small>
+            <button
+              v-if="!item.batch_status && !item.queued_batches?.length"
+              type="button"
+              class="status-badge status-create"
+              title="点击快速创建批次"
+              :aria-label="`为 ${item.project_title} 快速创建批次`"
+              aria-haspopup="dialog"
+              :disabled="deleting || quickBatchLoadingId === item.id"
+              @click="$emit('createBatch', item)"
+            >
+              <Plus :size="12" aria-hidden="true" />
+              <span>{{ quickBatchLoadingId === item.id ? '加载中…' : '暂无批次' }}</span>
+            </button>
+            <small v-else-if="item.batch_status && (!item.queued_batches?.length || item.batch_status.status !== 'queued')" class="status-badge" :class="{
+              success: !item.batch_status.paused && item.batch_status.status === 'succeeded',
+              warning: item.batch_status.paused || ['failed', 'merge_failed'].includes(item.batch_status.status),
+              active: !item.batch_status.paused && ['queued', 'images', 'videos', 'merge_pending', 'merging'].includes(item.batch_status.status),
+            }">{{ batchStatus(item.batch_status) }}</small>
             <small v-for="batch in item.queued_batches" :key="batch.id" class="status-badge"
               :class="batch.paused ? 'warning' : 'active'">
               {{ batchStatus({ status: 'queued', paused: batch.paused, queue_position: batch.queue_position }) }}
@@ -114,6 +129,9 @@ small { color: var(--ink-soft); }
 .book-duration { white-space: nowrap; font-variant-numeric: tabular-nums; }
 .mobile-meta-label { display: none; }
 .status-badge { padding: 3px 7px; border-radius: 6px; background: var(--surface-soft); }
+.status-create { position: relative; z-index: 1; display: inline-flex; align-items: center; gap: 4px; min-height: 28px; padding: 2px 8px; border: 1px dashed var(--line-strong); color: var(--ink-soft); font-size: 12px; font-weight: 500; line-height: 16px; white-space: nowrap; cursor: pointer; transition: border-color .15s ease, color .15s ease, background-color .15s ease; }
+.status-create:hover:not(:disabled), .status-create:focus-visible { border-color: var(--primary); border-style: solid; color: var(--primary); background: var(--primary-soft); }
+.status-create:disabled { opacity: .65; cursor: wait; }
 .status-badge.active { color: var(--primary); background: var(--primary-soft); }
 .status-badge.success { color: #17684f; background: #e8f5ee; }
 .status-badge.warning { color: #89500a; background: #fff2db; }
